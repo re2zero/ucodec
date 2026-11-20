@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+# ucodec package config (S7): imported targets for installed consumers.
+#
+#   ucodec::ucodec      - core codec library (encode/decode/probe)
+#   ucodec::ucodec-egl - dmabuf rendering helper, links no codec deps
+#
+# Deliberately no find_dependency() calls: the public headers are
+# self-contained C and every real dependency (FFmpeg, libva, EGL,
+# GLESv2) rides on the installed .so NEEDED entries - the same stance
+# the deb uses with dpkg-shlibdeps. A consumer needs only this config
+# and the two component packages.
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/ucodecTargets.cmake")
+
+check_required_components(ucodec)

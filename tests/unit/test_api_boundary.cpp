@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Public API boundary: NULL pointers, bad configs, use-after-destroy.
+ * Everything must return UCODEC_ERR_INVALID_ARG - never segfault. */
+#include "test_util.h"
+
+#include <gtest/gtest.h>
+
+using namespace ucodec_test;
+
+namespace {
+
+ucodec_enc_config good_enc() {
+    ucodec_enc_config c{};
+    c.codec = "h264";
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 1000000;
+    c.low_latency = 1;
+    c.prefer_hw = 0; /* keep the suite deterministic on any machine */
+    c.allow_sw_fallback = 1;
+    return c;
+}
+
+ucodec_dec_config good_dec() {
+    ucodec_dec_config c{};
+    c.codec = "h264";
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 8;
+    c.output = UCODEC_OUTPUT_RAM;
+    return c;
+}
+
+} // namespace
+
+/* ---------------- create validation ---------------- */
+
+TEST(ApiBoundary, EncoderCreateNullArgs) {
+    ucodec_encoder* e = nullptr;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(nullptr, &e));
+    ucodec_enc_config c = good_enc();
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, nullptr));
+}
+
+TEST(ApiBoundary, EncoderCreateBadConfig) {
+    ucodec_encoder* e = nullptr;
+    ucodec_enc_config c = good_enc();
+
+    c.codec = nullptr;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc(); c.codec = "gif";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc(); c.width = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc(); c.height = -10;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc(); c.fps = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc(); c.bitrate = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc(); c.width = 99999;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+}
+
+TEST(ApiBoundary, DecoderCreateNullAndBad) {
+    ucodec_decoder* d = nullptr;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(nullptr, &d));
+    ucodec_dec_config c = good_dec();
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, nullptr));
+
+    c.codec = "vp9";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+    c = good_dec(); c.codec = nullptr;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+    /* DMABUF output without the hw path is a config error (S3); with hw
+     * enabled the create outcome is machine-dependent (test_dmabuf). */
+    c = good_dec(); c.output = UCODEC_OUTPUT_DMABUF; c.prefer_hw = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+}
+
+/* ---------------- NULL handle / garbage handle ---------------- */
+
+TEST(ApiBoundary, NullHandles) {
+    ucodec_frame f{};
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(nullptr, &f, PacketSink::cb, nullptr));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_flush(nullptr, PacketSink::cb, nullptr));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(nullptr));
+    EXPECT_STREQ("invalid handle", ucodec_encoder_get_path_reason(nullptr));
+    ucodec_encoder_destroy(nullptr); /* no crash */
+
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_decoder_decode(nullptr, nullptr, 0, 0));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_flush(nullptr));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_decoder_get_path(nullptr));
+    EXPECT_STREQ("invalid handle", ucodec_decoder_get_path_reason(nullptr));
+    ucodec_decoder_destroy(nullptr); /* no crash */
+
+    /* set_cb with NULL handle must not crash */
+    ucodec_decoder_set_ram_cb(nullptr, nullptr, nullptr);
+    ucodec_decoder_set_dmabuf_cb(nullptr, nullptr, nullptr);
+}
+
+TEST(ApiBoundary, GarbageHandle) {
+    /* pointers never created by the library */
+    int dummy = 0;
+    ucodec_encoder* bogus_enc = reinterpret_cast<ucodec_encoder*>(&dummy);
+    ucodec_decoder* bogus_dec = reinterpret_cast<ucodec_decoder*>(&dummy);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(bogus_enc, nullptr, PacketSink::cb,
+                                        nullptr));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_decoder_decode(bogus_dec, nullptr, 0, 0));
+}
+
+/* ---------------- use-after-destroy ---------------- */
+
+TEST(ApiBoundary, UseAfterDestroyEncoder) {
+    ucodec_enc_config c = good_enc();
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    ucodec_encoder_destroy(e);
+
+    ucodec_frame f{};
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_flush(e, PacketSink::cb, nullptr));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_dmabuf(e, nullptr, PacketSink::cb, nullptr));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    ucodec_encoder_destroy(e); /* double destroy must be a safe no-op */
+}
+
+TEST(ApiBoundary, UseAfterDestroyDecoder) {
+    ucodec_dec_config c = good_dec();
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ucodec_decoder_destroy(d);
+
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_decoder_decode(d, testvec::h264_annexb, 100, 0));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_flush(d));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
+    ucodec_decoder_destroy(d); /* double destroy */
+}
+
+/* ---------------- live handle, bad per-call args ---------------- */
+
+TEST(ApiBoundary, EncoderEncodeBadArgs) {
+    ucodec_enc_config c = good_enc();
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+
+    /* NULL frame, NULL callback */
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, nullptr, PacketSink::cb, nullptr));
+    ucodec_frame f{};
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &f, nullptr, nullptr));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_flush(e, nullptr, nullptr));
+
+    /* frame with NULL data */
+    f.width = 320; f.height = 240; f.format = UCODEC_FMT_YUV420P;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
+
+    /* mismatched size */
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    yuv.sync(0);
+    f = yuv.frame;
+    f.width = 640; f.height = 480;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
+
+    /* unsupported format */
+    f = yuv.frame;
+    f.format = UCODEC_FMT_BGRA;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
+
+    /* dmabuf: S4 stub */
+    ucodec_dmabuf_frame df{};
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_encode_dmabuf(e, &df, PacketSink::cb, nullptr));
+
+    ucodec_encoder_destroy(e);
+}
+
+TEST(ApiBoundary, DecoderDecodeBadArgs) {
+    ucodec_dec_config c = good_dec();
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_decode(d, nullptr, 10, 0));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_decoder_decode(d, testvec::h264_annexb, 0, 0));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_decoder_decode(d, testvec::h264_annexb, -5, 0));
+
+    ucodec_decoder_destroy(d);
+}
+
+/* ---------------- format plane count utility ---------------- */
+
+TEST(ApiBoundary, FormatPlaneCount) {
+    EXPECT_EQ(3, ucodec_format_plane_count(UCODEC_FMT_YUV420P));
+    EXPECT_EQ(3, ucodec_format_plane_count(UCODEC_FMT_NV12));
+    EXPECT_EQ(1, ucodec_format_plane_count(UCODEC_FMT_BGRA));
+    EXPECT_EQ(0, ucodec_format_plane_count(UCODEC_FMT_NONE));
+    EXPECT_EQ(0, ucodec_format_plane_count(987654));
+}

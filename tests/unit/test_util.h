@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Shared helpers for unit tests (link test_vectors.cpp from the lib). */
+#ifndef UCODEC_TESTS_UNIT_TEST_UTIL_H
+#define UCODEC_TESTS_UNIT_TEST_UTIL_H
+
+#include "../../src/common/test_vectors.h"
+#include "ucodec/ucodec.h"
+
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <vector>
+
+namespace ucodec_test {
+
+/* -------- packet collector -------- */
+struct Packet {
+    std::vector<uint8_t> bytes;
+    int64_t pts = 0;
+    int64_t dts = 0;
+    int key = 0;
+};
+
+struct PacketSink {
+    std::vector<Packet> packets;
+    int64_t total_bytes = 0;
+    void clear() { packets.clear(); total_bytes = 0; }
+    static void cb(const uint8_t* data, int size, int64_t pts, int64_t dts,
+                   int key, void* user) {
+        auto* self = static_cast<PacketSink*>(user);
+        Packet p;
+        p.bytes.assign(data, data + size);
+        p.pts = pts;
+        p.dts = dts;
+        p.key = key;
+        self->total_bytes += size;
+        self->packets.push_back(std::move(p));
+    }
+};
+
+/* -------- frame collector -------- */
+struct FrameSink {
+    struct Frame {
+        std::vector<uint8_t> planes[4];
+        int linesize[4] = {0, 0, 0, 0};
+        int format = 0, width = 0, height = 0;
+        int64_t pts = 0;
+    };
+    std::vector<Frame> frames;
+    static void cb(const ucodec_frame* f, void* user) {
+        auto* self = static_cast<FrameSink*>(user);
+        Frame out;
+        out.format = f->format;
+        out.width = f->width;
+        out.height = f->height;
+        out.pts = f->pts;
+        const int planes = ucodec_format_plane_count(f->format);
+        for (int i = 0; i < planes && i < 4; ++i) {
+            out.linesize[i] = f->linesize[i];
+            const int h = (i == 0) ? f->height : f->height / 2;
+            out.planes[i].assign(f->data[i], f->data[i] + f->linesize[i] * h);
+        }
+        self->frames.push_back(std::move(out));
+    }
+};
+
+/* -------- synthetic YUV420P frame -------- */
+struct YuvFrame {
+    std::vector<uint8_t> y, u, v;
+    int width = 0, height = 0;
+    ucodec_frame frame{};
+
+    void alloc(int w, int h) {
+        width = w;
+        height = h;
+        y.resize(static_cast<size_t>(w) * h);
+        u.resize(static_cast<size_t>(w / 2) * h / 2);
+        v.resize(static_cast<size_t>(w / 2) * h / 2);
+        fill(0);
+    }
+    void fill(int index) {
+        std::fill(y.begin(), y.end(), static_cast<uint8_t>(0x40 + index * 7));
+        std::fill(u.begin(), u.end(), static_cast<uint8_t>(0x80 + index * 3));
+        std::fill(v.begin(), v.end(), static_cast<uint8_t>(0x90 + index * 5));
+        sync(index);
+    }
+    void sync(int64_t pts) {
+        std::memset(&frame, 0, sizeof(frame));
+        frame.data[0] = y.data();
+        frame.data[1] = u.data();
+        frame.data[2] = v.data();
+        frame.linesize[0] = width;
+        frame.linesize[1] = width / 2;
+        frame.linesize[2] = width / 2;
+        frame.format = UCODEC_FMT_YUV420P;
+        frame.width = width;
+        frame.height = height;
+        frame.pts = pts;
+    }
+};
+
+/* -------- Annex-B access-unit splitter -------- */
+struct AnnexbView {
+    const uint8_t* data = nullptr;
+    int size = 0;
+};
+
+inline std::vector<AnnexbView> split_annexb(const uint8_t* data, size_t len) {
+    std::vector<AnnexbView> units;
+    std::vector<size_t> starts;
+    for (size_t i = 0; i + 3 < len; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            starts.push_back(i);
+            i += 2;
+        } else if (i + 4 < len && data[i] == 0 && data[i + 1] == 0 &&
+                   data[i + 2] == 0 && data[i + 3] == 1) {
+            starts.push_back(i);
+            i += 3;
+        }
+    }
+    for (size_t k = 0; k < starts.size(); ++k) {
+        size_t end = (k + 1 < starts.size()) ? starts[k + 1] : len;
+        units.push_back({data + starts[k], static_cast<int>(end - starts[k])});
+    }
+    return units;
+}
+
+/* -------- Annex-B NAL inspection -------- */
+inline bool has_startcode(const uint8_t* p, size_t n) {
+    if (n >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 1) return true;
+    if (n >= 3 && p[0] == 0 && p[1] == 0 && p[2] == 1) return true;
+    return false;
+}
+
+/* H.264 IDR (nal type 5) or HEVC IDR/W_RADL/CRA (types 19..21). */
+inline bool packet_is_keyframe_h264(const uint8_t* p, size_t n) {
+    for (size_t i = 0; i + 4 < n; ++i) {
+        if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1) {
+            uint8_t type = p[i + 3] & 0x1f;
+            return type == 5 || type == 7; /* IDR or SPS marks key packet */
+        }
+        if (i + 5 < n && p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 0 &&
+            p[i + 3] == 1) {
+            uint8_t type = p[i + 4] & 0x1f;
+            return type == 5 || type == 7;
+        }
+    }
+    return false;
+}
+
+/* Re-export embedded bitstreams so `using namespace ucodec_test` picks
+ * them up (they live in ucodec::testvec). */
+namespace testvec = ::ucodec::testvec;
+
+} // namespace ucodec_test
+
+#endif

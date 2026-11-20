@@ -1,0 +1,13 @@
+ucodec (0.1.0) unstable; urgency=medium
+
+  * Initial native packaging of ucodec, dual-licensed under
+    MIT OR Apache-2.0.
+  * libucodec0: runtime library + ucodec-probe CLI (VA-API first,
+    software fallback, online path switching). Package name follows
+    the SONAME major (libucodec.so.0 for the 0.x series).
+  * libucodec-egl0: zero-copy EGLImage import helper for decoded
+    dma-buf frames.
+  * libucodec-dev: self-contained C headers + CMake package config
+    (find_package(ucodec)).
+
+ -- ucodec maintainers <ucodec@localhost>  Fri, 20 Nov 2026 14:00:00 +0800

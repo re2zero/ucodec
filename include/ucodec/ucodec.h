@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/*
+ * ucodec - Linux hardware-first codec library (VAAPI + software fallback)
+ *
+ * C-compatible public API. All entry points return ucodec_status and never
+ * throw across the boundary. See docs/API.md for semantics.
+ *
+ * Copyright (c) 2026 ucodec contributors. MIT licensed.
+ */
+#ifndef UCODEC_H
+#define UCODEC_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define UCODEC_VERSION_MAJOR 1
+#define UCODEC_VERSION_MINOR 1
+#define UCODEC_VERSION_PATCH 0
+
+/* ------------------------------------------------------------------ */
+/* Status codes                                                        */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    UCODEC_OK = 0,
+    UCODEC_ERR_INVALID_ARG,   /* NULL args, bad config, destroyed handle */
+    UCODEC_ERR_NO_DEVICE,     /* no usable GPU render node was found     */
+    UCODEC_ERR_UNSUPPORTED,   /* capability genuinely missing (not faked)*/
+    UCODEC_ERR_HW_FAILED,     /* hw path chosen, failed, fallback denied */
+    UCODEC_ERR_SW_FAILED,     /* software path runtime failure           */
+    UCODEC_ERR_DMABUF,        /* dma-buf import/export failure           */
+    UCODEC_ERR_INTERNAL,      /* unexpected internal error               */
+} ucodec_status;
+
+/* Current path of an encoder/decoder session (see get_path). */
+typedef enum {
+    UCODEC_PATH_SW = 0,
+    UCODEC_PATH_VAAPI,
+    UCODEC_PATH_NVENC,        /* optional build, S2+ */
+    UCODEC_PATH_NVDEC,        /* optional build, S2+ */
+} ucodec_path;
+
+/* Decoder output mode; chosen at create time, never implicit. */
+typedef enum { UCODEC_OUTPUT_RAM = 0, UCODEC_OUTPUT_DMABUF } ucodec_output;
+
+/* Pixel formats for ucodec_frame.format (library-local, not FFmpeg values) */
+enum {
+    UCODEC_FMT_NONE    = 0,
+    UCODEC_FMT_YUV420P = 1,
+    UCODEC_FMT_NV12    = 2,
+    UCODEC_FMT_YUV422P = 3,
+    UCODEC_FMT_NV16    = 4,
+    UCODEC_FMT_BGRA    = 5,
+    UCODEC_FMT_DRM_PRIME = 6, /* frame lives in a dmabuf, see ucodec_dmabuf_frame */
+};
+
+/* ------------------------------------------------------------------ */
+/* Probe                                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int has_vaapi;              /* 1 if a render node passed vaInitialize */
+    int has_nvenc;              /* 1 if NVENC usable (optional build)     */
+    int has_nvdec;              /* 1 if NVDEC usable (optional build)     */
+    int has_vaapi_h264_enc;     /* trial-encode verified on this node     */
+    int has_vaapi_h264_dec;     /* trial-decode verified on this node     */
+    int has_vaapi_hevc_enc;
+    int has_vaapi_hevc_dec;
+    char render_node[64];       /* selected /dev/dri/renderD* path, "" if none */
+    char va_driver[64];         /* VA driver in use, "" if none            */
+} ucodec_probe_result;
+
+/* Enumerate render nodes, run VAAPI init + one trial encode/decode per
+ * process. Cheap after the first call (cached). Never crashes when
+ * /dev/dri is missing or permissions are wrong: reports has_vaapi=0. */
+ucodec_status ucodec_probe(ucodec_probe_result* out);
+
+/* Human-readable last probe decision log (fallback reasons etc.). Returns
+ * a NUL-terminated static string, valid until next ucodec_probe call. */
+const char* ucodec_probe_last_reason(void);
+
+/* ------------------------------------------------------------------ */
+/* Frame descriptions                                                  */
+/* ------------------------------------------------------------------ */
+
+/* RAM frame. data[i] valid for plane_count(format) planes. */
+typedef struct {
+    uint8_t* data[4];
+    int linesize[4];
+    int format;              /* UCODEC_FMT_*                            */
+    int width, height;
+    int64_t pts;
+} ucodec_frame;
+
+/* DMA-BUF frame (decode output since S3; encoder input S4). drm_format is
+ * a fourcc (DRM_FORMAT_*). Some drivers export YUV as one NV12 layer,
+ * others as separate R8/GR88 layers (Mesa r600) - both are flattened to
+ * plane_count with the combined fourcc. Most exports share one dma-buf
+ * (fd[i] identical); a per-plane fd array covers multi-object exports.
+ * fds are owned by the callback scope: valid only until the callback
+ * returns, never close() them. */
+typedef struct {
+    int fd[4];               /* per-plane dma-buf fds                      */
+    int plane_count;         /* 1 packed, 2 NV12, 3 YUV420                 */
+    uint32_t offset[4];      /* per-plane byte offset into its dma-buf     */
+    uint32_t stride[4];      /* per-plane byte stride                      */
+    int width, height;
+    uint32_t drm_format;     /* DRM_FORMAT_* fourcc of the whole image     */
+    uint64_t modifier;       /* DRM_FORMAT_MOD_* (INVALID if unknown)      */
+    int64_t pts;
+} ucodec_dmabuf_frame;
+
+/* ------------------------------------------------------------------ */
+/* Encoder                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct ucodec_encoder ucodec_encoder;
+
+typedef struct {
+    const char* codec;      /* "h264" | "hevc" (required)                */
+    int width, height;      /* > 0 required                              */
+    int fps;                /* > 0 required                              */
+    int64_t bitrate;        /* bits/s, > 0 required                      */
+    int low_latency;        /* 1: remote assist (zerolatency, no B-frames,
+                               dts == pts); 0: recording-friendly
+                               defaults, B-frames allowed (S7)          */
+    int prefer_hw;          /* 1: try VAAPI first                        */
+    int allow_sw_fallback;  /* 0: hw failure => UCODEC_ERR_HW_FAILED     */
+} ucodec_enc_config;
+
+ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
+                                    ucodec_encoder** out);
+
+/* Packet callback (S7 signature: pts + dts + key). Packets arrive in
+ * decode order: dts is monotonic (with B-frames it runs ahead of pts);
+ * pts is the presentation timestamp in the same unit the caller used
+ * for ucodec_frame->pts (frame index when feeding at fps cadence).
+ * low_latency=1 sessions never emit B-frames and deliver dts == pts.
+ * key is 1 for keyframes (IDR / parameter-set-bearing packets), 0
+ * otherwise - the honest encoder flag, not a guess. data is only valid
+ * during the callback. */
+typedef void (*ucodec_packet_cb)(const uint8_t* data, int size, int64_t pts,
+                                 int64_t dts, int key, void* user);
+
+/* Encode one frame from RAM. `frame->format` must be one of the
+ * UCODEC_FMT_* accepted by the active path (YUV420P / NV12).
+ * on_packet is invoked 0..n times, synchronously, with Annex-B byte
+ * streams. */
+ucodec_status ucodec_encoder_encode_ram(
+    ucodec_encoder* enc, const ucodec_frame* frame,
+    ucodec_packet_cb on_packet, void* user);
+
+/* Flush any buffered packets (end of stream). Same callback contract. */
+ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
+                                   ucodec_packet_cb on_packet, void* user);
+
+/* DMA-BUF input (S4). Zero-copy on VAAPI sessions: the frame is imported
+ * as a VA surface and encoded with no hwupload/hwdownload. Only
+ * DRM_FORMAT_NV12 with all planes in one dma-buf is accepted (modifier
+ * passes through; DRM_FORMAT_MOD_INVALID is imported as linear).
+ * Sessions on other paths (software / nvenc sysmem-direct) return
+ * UCODEC_ERR_UNSUPPORTED - the caller decides whether to re-encode from
+ * RAM; nothing is downloaded implicitly. Same on_packet contract as
+ * encode_ram (S7 signature: pts + dts + key). */
+ucodec_status ucodec_encoder_encode_dmabuf(
+    ucodec_encoder* enc, const ucodec_dmabuf_frame* frame,
+    ucodec_packet_cb on_packet, void* user);
+
+ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);
+
+/* Why the session runs on its current path ("hw-ok" / "vaapi-trial-encode-
+ * failed: ..." / "forced-sw" ...). Valid until next call on this handle. */
+const char* ucodec_encoder_get_path_reason(ucodec_encoder* enc);
+
+void ucodec_encoder_destroy(ucodec_encoder* enc);
+
+/* ------------------------------------------------------------------ */
+/* Decoder                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct ucodec_decoder ucodec_decoder;
+
+typedef struct {
+    const char* codec;               /* "h264" | "hevc"                 */
+    int prefer_hw;
+    int allow_sw_fallback;
+    int max_consecutive_errors;      /* >0: after N consecutive corrupt
+                                        packets, switch path / report.
+                                        0 => default 32. S7 addition:
+                                        a session failing >= 24 of its
+                                        last 32 decodes switches too, even
+                                        if intermittent OKs keep the
+                                        consecutive count reset (latched
+                                        hw sessions - see DESIGN 3.9). */
+    ucodec_output output;            /* RAM, or DMABUF (S3: VAAPI only) */
+} ucodec_dec_config;
+
+ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
+                                    ucodec_decoder** out);
+
+/* Feed one Annex-B packet (one access unit). Truncated/corrupt input is
+ * tolerated: errors are counted, at the threshold the decoder either
+ * falls back (allow_sw_fallback) or starts returning UCODEC_ERR_HW/SW_FAILED.
+ * Frames are delivered via the RAM or DMABUF callback set below. */
+ucodec_status ucodec_decoder_decode(ucodec_decoder* dec, const uint8_t* data,
+                                    int size, int64_t pts);
+
+/* Flush the decoder (end of stream): drains remaining frames. */
+ucodec_status ucodec_decoder_flush(ucodec_decoder* dec);
+
+/* RAM output callback. Frame buffers are valid only during the callback.
+ * Used when output == UCODEC_OUTPUT_RAM. */
+void ucodec_decoder_set_ram_cb(
+    ucodec_decoder* dec,
+    void (*on_frame)(const ucodec_frame* frame, void* user), void* user);
+
+/* DMABUF output callback (output == UCODEC_OUTPUT_DMABUF, VAAPI sessions).
+ * fd and plane layout stay alive until the callback returns. Sessions on
+ * other paths never invoke it. */
+void ucodec_decoder_set_dmabuf_cb(
+    ucodec_decoder* dec,
+    void (*on_frame)(const ucodec_dmabuf_frame* frame, void* user), void* user);
+
+ucodec_path ucodec_decoder_get_path(ucodec_decoder* dec);
+const char* ucodec_decoder_get_path_reason(ucodec_decoder* dec);
+
+void ucodec_decoder_destroy(ucodec_decoder* dec);
+
+/* Utility: number of planes for a UCODEC_FMT_* (0 for unknown format). */
+int ucodec_format_plane_count(int ucodec_fmt);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* UCODEC_H */

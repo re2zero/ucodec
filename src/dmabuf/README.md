@@ -1,0 +1,16 @@
+# src/dmabuf (S3 实现，S4 扩展)
+
+- `egl_util.cpp`（S3，已实现）：`ucodec_egl_*` —— 整帧单 EGLImage
+  导入（EGL_EXT_image_dma_buf_import，per-plane fd/offset/pitch），
+  modifier 走 _modifiers 扩展；无 modifier 通道且非线性时返回 0
+  （诚实失败，不做 shader detile）。独立成 libucodec-egl.so，只链
+  EGL+GLESv2。
+- 解码 `output=DMABUF` 的导出逻辑在 `src/common/format.cpp` 的
+  `export_dmabuf_frame`（VAAPI surface → av_hwframe_map → 展平 →
+  `ucodec_dmabuf_frame`；r600 双 layer R8+GR88 与 Intel 单 layer NV12
+  统一），fd 生命周期由 vaapi_decoder 的 RAII 帧持有至回调返回。
+- S4：encoder 侧 `encode_dmabuf`（DRM_PRIME 直入 VAAPI）。
+
+不变式（DESIGN §2.3）：DMABUF 输出路径禁止隐式 hwdownload——
+RAM 路径统一走 `ff::hw_transfer()`（DMABUF 回调作用域内 Debug 断言
+/Release EPERM）。

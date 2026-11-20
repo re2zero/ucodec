@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+# E2E dev-package closed loop (S7): stage-install the build tree, then
+# build a fresh consumer project against the staged prefix with plain
+# find_package(ucodec) - no source tree, no FFmpeg/libva headers needed.
+# Proves the dev payload is self-sufficient: package config + version
+# file + headers + sonames.
+#
+# Gate:
+#   - find_package(ucodec REQUIRED) succeeds; both imported targets
+#     exist (ucodec::ucodec, ucodec::ucodec-egl)
+#   - consumer compiles + links against the staged .so with the
+#     installed headers only
+#   - binary runs (LD_LIBRARY_PATH to the staged lib) and prints the
+#     version macros via the probe reason accessor
+#
+# ASan builds: the consumer is compiled with matching sanitizer flags -
+# a plain executable against an ASan .so dies at load ("ASan runtime
+# does not come first in initial library list").
+set -euo pipefail
+
+BUILD_DIR="${1:?usage: run_e2e_dev_config.sh <binary-dir>}"
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+echo "E2E dev-config: staging install of $BUILD_DIR"
+cmake --install "$BUILD_DIR" --prefix "$STAGE/usr" > /dev/null
+
+# [[ ]] never glob-expands: locate the config with find (GNUInstallDirs
+# may yield a multiarch lib dir), don't guess.
+CONFIG="$(find "$STAGE/usr" -name ucodecConfig.cmake -print -quit)"
+[[ -n "$CONFIG" ]] || { echo "FAIL: package config not staged"; exit 1; }
+
+# Match the library's sanitizer flags so the consumer .so load works.
+SAN_FLAGS=""
+if grep -q '^UCODEC_ENABLE_ASAN:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt"; then
+    SAN_FLAGS="-fsanitize=address -fno-omit-frame-pointer"
+fi
+
+CONS="$STAGE/consumer"
+mkdir -p "$CONS/src"
+
+cat > "$CONS/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.16)
+project(ucodec_consumer C)
+find_package(ucodec REQUIRED CONFIG)
+if(NOT TARGET ucodec::ucodec OR NOT TARGET ucodec::ucodec-egl)
+    message(FATAL_ERROR "imported targets missing from package config")
+endif()
+add_executable(consumer src/consumer.c)
+target_link_libraries(consumer PRIVATE ucodec::ucodec ucodec::ucodec-egl)
+EOF
+
+cat > "$CONS/src/consumer.c" <<'EOF'
+/* Dev-package consumer (S7): installed headers only, no build tree. */
+#include <stdio.h>
+#include <ucodec/ucodec.h>
+#include <ucodec/ucodec_egl.h>
+
+int main(void)
+{
+    /* Cheap, machine-independent checks: the accessors must exist and
+     * the installed headers must carry the same version the package
+     * config was generated from. */
+    const char* reason = ucodec_probe_last_reason();
+    if (reason == NULL)
+        return 2;
+    printf("consumer: ucodec %d.%d.%d, egl header ok\n",
+           UCODEC_VERSION_MAJOR, UCODEC_VERSION_MINOR,
+           UCODEC_VERSION_PATCH);
+    return 0;
+}
+EOF
+
+echo "E2E dev-config: building consumer against staged prefix"
+cmake -S "$CONS" -B "$CONS/build" \
+    -DCMAKE_PREFIX_PATH="$STAGE/usr" \
+    -DCMAKE_C_FLAGS="$SAN_FLAGS" \
+    -DCMAKE_EXE_LINKER_FLAGS="$SAN_FLAGS" > /dev/null
+cmake --build "$CONS/build" > /dev/null
+
+# GNUInstallDirs may yield a multiarch lib dir - locate it, don't guess.
+LIBDIR="$(dirname "$(find "$STAGE/usr" -name 'libucodec.so.1' -print -quit)")"
+[[ -n "$LIBDIR" ]] || { echo "FAIL: staged libucodec.so.1 not found"; exit 1; }
+
+LD_LIBRARY_PATH="$LIBDIR" "$CONS/build/consumer"
+echo "E2E dev-config OK: find_package(ucodec) + headers + link + run closed"

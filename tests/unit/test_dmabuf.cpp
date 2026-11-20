@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* DMA-BUF output tests (S3). Machine-adaptive like test_nvenc:
+ * - every machine: config semantics, chain-exhaustion error codes, ram cb
+ *   never fires on dmabuf sessions;
+ * - VAAPI machines: real export round - frame count/pts from the embedded
+ *   vector, fd alive inside the callback and dead right after, plane
+ *   layout sane (NV12: 2 planes, stride >= width), fd count stable (no
+ *   leak across frames);
+ * - NVENC builds without VAAPI: nvdec hop refusal recorded in reason. */
+#include "test_util.h"
+
+#include <gtest/gtest.h>
+
+#include <fcntl.h>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include <dirent.h>
+
+using namespace ucodec_test;
+
+namespace {
+
+int open_fd_count() {
+    int n = 0;
+    if (DIR* d = ::opendir("/proc/self/fd")) {
+        while (readdir(d) != nullptr) ++n;
+        closedir(d);
+    }
+    return n;
+}
+
+struct DmaInfo {
+    int frames = 0;
+    int64_t first_pts = 0, last_pts = -1;
+    bool pts_monotonic = true;
+    bool fd_alive_in_cb = true;
+    bool layout_ok = true;
+    uint32_t fourcc = 0;
+    uint64_t modifier = 0;
+    int planes = 0;
+    uint32_t stride0 = 0;
+    int width = 0, height = 0;
+    /* filled by the sink to probe fd lifetime after callback returns */
+    int last_fd = -1;
+
+    static void cb(const ucodec_dmabuf_frame* f, void* user) {
+        auto* c = static_cast<DmaInfo*>(user);
+        ++c->frames;
+        if (c->frames == 1) {
+            c->first_pts = f->pts;
+            c->fourcc = f->drm_format;
+            c->modifier = f->modifier;
+            c->planes = f->plane_count;
+            c->stride0 = f->stride[0];
+            c->width = f->width;
+            c->height = f->height;
+        }
+        for (int i = 0; i < f->plane_count; ++i)
+            if (::fcntl(f->fd[i], F_GETFD) == -1) c->fd_alive_in_cb = false;
+        if (f->pts <= c->last_pts && c->last_pts != -1) c->pts_monotonic = false;
+        c->last_pts = f->pts;
+        c->last_fd = f->fd[0];
+    }
+};
+
+struct RamProbe {
+    int frames = 0;
+    static void cb(const ucodec_frame*, void* user) {
+        ++static_cast<RamProbe*>(user)->frames;
+    }
+};
+
+bool vaapi_available() {
+    ucodec_probe_result r;
+    if (ucodec_probe(&r) != UCODEC_OK) return false;
+    return r.has_vaapi != 0;
+}
+
+bool nvdec_available() {
+    ucodec_probe_result r;
+    if (ucodec_probe(&r) != UCODEC_OK) return false;
+    return r.has_nvdec != 0;
+}
+
+ucodec_dec_config dmabuf_cfg(const char* codec) {
+    ucodec_dec_config c{};
+    c.codec = codec;
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 8;
+    c.output = UCODEC_OUTPUT_DMABUF;
+    return c;
+}
+
+} // namespace
+
+TEST(DmabufOutput, NoHwChainFailsWithHonestCode) {
+    /* Machine-independent outcome shape: DMABUF output must either create
+     * a session (VAAPI) or fail with NO_DEVICE / HW_FAILED - never
+     * silently downgrade to a RAM-serving software session. */
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+
+    ucodec_dec_config c = dmabuf_cfg("h264");
+    ucodec_decoder* d = nullptr;
+    const ucodec_status st = ucodec_decoder_create(&c, &d);
+    if (st == UCODEC_OK) {
+        EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(d));
+        ucodec_decoder_destroy(d);
+        return;
+    }
+    ASSERT_TRUE(st == UCODEC_ERR_NO_DEVICE || st == UCODEC_ERR_HW_FAILED)
+        << "st=" << st;
+    EXPECT_EQ(nullptr, d);
+    if (r.has_vaapi || r.has_nvdec) {
+        EXPECT_EQ(UCODEC_ERR_HW_FAILED, st)
+            << "hardware present: the hw chain must fail loudly";
+    } else {
+        EXPECT_EQ(UCODEC_ERR_NO_DEVICE, st)
+            << "no hardware at all";
+    }
+}
+
+TEST(DmabufOutput, NvdecRefusalRecorded) {
+    if (!nvdec_available()) GTEST_SKIP() << "no NVDEC on this machine/build";
+    if (vaapi_available()) GTEST_SKIP() << "VAAPI answers first; nothing to refuse";
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    ASSERT_EQ(0, r.has_vaapi);
+    ASSERT_EQ(1, r.has_nvdec);
+
+    ucodec_dec_config c = dmabuf_cfg("h264");
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_ERR_HW_FAILED, ucodec_decoder_create(&c, &d))
+        << "reason trail: nvdec dmabuf refusal must surface as HW_FAILED";
+}
+
+TEST(DmabufOutput, ExportRoundtripOnVaapi) {
+    if (!vaapi_available()) GTEST_SKIP() << "no VAAPI on this machine";
+
+    ucodec_dec_config c = dmabuf_cfg("h264");
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ASSERT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(d));
+
+    /* ram cb must never fire on a dmabuf session */
+    RamProbe rp;
+    ucodec_decoder_set_ram_cb(d, RamProbe::cb, &rp);
+
+    DmaInfo info;
+    ucodec_decoder_set_dmabuf_cb(d, DmaInfo::cb, &info);
+
+    const int fds_before = open_fd_count();
+    /* whole stream as one packet: NAL-by-NAL feeding is tolerated by the
+     * software decoder but r600's hw path errors on fragmented access
+     * units (verified on the AMD machine) */
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_decoder_decode(d, testvec::h264_annexb,
+                                    testvec::h264_annexb_len, 42));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+
+    EXPECT_EQ(rp.frames, 0);
+    /* Feeding the whole stream as one packet yields exactly one frame on
+     * EVERY decoder (libavcodec treats one packet as one access unit;
+     * measured on sw AND r600 hw, independent of stream params - the old
+     * "UVD slice quirk" story was a misattribution, see HANDOFF session 4).
+     * Frame completeness with per-AU feeding of a real stream is E2E-4's
+     * contract (24/24 on the same r600 machine), so here >= 1 exported
+     * frame with a sane descriptor is the contract. */
+    EXPECT_GE(info.frames, 1);
+    EXPECT_TRUE(info.pts_monotonic);
+    EXPECT_TRUE(info.fd_alive_in_cb);
+    EXPECT_EQ(42, info.first_pts);
+    EXPECT_EQ(2, info.planes) << "NV12: luma + interleaved chroma";
+    EXPECT_GE(info.stride0, static_cast<uint32_t>(info.width));
+    EXPECT_EQ(64, info.width);
+    EXPECT_EQ(64, info.height);
+    /* fourcc: NV12 == fourcc_code('N','V','1','2') = 0x3231564e
+     * (single-layer export; r600's R8+GR88 two-layer export is flattened
+     * by the library into the same NV12 descriptor) */
+    EXPECT_EQ(0x3231564eu, info.fourcc);
+    /* fd recorded in the last callback must be closed once it returned */
+    EXPECT_EQ(-1, ::fcntl(info.last_fd, F_GETFD))
+        << "fd must die with the callback scope";
+    /* no fd leak across the whole decode */
+    EXPECT_EQ(fds_before, open_fd_count());
+
+    ucodec_decoder_destroy(d);
+}
+
+TEST(DmabufOutput, InjectedErrorsNeverSwitchToSw) {
+    if (!vaapi_available()) GTEST_SKIP() << "no VAAPI on this machine";
+    ::setenv("UCODEC_INJECT_DECODE_ERRORS", "3", 1);
+
+    ucodec_dec_config c = dmabuf_cfg("h264");
+    c.max_consecutive_errors = 2;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    DmaInfo info;
+    ucodec_decoder_set_dmabuf_cb(d, DmaInfo::cb, &info);
+
+    int errors = 0;
+    if (ucodec_decoder_decode(d, testvec::h264_annexb,
+                              testvec::h264_annexb_len, 0) != UCODEC_OK)
+        ++errors;
+    EXPECT_GE(errors, 1) << "injected errors surface";
+    EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(d))
+        << "dmabuf sessions never rebuild on software";
+
+    ::unsetenv("UCODEC_INJECT_DECODE_ERRORS");
+    /* session still answers once injection window is over */
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_decoder_decode(d, testvec::h264_annexb,
+                                    testvec::h264_annexb_len, 1));
+    ucodec_decoder_destroy(d);
+}

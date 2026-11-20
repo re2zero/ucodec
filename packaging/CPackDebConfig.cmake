@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+# CPack / CPackDeb configuration.
+# Produces: libucodec0 (runtime), libucodec-egl0 (EGL helper),
+# libucodec-dev (headers + .so symlinks). Binary package names follow
+# the SONAME major (libucodec.so.0 for the 0.x series).
+
+set(CPACK_PACKAGE_NAME "ucodec")
+set(CPACK_PACKAGE_VENDOR "ucodec project")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "Hardware-first H.264/HEVC codec library for Linux (VAAPI + software fallback)")
+# NVENC builds carry a "+nvenc" version suffix (S7, DESIGN §3.5 debt):
+# same SONAME, but the distribution artifact is unambiguous - default
+# and NVENC debs can share a directory, and the dev package's
+# (= ${CPACK_PACKAGE_VERSION}) pin follows automatically.
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+if(UCODEC_ENABLE_NVENC)
+    string(APPEND CPACK_PACKAGE_VERSION "+nvenc")
+endif()
+set(CPACK_PACKAGE_CONTACT "ucodec maintainers <ucodec@localhost>")
+
+set(CPACK_GENERATOR DEB)
+set(CPACK_DEB_COMPONENT_INSTALL ON)
+set(CPACK_COMPONENTS_ALL runtime dev egl)
+
+# -- runtime: libucodec0 ------------------------------------------------
+set(CPACK_DEBIAN_RUNTIME_PACKAGE_NAME "libucodec0")
+set(CPACK_DEBIAN_RUNTIME_PACKAGE_SECTION "libs")
+set(CPACK_DEBIAN_RUNTIME_PACKAGE_PRIORITY "optional")
+# dpkg-shlibdeps computes Depends: libavcodec60, libva2, libdrm2, libc6 ...
+set(CPACK_DEBIAN_RUNTIME_PACKAGE_SHLIBDEPS ON)
+
+# -- egl: libucodec-egl0 (S3) -------------------------------------------
+set(CPACK_DEBIAN_EGL_PACKAGE_NAME "libucodec-egl0")
+set(CPACK_DEBIAN_EGL_PACKAGE_SECTION "libs")
+set(CPACK_DEBIAN_EGL_PACKAGE_PRIORITY "optional")
+# shlibdeps: libegl1, libgles2, libc6
+set(CPACK_DEBIAN_EGL_PACKAGE_SHLIBDEPS ON)
+
+# -- dev: libucodec-dev --------------------------------------------------
+set(CPACK_DEBIAN_DEV_PACKAGE_NAME "libucodec-dev")
+set(CPACK_DEBIAN_DEV_PACKAGE_SECTION "libdevel")
+set(CPACK_DEBIAN_DEV_PACKAGE_PRIORITY "optional")
+set(CPACK_DEBIAN_DEV_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_DEV_PACKAGE_DEPENDS
+    "libucodec0 (= ${CPACK_PACKAGE_VERSION}), libucodec-egl0 (= ${CPACK_PACKAGE_VERSION})")
+
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_MAINTAINER "${CPACK_PACKAGE_CONTACT}")
+set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
+
+include(CPack)

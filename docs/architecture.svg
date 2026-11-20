@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="880" viewBox="0 0 980 880" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6e7781"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="980" height="880" fill="#ffffff"/>
+  <text x="24" y="30" font-size="16" font-weight="600" fill="#1f2328">ucodec — architecture</text>
+  <text x="24" y="50" font-size="12" fill="#57606a">hardware-first H.264/HEVC codec library · fallback chain VA-API → NVENC → SW, every hop recorded</text>
+
+  <!-- band 1: applications -->
+  <rect x="20" y="66" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="86" font-size="10.5" letter-spacing="0.6" fill="#57606a">APPLICATIONS</text>
+  <g>
+    <rect x="32" y="94" width="222" height="48" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="44" y="114" font-size="12" font-weight="500" fill="#1f2328">Remote desktop</text>
+    <text x="44" y="132" font-size="11" fill="#57606a">controlled end · encoder</text>
+    <rect x="266" y="94" width="222" height="48" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="278" y="114" font-size="12" font-weight="500" fill="#1f2328">Remote desktop</text>
+    <text x="278" y="132" font-size="11" fill="#57606a">controller end · decode + render</text>
+    <rect x="500" y="94" width="222" height="48" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="512" y="114" font-size="12" font-weight="500" fill="#1f2328">Screen recorder</text>
+    <text x="512" y="132" font-size="11" fill="#57606a">continuous encode</text>
+    <rect x="734" y="94" width="222" height="48" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="746" y="114" font-size="12" font-weight="500" fill="#1f2328">Player / media app</text>
+    <text x="746" y="132" font-size="11" fill="#57606a">decode + render subset</text>
+  </g>
+
+  <line x1="490" y1="158" x2="490" y2="186" stroke="#6e7781" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="504" y="176" font-size="11" fill="#57606a">link the C API — self-contained headers, zero FFmpeg header exposure</text>
+
+  <!-- band 2: public C API -->
+  <rect x="20" y="188" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="208" font-size="10.5" letter-spacing="0.6" fill="#57606a">PUBLIC C API (C11)</text>
+  <g>
+    <rect x="32" y="216" width="580" height="48" rx="7" fill="#dafbe1" stroke="#4ac26b"/>
+    <text x="44" y="236" font-size="12" font-weight="500" fill="#1f2328">ucodec.h</text>
+    <text x="44" y="254" font-size="11" fill="#57606a">probe · encode · decode · dmabuf — POD structs, opaque handles, callbacks</text>
+    <rect x="624" y="216" width="332" height="48" rx="7" fill="#dafbe1" stroke="#4ac26b"/>
+    <text x="636" y="236" font-size="12" font-weight="500" fill="#1f2328">ucodec_egl.h</text>
+    <text x="636" y="254" font-size="11" fill="#57606a">EGLImage render helper (own .so)</text>
+  </g>
+
+  <line x1="490" y1="280" x2="490" y2="308" stroke="#6e7781" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="504" y="298" font-size="11" fill="#57606a">sessions created per probe result — every hop kept in path_reason</text>
+
+  <!-- band 3: orchestration -->
+  <rect x="20" y="310" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="330" font-size="10.5" letter-spacing="0.6" fill="#57606a">ORCHESTRATION — libucodec.so (pure orchestration, no codec implementation of its own)</text>
+  <g>
+    <rect x="32" y="338" width="176" height="48" rx="7" fill="#fff3c4" stroke="#d4a72c"/>
+    <text x="44" y="358" font-size="12" font-weight="500" fill="#1f2328">Probe discovery</text>
+    <text x="44" y="376" font-size="11" fill="#57606a">trial encode/decode per node</text>
+    <rect x="216" y="338" width="176" height="48" rx="7" fill="#fff3c4" stroke="#d4a72c"/>
+    <text x="228" y="358" font-size="12" font-weight="500" fill="#1f2328">Encoder state machine</text>
+    <text x="228" y="376" font-size="11" fill="#57606a">VAAPI → NVENC → SW hops</text>
+    <rect x="400" y="338" width="176" height="48" rx="7" fill="#fff3c4" stroke="#d4a72c"/>
+    <text x="412" y="358" font-size="12" font-weight="500" fill="#1f2328">Decoder state machine</text>
+    <text x="412" y="376" font-size="11" fill="#57606a">RAM/DMABUF + online switch</text>
+    <rect x="584" y="338" width="176" height="48" rx="7" fill="#fff3c4" stroke="#d4a72c"/>
+    <text x="596" y="358" font-size="12" font-weight="500" fill="#1f2328">Handle registry</text>
+    <text x="596" y="376" font-size="11" fill="#57606a">destroy → INVALID_ARG, never crash</text>
+    <rect x="768" y="338" width="176" height="48" rx="7" fill="#fff3c4" stroke="#d4a72c"/>
+    <text x="780" y="358" font-size="12" font-weight="500" fill="#1f2328">Logging (ULOG)</text>
+    <text x="780" y="376" font-size="11" fill="#57606a">reason strings always on</text>
+  </g>
+
+  <line x1="490" y1="402" x2="490" y2="430" stroke="#6e7781" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="504" y="420" font-size="11" fill="#57606a">three paths + independent EGL sidecar module</text>
+
+  <!-- band 4: paths -->
+  <rect x="20" y="432" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="452" font-size="10.5" letter-spacing="0.6" fill="#57606a">PATH IMPLEMENTATIONS</text>
+  <g>
+    <rect x="32" y="460" width="222" height="48" rx="7" fill="#f3e8ff" stroke="#a371f7"/>
+    <text x="44" y="480" font-size="12" font-weight="500" fill="#1f2328">SW path</text>
+    <text x="44" y="498" font-size="11" fill="#57606a">x264 / x265 / native decode</text>
+    <rect x="266" y="460" width="222" height="48" rx="7" fill="#f3e8ff" stroke="#a371f7"/>
+    <text x="278" y="480" font-size="12" font-weight="500" fill="#1f2328">VAAPI path</text>
+    <text x="278" y="498" font-size="11" fill="#57606a">hwupload/download · DRM_PRIME map</text>
+    <rect x="500" y="460" width="222" height="48" rx="7" fill="#f3e8ff" stroke="#a371f7"/>
+    <text x="512" y="480" font-size="12" font-weight="500" fill="#1f2328">NVENC / NVDEC path</text>
+    <text x="512" y="498" font-size="11" fill="#57606a">optional build · runtime dlopen</text>
+    <rect x="734" y="460" width="222" height="48" rx="7" fill="#f3e8ff" stroke="#a371f7" stroke-dasharray="5 3"/>
+    <text x="746" y="480" font-size="12" font-weight="500" fill="#1f2328">EGL module</text>
+    <text x="746" y="498" font-size="11" fill="#57606a">dmabuf → EGLImage · libucodec-egl.so</text>
+  </g>
+
+  <line x1="490" y1="524" x2="490" y2="552" stroke="#6e7781" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="504" y="542" font-size="11" fill="#57606a">dynamic linking (NEEDED) + runtime dlopen</text>
+
+  <!-- band 5: external deps -->
+  <rect x="20" y="554" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="574" font-size="10.5" letter-spacing="0.6" fill="#57606a">EXTERNAL LIBRARIES (unpinned)</text>
+  <g>
+    <rect x="32" y="582" width="222" height="48" rx="7" fill="#fff1e5" stroke="#fb8c28"/>
+    <text x="44" y="602" font-size="12" font-weight="500" fill="#1f2328">libavcodec · libavutil</text>
+    <text x="44" y="620" font-size="11" fill="#57606a">FFmpeg (version-unpinned)</text>
+    <rect x="266" y="582" width="222" height="48" rx="7" fill="#fff1e5" stroke="#fb8c28"/>
+    <text x="278" y="602" font-size="12" font-weight="500" fill="#1f2328">libva · libva-drm</text>
+    <text x="278" y="620" font-size="11" fill="#57606a">VA-API access</text>
+    <rect x="500" y="582" width="222" height="48" rx="7" fill="#fff1e5" stroke="#fb8c28"/>
+    <text x="512" y="602" font-size="12" font-weight="500" fill="#1f2328">libEGL · libGLESv2</text>
+    <text x="512" y="620" font-size="11" fill="#57606a">EGL module only</text>
+    <rect x="734" y="582" width="222" height="48" rx="7" fill="#fff1e5" stroke="#fb8c28" stroke-dasharray="5 3"/>
+    <text x="746" y="602" font-size="12" font-weight="500" fill="#1f2328">libnvidia-encode · -cuvid</text>
+    <text x="746" y="620" font-size="11" fill="#57606a">dlopen, optional</text>
+  </g>
+
+  <line x1="490" y1="646" x2="490" y2="674" stroke="#6e7781" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="504" y="664" font-size="11" fill="#57606a">kernel &amp; hardware</text>
+
+  <!-- band 6: platform -->
+  <rect x="20" y="676" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="696" font-size="10.5" letter-spacing="0.6" fill="#57606a">PLATFORM</text>
+  <g>
+    <rect x="32" y="704" width="296" height="48" rx="7" fill="#f6f8fa" stroke="#8c959f"/>
+    <text x="44" y="724" font-size="12" font-weight="500" fill="#1f2328">DRM render nodes</text>
+    <text x="44" y="742" font-size="11" fill="#57606a">/dev/dri/renderD* enumeration</text>
+    <rect x="340" y="704" width="296" height="48" rx="7" fill="#f6f8fa" stroke="#8c959f"/>
+    <text x="352" y="724" font-size="12" font-weight="500" fill="#1f2328">VA drivers</text>
+    <text x="352" y="742" font-size="11" fill="#57606a">Mesa · Intel media-driver · NVIDIA</text>
+    <rect x="648" y="704" width="308" height="48" rx="7" fill="#f6f8fa" stroke="#8c959f"/>
+    <text x="660" y="724" font-size="12" font-weight="500" fill="#1f2328">GPU media engines</text>
+    <text x="660" y="742" font-size="11" fill="#57606a">UVD · VCE · Gen media · NVENC ASIC</text>
+  </g>
+
+  <!-- data flows -->
+  <text x="24" y="796" font-size="10.5" letter-spacing="0.6" fill="#57606a">DATA FLOWS</text>
+  <g>
+    <rect x="20" y="806" width="296" height="60" rx="7" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="32" y="826" font-size="11.5" font-weight="500" fill="#1f2328">A · controlled end</text>
+    <text x="32" y="843" font-size="11" fill="#57606a">capture → encode_ram / encode_dmabuf</text>
+    <text x="32" y="858" font-size="11" fill="#57606a">→ packet cb (pts · dts · key) → network</text>
+    <rect x="340" y="806" width="296" height="60" rx="7" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="352" y="826" font-size="11.5" font-weight="500" fill="#1f2328">B · controller end</text>
+    <text x="352" y="843" font-size="11" fill="#57606a">packets → decode → RAM frame or dmabuf fd</text>
+    <text x="352" y="858" font-size="11" fill="#57606a">→ ucodec_egl import → zero-copy draw</text>
+    <rect x="660" y="806" width="296" height="60" rx="7" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="672" y="826" font-size="11.5" font-weight="500" fill="#1f2328">C · recording</text>
+    <text x="672" y="843" font-size="11" fill="#57606a">continuous encode (B-frames, GOP)</text>
+    <text x="672" y="858" font-size="11" fill="#57606a">muxing by the caller — no muxer in library</text>
+  </g>
+</svg>

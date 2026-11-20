@@ -1,0 +1,18 @@
+# LSan suppressions for the ucodec ASan gate (-DUCODEC_ENABLE_ASAN=ON).
+# Scope: third-party libraries whose teardown leaks are outside this
+# project's control. Anything allocated by ucodec itself must stay clean.
+
+# x265 leaks its thread pools / lookahead allocations at encoder close
+# (long-standing upstream behavior; deepin 25 ships libx265.so.199).
+leak:x265
+
+# libdbus caches shared connections for the process lifetime (used by the
+# NVIDIA/Mesa EGL stack); they outlive eglTerminate by design.
+leak:libdbus-1
+
+# Mesa VA drivers (r600_drv_video.so etc.) leave allocations behind after
+# vaTerminate (verified: r600 on deepin 25, 1344 bytes per process). The
+# same teardown leftovers surface as direct libgallium frames in other
+# processes (seen in the e2e player harness).
+leak:_drv_video
+leak:libgallium

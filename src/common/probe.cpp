@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+#include "probe.h"
+
+#include "ffmpeg_util.h"
+#include "probe_cuda.h"
+#include "test_vectors.h"
+#include "uc_log.h"
+
+extern "C" {
+#include <va/va.h>
+#include <va/va_drm.h>
+}
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <vector>
+
+namespace ucodec {
+
+namespace {
+
+/* Env helpers: read once per process so tests can rely on stability. */
+bool env_flag(const char* name) {
+    const char* v = ::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
+std::string env_str(const char* name) {
+    const char* v = ::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+/* Enumerate /dev/dri/renderD*, numerically sorted. */
+std::vector<std::string> enumerate_render_nodes() {
+    std::vector<std::string> nodes;
+    DIR* dir = ::opendir("/dev/dri");
+    if (!dir) return nodes;
+    while (struct dirent* de = ::readdir(dir)) {
+        std::string name(de->d_name);
+        if (name.compare(0, 7, "renderD") == 0) {
+            char* end = nullptr;
+            long n = std::strtol(name.c_str() + 7, &end, 10);
+            if (end && *end == '\0' && n >= 0)
+                nodes.push_back("/dev/dri/" + name);
+        }
+    }
+    ::closedir(dir);
+    std::sort(nodes.begin(), nodes.end()); /* renderD128 < renderD129 ... */
+    return nodes;
+}
+
+/* vaInitialize on a node. Returns true and fills driver string. */
+bool try_va_init(const std::string& node, std::string* driver) {
+    int fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        ULOG_DEBUG("probe: open %s failed: %s", node.c_str(), std::strerror(errno));
+        return false;
+    }
+    VADisplay va = vaGetDisplayDRM(fd);
+    if (!va) {
+        ULOG_DEBUG("probe: vaGetDisplayDRM(%s) returned NULL", node.c_str());
+        ::close(fd);
+        return false;
+    }
+    int major = 0, minor = 0;
+    VAStatus st = vaInitialize(va, &major, &minor);
+    if (st != VA_STATUS_SUCCESS) {
+        ULOG_DEBUG("probe: vaInitialize(%s) failed: %d", node.c_str(), st);
+        /* vaTerminate on a failed init is legal and frees the display +
+         * driver contexts libva already allocated (verified with ASan on
+         * libva 2.22: without it 880 bytes leak on every failed node) */
+        vaTerminate(va);
+        ::close(fd);
+        return false;
+    }
+    const char* drv = vaQueryVendorString(va);
+    driver->assign(drv ? drv : "");
+    ULOG_INFO("probe: VAAPI up on %s (va %d.%d, driver: %s)", node.c_str(),
+              major, minor, driver->c_str());
+    vaTerminate(va);
+    ::close(fd);
+    return true;
+}
+
+/* ---- FFmpeg trials ------------------------------------------------- */
+
+ff::BufferRefPtr make_vaapi_device(const char* node) {
+    AVBufferRef* dev = nullptr;
+    int err = av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, node, nullptr, 0);
+    if (err < 0 || !dev) {
+        ULOG_DEBUG("probe: av_hwdevice_ctx_create(%s): %s", node,
+                   ff::err2str(err < 0 ? err : AVERROR_UNKNOWN).c_str());
+        return nullptr;
+    }
+    return ff::BufferRefPtr(dev);
+}
+
+bool trial_encode(const char* node, const char* encoder_name) {
+    ff::BufferRefPtr dev = make_vaapi_device(node);
+    if (!dev) return false;
+
+    ff::BufferRefPtr frames(av_hwframe_ctx_alloc(dev.get()));
+    if (!frames) return false;
+    auto* fi = reinterpret_cast<AVHWFramesContext*>(frames->data);
+    fi->format = AV_PIX_FMT_VAAPI;
+    fi->sw_format = AV_PIX_FMT_NV12;
+    fi->width = 64;
+    fi->height = 64;
+    if (av_hwframe_ctx_init(frames.get()) < 0) return false;
+
+    const AVCodec* codec = avcodec_find_encoder_by_name(encoder_name);
+    if (!codec) return false;
+    ff::CodecCtxPtr ctx(avcodec_alloc_context3(codec));
+    if (!ctx) return false;
+    ctx->time_base = {1, 25};
+    ctx->framerate = {25, 1};
+    ctx->width = 64;
+    ctx->height = 64;
+    ctx->pix_fmt = AV_PIX_FMT_VAAPI;
+    ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
+    ctx->bit_rate = 200000;
+    ctx->hw_frames_ctx = av_buffer_ref(frames.get());
+    if (!ctx->hw_frames_ctx) return false;
+    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
+
+    /* one NV12 software frame -> hw frame -> encoder */
+    ff::FramePtr sw(av_frame_alloc());
+    sw->format = AV_PIX_FMT_NV12;
+    sw->width = 64;
+    sw->height = 64;
+    if (av_frame_get_buffer(sw.get(), 32) < 0) return false;
+    av_frame_make_writable(sw.get());
+    /* fill with grey */
+    std::memset(sw->data[0], 0x80, static_cast<size_t>(sw->linesize[0]) * 64);
+    std::memset(sw->data[1], 0x80, static_cast<size_t>(sw->linesize[1]) * 32);
+
+    ff::FramePtr hw(av_frame_alloc());
+    if (av_hwframe_get_buffer(frames.get(), hw.get(), 0) < 0) return false;
+    if (av_hwframe_transfer_data(hw.get(), sw.get(), 0) < 0) return false;
+    hw->pict_type = AV_PICTURE_TYPE_NONE;
+    hw->pts = 0;
+
+    if (avcodec_send_frame(ctx.get(), hw.get()) < 0) return false;
+    if (avcodec_send_frame(ctx.get(), nullptr) < 0) return false;
+
+    ff::PacketPtr pkt(av_packet_alloc());
+    int got = 0;
+    while (true) {
+        int err = avcodec_receive_packet(ctx.get(), pkt.get());
+        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
+        if (err < 0) return false;
+        ++got;
+    }
+    return got > 0;
+}
+
+/* VAAPI decode goes through the generic hwaccel path: the *software*
+ * decoder + hw_device_ctx (there is no h264_vaapi named decoder in
+ * libavcodec - VAAPI is not nvdec/cuvid). Output frames are VA surfaces;
+ * counting them is enough for the probe. */
+bool trial_decode(const char* node, AVCodecID codec_id,
+                  const unsigned char* annexb, unsigned int len) {
+    ff::BufferRefPtr dev = make_vaapi_device(node);
+    if (!dev) return false;
+
+    const AVCodec* codec = avcodec_find_decoder(codec_id);
+    if (!codec) return false;
+    ff::CodecCtxPtr ctx(avcodec_alloc_context3(codec));
+    if (!ctx) return false;
+    ctx->hw_device_ctx = av_buffer_ref(dev.get());
+    if (!ctx->hw_device_ctx) return false;
+    /* hw surfaces or nothing: no silent software decode in the probe */
+    ctx->get_format = ff::require_vaapi_pixfmt;
+    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
+
+    ff::PacketPtr pkt(av_packet_alloc());
+    ff::FramePtr frame(av_frame_alloc());
+
+    /* Copy the embedded Annex-B chunk into a refcounted packet buffer;
+     * av_packet_from_data would take ownership and av_free() the static
+     * array, so use av_new_packet + memcpy. */
+    if (av_new_packet(pkt.get(), static_cast<int>(len)) < 0) return false;
+    std::memcpy(pkt->data, annexb, len);
+    int err = avcodec_send_packet(ctx.get(), pkt.get());
+    if (err < 0) return false;
+    avcodec_send_packet(ctx.get(), nullptr);
+
+    int frames = 0;
+    while (true) {
+        err = avcodec_receive_frame(ctx.get(), frame.get());
+        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
+        if (err < 0) return false;
+        ++frames;
+    }
+    return frames > 0;
+}
+
+} // namespace
+
+void run_hw_trials(const char* render_node, ucodec_probe_result* pub,
+                   std::string* reason) {
+    pub->has_vaapi_h264_enc = trial_encode(render_node, "h264_vaapi");
+    ULOG_INFO("probe: trial encode h264_vaapi on %s: %s", render_node,
+              pub->has_vaapi_h264_enc ? "ok" : "fail");
+    if (reason) *reason += "trial-enc-h264=" +
+                           std::string(pub->has_vaapi_h264_enc ? "ok" : "fail") + ";";
+    pub->has_vaapi_hevc_enc = trial_encode(render_node, "hevc_vaapi");
+    ULOG_INFO("probe: trial encode hevc_vaapi on %s: %s", render_node,
+              pub->has_vaapi_hevc_enc ? "ok" : "fail");
+    if (reason) *reason += "trial-enc-hevc=" +
+                           std::string(pub->has_vaapi_hevc_enc ? "ok" : "fail") + ";";
+    pub->has_vaapi_h264_dec =
+        trial_decode(render_node, AV_CODEC_ID_H264, testvec::h264_annexb,
+                     testvec::h264_annexb_len);
+    ULOG_INFO("probe: trial decode h264/vaapi on %s: %s", render_node,
+              pub->has_vaapi_h264_dec ? "ok" : "fail");
+    if (reason) *reason += "trial-dec-h264=" +
+                           std::string(pub->has_vaapi_h264_dec ? "ok" : "fail") + ";";
+    pub->has_vaapi_hevc_dec =
+        trial_decode(render_node, AV_CODEC_ID_HEVC, testvec::hevc_annexb,
+                     testvec::hevc_annexb_len);
+    ULOG_INFO("probe: trial decode hevc_vaapi on %s: %s", render_node,
+              pub->has_vaapi_hevc_dec ? "ok" : "fail");
+    if (reason) *reason += "trial-dec-hevc=" +
+                           std::string(pub->has_vaapi_hevc_dec ? "ok" : "fail") + ";";
+}
+
+const ProbeDetail& probe_cached() {
+    static ProbeDetail detail;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ProbeDetail& d = detail;
+        d.pub.has_vaapi = 0;
+        d.pub.has_nvenc = 0; /* S2 optional */
+        d.pub.has_nvdec = 0;
+        d.pub.render_node[0] = '\0';
+        d.pub.va_driver[0] = '\0';
+
+        d.forced_no_hw = env_flag("UCODEC_FORCE_NO_HW");
+        d.forced_hw_fail = env_flag("UCODEC_FORCE_HW_FAIL");
+
+        if (d.forced_no_hw) {
+            d.reason = "forced-no-hw (UCODEC_FORCE_NO_HW)";
+            ULOG_INFO("probe: %s", d.reason.c_str());
+            return;
+        }
+
+        if (d.forced_hw_fail) {
+            /* Simulate: render node present, vaInitialize ok, but every
+             * trial encode/decode fails (broken driver). Machine-
+             * independent so the three-state fallback tests run
+             * everywhere. */
+            std::string node = env_str("UCODEC_RENDER_NODE");
+            if (node.empty()) node = "/dev/dri/renderD128";
+            std::snprintf(d.pub.render_node, sizeof(d.pub.render_node), "%s",
+                          node.c_str());
+            d.pub.has_vaapi = 1;
+            d.reason = "forced-hw-fail (UCODEC_FORCE_HW_FAIL)";
+            ULOG_INFO("probe: %s", d.reason.c_str());
+            return;
+        }
+
+        /* Node selection: env override first, then enumeration. */
+        std::vector<std::string> nodes;
+        std::string override_node = env_str("UCODEC_RENDER_NODE");
+        if (!override_node.empty()) {
+            if (override_node == "none") {
+                d.reason = "no render node (UCODEC_RENDER_NODE=none)";
+                ULOG_INFO("probe: %s", d.reason.c_str());
+                return;
+            }
+            nodes.push_back(override_node);
+        } else {
+            nodes = enumerate_render_nodes();
+        }
+        if (nodes.empty()) {
+            d.reason = "no /dev/dri/renderD* present";
+            ULOG_INFO("probe: %s", d.reason.c_str());
+            return;
+        }
+
+        for (const auto& node : nodes) {
+            std::string driver;
+            if (!try_va_init(node, &driver)) {
+                d.reason += "vaInitialize(" + node + ")=fail;";
+                continue;
+            }
+            /* First node with working VAAPI wins. */
+            std::snprintf(d.pub.render_node, sizeof(d.pub.render_node), "%s",
+                          node.c_str());
+            std::snprintf(d.pub.va_driver, sizeof(d.pub.va_driver), "%s",
+                          driver.c_str());
+            d.pub.has_vaapi = 1;
+            d.reason += "vaapi-up(" + node + ");";
+            break;
+        }
+
+        /* CUDA trials run regardless of the VAAPI outcome: NVIDIA-only
+         * machines expose /dev/dri/renderD* yet have no VAAPI driver,
+         * and an NVIDIA NVENC build must still find its device. Skipped
+         * by the forced-no-hw / forced-hw-fail / node=none paths above
+         * (those early returns model "no GPU" / "all hw broken"). */
+        run_cuda_trials(&d.pub, &d.reason);
+
+        if (!d.pub.has_vaapi) {
+            d.reason += "no VAAPI-capable render node";
+            ULOG_INFO("probe: %s", d.reason.c_str());
+            return;
+        }
+
+        run_hw_trials(d.pub.render_node, &d.pub, &d.reason);
+    });
+    return detail;
+}
+
+} // namespace ucodec
+
+extern "C" ucodec_status ucodec_probe(ucodec_probe_result* out) {
+    if (!out) return UCODEC_ERR_INVALID_ARG;
+    const ucodec::ProbeDetail& d = ucodec::probe_cached();
+    *out = d.pub; /* POD copy */
+    return UCODEC_OK;
+}
+
+extern "C" const char* ucodec_probe_last_reason(void) {
+    /* probe_cached() is immutable after first call; the pointer stays
+     * valid for the process lifetime. */
+    return ucodec::probe_cached().reason.c_str();
+}

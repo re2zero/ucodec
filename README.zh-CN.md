@@ -1,0 +1,94 @@
+# ucodec
+
+English · [简体中文](README.zh-CN.md)
+
+Linux 硬件优先、软件自动回退的 **H.264/HEVC 编解码公共库**。
+纯 C++17 库体 + C11 公共 API，CMake 构建，deb 出包。
+
+## 许可证
+
+按接收方选择以 **MIT OR Apache-2.0** 双许可使用：
+
+- [LICENSES/MIT.txt](LICENSES/MIT.txt)
+- [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+
+全部一方源文件带 SPDX 头；许可全文存放于 `LICENSES/` 目录
+（REUSE 规范方式）。
+
+## 架构
+
+![architecture](docs/architecture.svg)
+
+## 能力面
+
+| 应用 | 复用 | 不进库 |
+|---|---|---|
+| 远程桌面 · 被控端 | 编码（RAM / DMA-BUF 输入，低延迟） | ACK 背压、QoS、网络 |
+| 远程桌面 · 控制端 | 解码 + EGL 渲染 | 同上 |
+| 屏幕录制应用 | 编码（连续码流，B 帧） | 封装、UI、分辨率协商 |
+| 播放器 / 媒体应用 | 解码 + EGL 渲染子集 | 解复用、时钟、seek、音视频同步 |
+
+回退链显式且全程留痕：`ucodec_probe` 每进程一次核验能力
+（逐 DRM 节点 `vaInitialize` + 试编/试解），会话按
+**VA-API → NVENC → SW** 逐跳创建，每跳写入
+`get_path_reason()`——绝不静默降级。
+
+## 技术栈与迁移性
+
+- 语言：C++17（库内部）/ C11（公共头）
+- 构建：CMake，组件化安装，双 deb 打包路径（见下）
+- **FFmpeg 不绑定版本**：库仅使用 libavcodec/libavutil 的
+  hwframe/hwcontext API 面（VA-API hwaccel、DRM_PRIME 帧映射、
+  试编解码）——6.1 全量验证、API 自 4.x 稳定，可迁移到任何提供
+  该 API 面的 FFmpeg 构建。SW 回退经 libavcodec
+  （x264 / x265 / 原生解码）。
+- libva / libdrm / EGL / GLESv2：运行时动态链接，公共头零泄漏
+- NVENC/NVDEC：可选构建（`-DUCODEC_ENABLE_NVENC=ON`），驱动
+  运行时 dlopen——deb 无硬依赖，无驱动机器诚实拒绝回退
+
+## 开源合规摘要（工程梳理，非法律意见）
+
+| 面 | 状态 |
+|---|---|
+| 本库 | MIT OR Apache-2.0 双许可 |
+| 依赖许可证 | libva / libdrm：MIT。FFmpeg：上游 LGPL-2.1+——**注意部分发行版构建直链 GPL-2+ 的 x264/x265，使组合作品实质 GPL**（FOSS 消费者无碍；专有调用方需 LGPL-only FFmpeg 构建） |
+| 专利池 | H.264：中（单一池、约 $0.20/台、年首 10 万台免、核心专利到期中）；HEVC：**高**（三池叠加、无免费内容豁免，商用前需 FTO）；MP4 容器：低（MPEG-4 Systems 专利基本到期——且本库不含复用器） |
+| deb | 每个 binary 包均带 `/usr/share/doc/<pkg>/copyright` |
+
+## 构建与验证
+
+```bash
+cmake -B build && cmake --build build -j
+cd build && ctest        # 单元 + E2E（25 项）
+```
+
+门禁：默认 / NVENC+Werror / ASan 三构建 25/25；soak 长稳
+（fd/RSS 漂移双门禁）；性能门禁 1080p ≥ 60 FPS。
+
+## 打包（deb）
+
+双路径、同一载荷：
+
+1. 快捷 — CPackDeb：
+
+   ```bash
+   cd build && cpack
+   # -> libucodec0 / libucodec-egl0 / libucodec-dev 三个 deb
+   ```
+
+2. 标准 — debhelper / dpkg：
+
+   ```bash
+   dpkg-buildpackage -us -uc -b
+   # -> 三个 deb 生成在源码树旁
+   ```
+
+包：`libucodec0`（运行时 + `ucodec-probe` CLI）· `libucodec-egl0`
+（零拷贝 EGL 辅助）· `libucodec-dev`（头文件 + CMake
+`find_package(ucodec)` config 与导入目标）。
+
+## 文档
+
+- [DESIGN](docs/DESIGN.md) — 已定设计决策
+- [API](docs/API.md) — 公共 API 语义
+- [TESTING](docs/TESTING.md) — 测试矩阵与门禁

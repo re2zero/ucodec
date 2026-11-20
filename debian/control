@@ -1,0 +1,42 @@
+Source: ucodec
+Section: libs
+Priority: optional
+Maintainer: ucodec maintainers <ucodec@localhost>
+Build-Depends:
+ debhelper-compat (= 13),
+ cmake,
+ libavcodec-dev,
+ libavutil-dev,
+ libva-dev,
+ libegl-dev,
+ libgles-dev
+Standards-Version: 4.6.2
+
+Package: libucodec0
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Hardware-first H.264/HEVC codec library for Linux (runtime)
+ ucodec is a Linux codec library that prefers hardware encode/decode
+ (VA-API) and falls back automatically to software (libavcodec with
+ x264/x265). The fallback chain is explicit and always reported.
+ .
+ This package provides the runtime library and the ucodec-probe
+ capability discovery CLI.
+
+Package: libucodec-egl0
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: EGL dma-buf import helper for ucodec
+ Zero-copy rendering helper: imports decoded dma-buf frames as
+ EGLImages (libucodec-egl.so). Consumers that never render stay
+ free of the EGL/GLESv2 dependency chain.
+
+Package: libucodec-dev
+Section: libdevel
+Architecture: any
+Depends: libucodec0 (= ${binary:Version}), libucodec-egl0 (= ${binary:Version}), ${misc:Depends}
+Description: Development files for ucodec
+ Self-contained C headers plus the CMake package config with
+ imported targets ucodec::ucodec and ucodec::ucodec-egl
+ (find_package(ucodec) with zero find_dependency calls - the
+ installed .so NEEDED entries hold the real dependencies).

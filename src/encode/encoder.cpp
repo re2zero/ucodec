@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Public encoder API + hardware-first/software-fallback state machine.
+ *
+ * Decision order at create time (spec §2.1):
+ *   1. probe (cached): node found? vaInitialize ok? trial encode ok?
+ *   2. prefer_hw && usable hw  -> create VAAPI session at target size,
+ *      then NVENC if VAAPI did not yield a session (S2 chain);
+ *      exhausted-chain failure falls back / fails per allow_sw_fallback.
+ *   3. never silently degrade: every hop is recorded in path_reason.
+ */
+#include "encoder_impl.h"
+
+#include "../common/ffmpeg_util.h"
+#include "../common/handle_registry.h"
+#include "../common/probe.h"
+#include "../common/uc_log.h"
+
+#include <new>
+
+struct ucodec_encoder {
+    ucodec::EncConfig cfg;
+    std::unique_ptr<ucodec::IEncoderImpl> impl;
+    ucodec_path path = UCODEC_PATH_SW;
+    std::string path_reason;
+};
+
+namespace ucodec {
+
+namespace {
+
+bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
+                         std::string* reason) {
+    if (!c || !out) return false;
+    std::string codec = canonical_codec(c->codec);
+    if (codec.empty()) {
+        *reason = "codec must be \"h264\" or \"hevc\"";
+        return false;
+    }
+    if (c->width <= 0 || c->height <= 0) {
+        *reason = "width/height must be > 0";
+        return false;
+    }
+    if (c->width > 8192 || c->height > 8192) {
+        *reason = "width/height over 8192 unsupported";
+        return false;
+    }
+    if (c->fps <= 0 || c->fps > 240) {
+        *reason = "fps must be in 1..240";
+        return false;
+    }
+    if (c->bitrate <= 0) {
+        *reason = "bitrate must be > 0";
+        return false;
+    }
+    out->codec = codec;
+    out->width = c->width;
+    out->height = c->height;
+    out->fps = c->fps;
+    out->bitrate = c->bitrate;
+    out->low_latency = c->low_latency != 0;
+    out->prefer_hw = c->prefer_hw != 0;
+    out->allow_sw_fallback = c->allow_sw_fallback != 0;
+    return true;
+}
+
+} // namespace
+} // namespace ucodec
+
+extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
+                                               ucodec_encoder** out) {
+    if (!config || !out) return UCODEC_ERR_INVALID_ARG;
+
+    ucodec::EncConfig cfg;
+    std::string reason;
+    if (!ucodec::validate_enc_config(config, &cfg, &reason)) {
+        ULOG_WARN("encoder config rejected: %s", reason.c_str());
+        return UCODEC_ERR_INVALID_ARG;
+    }
+
+    auto* enc = new (std::nothrow) ucodec_encoder();
+    if (!enc) return UCODEC_ERR_INTERNAL;
+    enc->cfg = cfg;
+
+    const ucodec::ProbeDetail& probe = ucodec::probe_cached();
+
+    if (cfg.prefer_hw) {
+        /* ---- hw hop 1: VAAPI ---- */
+        if (!probe.pub.has_vaapi) {
+            reason = "no VAAPI device: " + probe.reason;
+            ULOG_INFO("encoder: %s", reason.c_str());
+            enc->path_reason += reason + ";";
+        } else {
+            const bool cap_bit = cfg.codec == "hevc" ? probe.pub.has_vaapi_hevc_enc
+                                                     : probe.pub.has_vaapi_h264_enc;
+            if (probe.forced_hw_fail) {
+                reason = "hw-forced-fail: encode trial suppressed";
+            } else if (!cap_bit) {
+                reason = "vaapi " + cfg.codec + " encode not supported by driver (trial)";
+            }
+            if (!reason.empty()) {
+                ULOG_INFO("encoder: %s", reason.c_str());
+                enc->path_reason += reason + ";";
+            } else {
+                std::string create_reason;
+                enc->impl = ucodec::create_vaapi_encoder(
+                    cfg, probe.pub.render_node, &create_reason);
+                if (enc->impl) {
+                    enc->path = UCODEC_PATH_VAAPI;
+                    enc->path_reason =
+                        "hw-ok(" + std::string(probe.pub.render_node) + ")";
+                    ULOG_INFO("encoder: VAAPI %s %dx%d on %s", cfg.codec.c_str(),
+                              cfg.width, cfg.height, probe.pub.render_node);
+                } else {
+                    reason = "vaapi session create failed: " + create_reason;
+                    ULOG_INFO("encoder: %s", reason.c_str());
+                    enc->path_reason += reason + ";";
+                }
+            }
+        }
+
+        /* ---- hw hop 2: NVENC (S2; no-op unless built + probed) ---- */
+        if (!enc->impl && probe.pub.has_nvenc) {
+            std::string create_reason;
+            enc->impl = ucodec::create_nvenc_encoder(cfg, &create_reason);
+            if (enc->impl) {
+                enc->path = UCODEC_PATH_NVENC;
+                enc->path_reason += "nvenc-ok";
+                ULOG_INFO("encoder: NVENC %s %dx%d", cfg.codec.c_str(),
+                          cfg.width, cfg.height);
+            } else {
+                reason = "nvenc session create failed: " + create_reason;
+                ULOG_INFO("encoder: %s", reason.c_str());
+                enc->path_reason += reason + ";";
+            }
+        }
+
+        /* ---- hw chain exhausted: SW per allow_sw_fallback, else fail ---- */
+        if (!enc->impl && !cfg.allow_sw_fallback) {
+            const std::string trail = enc->path_reason;
+            delete enc;
+            if (probe.pub.has_vaapi || probe.pub.has_nvenc) {
+                ULOG_WARN("encoder: hw chain failed (fallback denied): %s",
+                          trail.c_str());
+                return UCODEC_ERR_HW_FAILED;
+            }
+            ULOG_WARN("encoder: no usable hardware (fallback denied)");
+            return UCODEC_ERR_NO_DEVICE;
+        }
+    } else {
+        enc->path_reason = "forced-sw (prefer_hw=0)";
+    }
+
+    if (!enc->impl) {
+        std::string create_reason;
+        enc->impl = ucodec::create_sw_encoder(cfg, &create_reason);
+        if (!enc->impl) {
+            reason = "software encoder unavailable: " + create_reason;
+            ULOG_ERROR("encoder: %s", reason.c_str());
+            delete enc;
+            return UCODEC_ERR_SW_FAILED;
+        }
+        enc->path = UCODEC_PATH_SW;
+        if (enc->path_reason.empty()) enc->path_reason = "sw";
+        else enc->path_reason += " -> sw";
+    }
+
+    ucodec::handle_registry_add(enc);
+    *out = enc;
+    return UCODEC_OK;
+}
+
+extern "C" ucodec_status ucodec_encoder_encode_ram(
+    ucodec_encoder* enc, const ucodec_frame* frame,
+    ucodec_packet_cb on_packet, void* user) {
+    if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
+    if (!frame) return UCODEC_ERR_INVALID_ARG;
+    if (!on_packet) return UCODEC_ERR_INVALID_ARG;
+    return enc->impl->encode_ram(frame, on_packet, user);
+}
+
+extern "C" ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
+                                               ucodec_packet_cb on_packet,
+                                               void* user) {
+    if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
+    if (!on_packet) return UCODEC_ERR_INVALID_ARG;
+    return enc->impl->flush(on_packet, user);
+}
+
+extern "C" ucodec_status ucodec_encoder_encode_dmabuf(
+    ucodec_encoder* enc, const ucodec_dmabuf_frame* frame,
+    ucodec_packet_cb on_packet, void* user) {
+    if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
+    if (!frame || !on_packet) return UCODEC_ERR_INVALID_ARG;
+    const ucodec_status st = enc->impl->encode_dmabuf(frame, on_packet, user);
+    /* Non-VAAPI paths take system memory only (S2/S4 decisions): say so
+     * in the log instead of leaving a bare UNSUPPORTED. The session stays
+     * fully usable for encode_ram. */
+    if (st == UCODEC_ERR_UNSUPPORTED && enc->path != UCODEC_PATH_VAAPI) {
+        ULOG_INFO("encoder: dmabuf input not supported on the %s path",
+                  enc->path == UCODEC_PATH_NVENC ? "nvenc" : "software");
+    }
+    return st;
+}
+
+extern "C" ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc) {
+    if (!ucodec::handle_registry_contains(enc)) {
+        ULOG_ERROR("encoder: get_path on invalid handle");
+        return UCODEC_PATH_SW;
+    }
+    return enc->path;
+}
+
+extern "C" const char* ucodec_encoder_get_path_reason(ucodec_encoder* enc) {
+    if (!ucodec::handle_registry_contains(enc)) return "invalid handle";
+    return enc->path_reason.c_str();
+}
+
+extern "C" void ucodec_encoder_destroy(ucodec_encoder* enc) {
+    if (!enc || !ucodec::handle_registry_contains(enc)) return;
+    ucodec::handle_registry_remove(enc);
+    delete enc;
+}

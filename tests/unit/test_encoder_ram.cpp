@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Encoder RAM tests (software path forced; VAAPI RAM is exercised by the
+ * same assertions on capable CI machines via prefer_hw=1 in the "ok"
+ * fallback runner and by E2E-1). */
+#include "test_util.h"
+
+#include <algorithm>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace ucodec_test;
+
+namespace {
+
+ucodec_encoder* make_enc(const char* codec, int w, int h, int64_t bitrate,
+                         int low_latency = 1) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = w;
+    c.height = h;
+    c.fps = 30;
+    c.bitrate = bitrate;
+    c.low_latency = low_latency;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    return e;
+}
+
+int encode_n(ucodec_encoder* e, ucodec_test::YuvFrame* yuv, int n,
+             ucodec_test::PacketSink* sink) {
+    for (int i = 0; i < n; ++i) {
+        yuv->fill(i);
+        ucodec_status st =
+            ucodec_encoder_encode_ram(e, &yuv->frame, PacketSink::cb, sink);
+        if (st != UCODEC_OK) return st;
+    }
+    return ucodec_encoder_flush(e, PacketSink::cb, sink);
+}
+
+} // namespace
+
+TEST(EncoderRam, H264RoundTrip) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000);
+    ASSERT_NE(nullptr, e);
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 30, &sink));
+
+    /* 1. produced an Annex-B stream */
+    ASSERT_FALSE(sink.packets.empty());
+    for (const auto& p : sink.packets)
+        EXPECT_TRUE(ucodec_test::has_startcode(p.bytes.data(), p.bytes.size()));
+
+    /* 2. first packet carries a keyframe (IDR/SPS) */
+    EXPECT_TRUE(ucodec_test::packet_is_keyframe_h264(sink.packets.front().bytes.data(),
+                                                     sink.packets.front().bytes.size()));
+
+    /* 3. round trip: decode our own output, frame count must match */
+    ucodec_dec_config dc{};
+    dc.codec = "h264";
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : sink.packets)
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, p.bytes.data(),
+                                                   static_cast<int>(p.bytes.size()),
+                                                   p.pts));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    EXPECT_EQ(30u, fs.frames.size());
+    if (!fs.frames.empty()) {
+        EXPECT_EQ(320, fs.frames[0].width);
+        EXPECT_EQ(240, fs.frames[0].height);
+        EXPECT_EQ(UCODEC_FMT_YUV420P, fs.frames[0].format);
+    }
+    ucodec_decoder_destroy(d);
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, HevcRoundTrip) {
+    ucodec_encoder* e = make_enc("hevc", 320, 240, 800000);
+    ASSERT_NE(nullptr, e);
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 10, &sink));
+    ASSERT_FALSE(sink.packets.empty());
+
+    ucodec_dec_config dc{};
+    dc.codec = "hevc";
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : sink.packets)
+        ucodec_decoder_decode(d, p.bytes.data(),
+                              static_cast<int>(p.bytes.size()), p.pts);
+    ucodec_decoder_flush(d);
+    EXPECT_EQ(10u, fs.frames.size());
+    ucodec_decoder_destroy(d);
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, LowLatencyDeliversImmediately) {
+    /* zerolatency tune: every frame must produce its packet in the same
+     * encode call (no B-frame reordering delay). */
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000, /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    for (int i = 0; i < 10; ++i) {
+        sink.clear();
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb, &sink));
+        EXPECT_GE(sink.packets.size(), 1u) << "frame " << i;
+    }
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, BFrameRecordingSemantics) {
+    /* S7: low_latency=0 allows B-frames. Packets arrive in decode order
+     * with dts running ahead of pts; the callback also carries the
+     * encoder's own key flag. All four contracts are asserted here on
+     * the SW path (deterministic on every machine). */
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000, /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+
+    const int n = 40;
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, n, &sink));
+
+    /* 1. one packet per frame, nothing lost in the reorder */
+    ASSERT_EQ(static_cast<size_t>(n), sink.packets.size());
+
+    /* 2. dts strictly increasing across the whole session (decode order) */
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        ASSERT_LT(sink.packets[i - 1].dts, sink.packets[i].dts)
+            << "packet " << i;
+
+    /* 3. pts set == input frame order (presentation may be shuffled) */
+    std::vector<int64_t> pts_sorted;
+    pts_sorted.reserve(sink.packets.size());
+    for (const auto& p : sink.packets) pts_sorted.push_back(p.pts);
+    std::sort(pts_sorted.begin(), pts_sorted.end());
+    for (int64_t i = 0; i < n; ++i)
+        ASSERT_EQ(i, pts_sorted[static_cast<size_t>(i)]);
+
+    /* 4. key flag: first packet is key, and the count matches the
+     *    NAL-level keyframe packets in the stream. */
+    EXPECT_EQ(1, sink.packets.front().key);
+    int keys = 0, nal_keys = 0;
+    for (const auto& p : sink.packets) {
+        keys += p.key;
+        nal_keys += ucodec_test::packet_is_keyframe_h264(p.bytes.data(),
+                                                         p.bytes.size());
+    }
+    EXPECT_EQ(nal_keys, keys);
+    EXPECT_GE(keys, 1);
+
+    /* 5. round trip through the reordering: decode-order input must
+     *    yield all n frames, presentation order, no loss. */
+    ucodec_dec_config dc{};
+    dc.codec = "h264";
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : sink.packets)
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, p.bytes.data(),
+                                                   static_cast<int>(p.bytes.size()),
+                                                   p.pts));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ASSERT_EQ(static_cast<size_t>(n), fs.frames.size());
+    std::vector<int64_t> dec_pts;
+    for (const auto& f : fs.frames) dec_pts.push_back(f.pts);
+    std::sort(dec_pts.begin(), dec_pts.end());
+    for (int64_t i = 0; i < n; ++i)
+        ASSERT_EQ(i, dec_pts[static_cast<size_t>(i)]);
+    ucodec_decoder_destroy(d);
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, LowLatencyDtsEqualsPts) {
+    /* S7 contract, the other side: low_latency=1 emits no B-frames and
+     * delivers dts == pts on every packet (RA legs depend on it). */
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000, /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 30, &sink));
+    ASSERT_FALSE(sink.packets.empty());
+    for (const auto& p : sink.packets) {
+        EXPECT_EQ(p.pts, p.dts);
+        if (p.pts == 0) { EXPECT_EQ(1, p.key); }
+    }
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, BitrateAffectsOutputSize) {
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(640, 480);
+    /* textured frames so the two bitrates actually differ */
+    for (int i = 0; i < 20; ++i) {
+        for (size_t k = 0; k < yuv.y.size(); ++k)
+            yuv.y[k] = static_cast<uint8_t>((k * 7 + i * 13) & 0xff);
+        yuv.sync(i);
+    }
+
+    ucodec_encoder* hi = make_enc("h264", 640, 480, 8000000);
+    ucodec_encoder* lo = make_enc("h264", 640, 480, 150000);
+    ASSERT_NE(nullptr, hi);
+    ASSERT_NE(nullptr, lo);
+    ucodec_test::PacketSink sink_hi, sink_lo;
+    ucodec_test::YuvFrame y = yuv; /* same content */
+    ASSERT_EQ(UCODEC_OK, encode_n(hi, &y, 20, &sink_hi));
+    y = yuv;
+    ASSERT_EQ(UCODEC_OK, encode_n(lo, &y, 20, &sink_lo));
+    EXPECT_GT(sink_hi.total_bytes, sink_lo.total_bytes);
+    ucodec_encoder_destroy(hi);
+    ucodec_encoder_destroy(lo);
+}
+
+TEST(EncoderRam, OversizeRejected) {
+    ucodec_enc_config c{};
+    c.codec = "h264";
+    c.width = 10000;
+    c.height = 10000;
+    c.fps = 30;
+    c.bitrate = 1000000;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+}
+
+TEST(EncoderRam, Nv12InputAccepted) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    /* repack the same frame as NV12 */
+    std::vector<uint8_t> nv12(static_cast<size_t>(320) * 240 * 3 / 2);
+    std::memcpy(nv12.data(), yuv.y.data(), yuv.y.size());
+    uint8_t* uv = nv12.data() + yuv.y.size();
+    for (size_t i = 0; i < yuv.u.size(); ++i) {
+        uv[2 * i] = yuv.u[i];
+        uv[2 * i + 1] = yuv.v[i];
+    }
+    ucodec_frame f{};
+    f.data[0] = nv12.data();
+    f.data[1] = uv;
+    f.linesize[0] = 320;
+    f.linesize[1] = 320;
+    f.format = UCODEC_FMT_NV12;
+    f.width = 320;
+    f.height = 240;
+    f.pts = 0;
+    ucodec_test::PacketSink sink;
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(e, &f, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+}

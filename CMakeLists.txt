@@ -1,0 +1,222 @@
+cmake_minimum_required(VERSION 3.16)
+
+project(ucodec
+    VERSION 0.1.0
+    DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
+    LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "build type" FORCE)
+endif()
+
+option(UCODEC_BUILD_TESTS "Build unit + e2e tests" ON)
+option(UCODEC_BUILD_EXAMPLES "Build example harnesses" ON)
+option(UCODEC_ENABLE_ASAN "AddressSanitizer instrumentation" OFF)
+option(UCODEC_ENABLE_NVENC "NVIDIA NVENC/NVDEC paths (S2, optional)" OFF)
+option(UCODEC_WERROR "Treat warnings as errors" OFF)
+
+if(UCODEC_WERROR)
+    add_compile_options(-Wall -Wextra -Werror)
+else()
+    add_compile_options(-Wall -Wextra)
+endif()
+
+list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+
+# ---------------------------------------------------------------- deps
+find_package(PkgConfig REQUIRED)
+find_package(FFmpeg REQUIRED COMPONENTS avcodec avutil)
+find_package(LibVA REQUIRED COMPONENTS DRM)
+# S3: the EGL helper module makes libdrm headers + EGL + GLESv2 hard
+# requirements of the build (the module always compiles; players that do
+# not render simply do not link libucodec-egl).
+find_package(LibDRM REQUIRED)
+find_package(EGL REQUIRED)
+find_package(GLES2 REQUIRED)
+
+if(UCODEC_ENABLE_ASAN)
+    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address)
+endif()
+
+# ---------------------------------------------------------------- lib
+# nvenc_encoder / nvdec_decoder / probe_cuda are always compiled; without
+# UCODEC_ENABLE_NVENC they build as stubs so the fallback chain in
+# encoder.cpp / decoder.cpp stays identical across build configurations.
+add_library(ucodec SHARED
+    src/common/format.cpp
+    src/common/log.cpp
+    src/common/handle_registry.cpp
+    src/common/probe.cpp
+    src/common/probe_cuda.cpp
+    src/common/test_vectors.cpp
+    src/encode/encoder.cpp
+    src/encode/sw_encoder.cpp
+    src/encode/vaapi_encoder.cpp
+    src/encode/nvenc_encoder.cpp
+    src/decode/decoder.cpp
+    src/decode/sw_decoder.cpp
+    src/decode/vaapi_decoder.cpp
+    src/decode/nvdec_decoder.cpp
+)
+add_library(ucodec::ucodec ALIAS ucodec)
+
+if(UCODEC_ENABLE_NVENC)
+    target_compile_definitions(ucodec PRIVATE UCODEC_WITH_NVENC=1)
+    message(STATUS "ucodec: NVENC/NVDEC paths compiled in (runtime-probed, "
+                   "needs libavcodec built with nvenc + NVIDIA driver)")
+endif()
+
+set_target_properties(ucodec PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}
+    OUTPUT_NAME ucodec
+    DEFINE_SYMBOL UCODEC_EXPORTS
+)
+
+target_include_directories(ucodec
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${FFMPEG_INCLUDE_DIRS}
+        ${LIBVA_INCLUDE_DIRS}
+        ${LIBDRM_INCLUDE_DIRS}
+)
+
+# Public header is self-contained C; FFmpeg/libva stay PRIVATE on purpose:
+# the installed header must compile without FFmpeg headers present.
+target_link_libraries(ucodec PRIVATE
+    ${FFMPEG_LIBRARIES}
+    ${LIBVA_LIBRARIES}
+)
+target_link_directories(ucodec PRIVATE ${FFMPEG_LIBRARY_DIRS})
+
+# ------------------------------------------------- EGL helper (S3, separate so)
+# Renders dmabuf frames zero-copy. Independent of the core lib: links only
+# EGL + GLESv2, no FFmpeg/libva dependency.
+add_library(ucodec-egl SHARED src/dmabuf/egl_util.cpp)
+set_target_properties(ucodec-egl PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}
+    OUTPUT_NAME ucodec-egl
+    DEFINE_SYMBOL UCODEC_EXPORTS
+)
+target_include_directories(ucodec-egl
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${LIBDRM_INCLUDE_DIRS}
+)
+target_link_libraries(ucodec-egl PRIVATE ${EGL_LIBRARIES} ${GLES2_LIBRARIES})
+target_link_directories(ucodec-egl PRIVATE
+    ${EGL_LIBRARY_DIRS} ${GLES2_LIBRARY_DIRS})
+
+# ---------------------------------------------------------------- tools
+add_executable(ucodec-probe tools/probe_cli/main.cpp)
+target_link_libraries(ucodec-probe PRIVATE ucodec)
+
+# ---------------------------------------------------------------- tests
+if(UCODEC_BUILD_TESTS)
+    enable_testing()
+    find_package(GTest REQUIRED)
+    find_package(FFmpeg REQUIRED COMPONENTS avformat)
+    add_subdirectory(tests/unit)
+endif()
+
+if(UCODEC_BUILD_EXAMPLES)
+    find_package(FFmpeg REQUIRED COMPONENTS avformat)
+    find_package(Threads REQUIRED)
+    add_subdirectory(examples/encode_harness)
+    add_subdirectory(examples/player_harness)
+    add_subdirectory(examples/ra_harness)
+endif()
+
+if(UCODEC_BUILD_TESTS AND UCODEC_BUILD_EXAMPLES)
+    # E2E drivers shell out to the example harnesses + ffprobe
+    add_subdirectory(tests/e2e)
+endif()
+
+# ---------------------------------------------------------------- install
+include(GNUInstallDirs)
+
+# The probe CLI is not part of the export set: consumers get the two
+# libraries only.
+install(TARGETS ucodec EXPORT ucodecTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
+            NAMELINK_COMPONENT dev
+)
+install(TARGETS ucodec-probe
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT runtime
+)
+
+install(FILES include/ucodec/ucodec.h include/ucodec/ucodec_egl.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucodec
+        COMPONENT dev
+)
+
+# The EGL helper runtime is its own component: consumers that never render
+# stay free of the EGL/GLESv2 dependency chain.
+install(TARGETS ucodec-egl EXPORT ucodecTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT egl
+            NAMELINK_COMPONENT dev
+)
+
+# find_package(ucodec) payload (S7, dev component): imported targets
+# ucodec::ucodec / ucodec::ucodec-egl. The config file carries no
+# find_dependency() by design - the installed .so NEEDED entries hold
+# the real deps (headers are self-contained C, see ucodecConfig.cmake.in).
+include(CMakePackageConfigHelpers)
+
+install(EXPORT ucodecTargets
+    FILE ucodecTargets.cmake
+    NAMESPACE ucodec::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ucodec
+    COMPONENT dev
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/ucodecConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/ucodecConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ucodec
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/ucodecConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/ucodecConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/ucodecConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ucodec
+    COMPONENT dev
+)
+
+# Debian policy: every binary package ships /usr/share/doc/<pkg>/copyright.
+# debian/copyright (DEP5, dual MIT OR Apache-2.0) serves both packaging
+# paths - CPack installs it explicitly below, debhelper picks it up from
+# the .install files. Package names follow the SONAME major (0.x series:
+# libucodec0 / libucodec-egl0).
+# NB: CMAKE_INSTALL_DOCDIR carries a <PROJECT_NAME> segment - the policy
+# path is <dataroot>/doc/<package-name>, spelled out explicitly here.
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec0
+        COMPONENT runtime
+)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec-egl0
+        COMPONENT egl
+)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec-dev
+        COMPONENT dev
+)
+
+# ---------------------------------------------------------------- cpack
+include(packaging/CPackDebConfig.cmake)

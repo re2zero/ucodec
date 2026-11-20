@@ -1,0 +1,25 @@
+build/
+build-*/
+_build/
+obj-*/
+*.deb
+*.changes
+*.buildinfo
+*.tar.*
+*.spdxtmp
+.DS_Store
+*.o
+*.so
+*.so.*
+
+# debhelper build state (never commit; only the packaging recipe files)
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/substvars
+debian/*.substvars
+debian/libucodec0/
+debian/libucodec-egl0/
+debian/libucodec-dev/
+debian/tmp/
+debian/*.debhelper.log
