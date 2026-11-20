@@ -40,6 +40,12 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
+        if (!desc_->nvenc_encoder) {
+            /* Row declares the path cannot serve this codec; the probe
+             * bit stays 0 so this is only reachable via table drift. */
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "no nvenc encoder for " + cfg_.codec);
+        }
         const char* name = desc_->nvenc_encoder;
         const AVCodec* codec = avcodec_find_encoder_by_name(name);
         if (!codec) {

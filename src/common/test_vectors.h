@@ -23,6 +23,13 @@ extern const unsigned int hevc_annexb_len;   /* 5 frames, 64x64, 25fps */
  * 144x144 (hardware minimum) - see test_vectors.cpp. */
 extern const unsigned char hevc_hw_trial_annexb[];
 extern const unsigned int hevc_hw_trial_annexb_len; /* 5 frames, 256x256 */
+/* VP9/AV1 probe-trial streams (256x256, clears the 128x128 NVDEC minimum).
+ * VP9 "elementary" form = raw frame sequence (no start codes); AV1 = the
+ * low-overhead OBU form. See test_vectors.cpp for the generation story. */
+extern const unsigned char vp9_hw_trial[];
+extern const unsigned int vp9_hw_trial_len;
+extern const unsigned char av1_hw_trial[];
+extern const unsigned int av1_hw_trial_len;
 
 } // namespace testvec
 } // namespace ucodec

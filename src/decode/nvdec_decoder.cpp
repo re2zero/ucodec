@@ -46,7 +46,13 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
-        const AVCodec* codec = avcodec_find_decoder_by_name(desc_->nvdec_decoder);
+        if (!desc_->nvdec_decoder) {
+            err_ = "no cuvid decoder for " + cfg_.codec;
+            if (reason) *reason = err_;
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        const AVCodec* codec =
+            avcodec_find_decoder_by_name(desc_->nvdec_decoder);
         if (!codec) {
             err_ = "cuvid decoder not in libavcodec build";
             if (reason) *reason = err_;

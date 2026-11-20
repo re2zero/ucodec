@@ -68,6 +68,43 @@ TEST(DecoderRam, KnownHevcStreamFrameCount) {
     ucodec_decoder_destroy(d);
 }
 
+TEST(DecoderRam, EmbeddedTrialStreamsDecode) {
+    /* Whole-blob single-packet feed - the exact shape probe trial_decode
+     * uses on VAAPI machines. The trial contract counts "frames > 0":
+     * a decoder may consume only the leading frame(s) of a raw
+     * concatenation (no parser splits it), so this pins the floor the
+     * probe depends on, for every codec row's trial stream. */
+    struct Vec {
+        const char* codec;
+        const unsigned char* data;
+        unsigned len;
+        int width;
+    };
+    const Vec vecs[] = {
+        {"h264", testvec::h264_annexb, testvec::h264_annexb_len, 64},
+        {"hevc", testvec::hevc_hw_trial_annexb,
+         testvec::hevc_hw_trial_annexb_len, 256},
+        {"vp9", testvec::vp9_hw_trial, testvec::vp9_hw_trial_len, 256},
+        {"av1", testvec::av1_hw_trial, testvec::av1_hw_trial_len, 256},
+    };
+    for (const auto& v : vecs) {
+        ucodec_decoder* d = make_dec(v.codec);
+        ASSERT_NE(nullptr, d) << v.codec;
+        ucodec_test::FrameSink fs;
+        ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+        EXPECT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, v.data, static_cast<int>(v.len), 0))
+            << v.codec;
+        EXPECT_EQ(UCODEC_OK, ucodec_decoder_flush(d)) << v.codec;
+        EXPECT_GE(fs.frames.size(), 1u) << v.codec;
+        if (!fs.frames.empty()) {
+            EXPECT_EQ(v.width, fs.frames[0].width) << v.codec;
+            EXPECT_EQ(v.width, fs.frames[0].height) << v.codec;
+        }
+        ucodec_decoder_destroy(d);
+    }
+}
+
 TEST(DecoderRam, TruncatedPacketNoCrash) {
     ucodec_decoder* d = make_dec("h264");
     ASSERT_NE(nullptr, d);

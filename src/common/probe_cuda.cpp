@@ -32,21 +32,18 @@ namespace ucodec {
 
 namespace {
 
-constexpr int kTrialW = 256;
-constexpr int kTrialH = 256;
-
 /* h264_nvenc accepts system-memory NV12 directly (the driver registers
  * the buffer as a sysmem input resource), so no hwframes context is
  * involved anywhere on the encode side. */
-bool trial_nvenc_encode(const char* encoder_name) {
+bool trial_nvenc_encode(const char* encoder_name, int size) {
     const AVCodec* codec = avcodec_find_encoder_by_name(encoder_name);
     if (!codec) return false;
     ff::CodecCtxPtr ctx(avcodec_alloc_context3(codec));
     if (!ctx) return false;
     ctx->time_base = AVRational{1, 25};
     ctx->framerate = AVRational{25, 1};
-    ctx->width = kTrialW;
-    ctx->height = kTrialH;
+    ctx->width = size;
+    ctx->height = size;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
     ctx->bit_rate = 500000;
     ctx->max_b_frames = 0;
@@ -54,14 +51,13 @@ bool trial_nvenc_encode(const char* encoder_name) {
 
     ff::FramePtr sw(av_frame_alloc());
     sw->format = AV_PIX_FMT_NV12;
-    sw->width = kTrialW;
-    sw->height = kTrialH;
+    sw->width = size;
+    sw->height = size;
     if (av_frame_get_buffer(sw.get(), 32) < 0) return false;
     av_frame_make_writable(sw.get());
-    std::memset(sw->data[0], 0x80,
-                static_cast<size_t>(sw->linesize[0]) * kTrialH);
+    std::memset(sw->data[0], 0x80, static_cast<size_t>(sw->linesize[0]) * size);
     std::memset(sw->data[1], 0x80,
-                static_cast<size_t>(sw->linesize[1]) * kTrialH / 2);
+                static_cast<size_t>(sw->linesize[1]) * (size / 2));
     sw->pict_type = AV_PICTURE_TYPE_NONE;
     sw->pts = 0;
 
@@ -116,20 +112,28 @@ void run_cuda_trials(ucodec_probe_result* pub, std::string* reason) {
         const CodecDesc* d = &codec_table()[i];
         ucodec_codec_caps* caps = &pub->codec_caps[i];
 
-        caps->nvenc = trial_nvenc_encode(d->nvenc_encoder) ? 1 : 0;
+        caps->nvenc = (d->nvenc_encoder &&
+                       trial_nvenc_encode(d->nvenc_encoder,
+                                          d->nvenc_trial_size))
+                          ? 1
+                          : 0;
         if (caps->nvenc) pub->has_nvenc = 1;
-        ULOG_INFO("probe: trial encode %s: %s", d->nvenc_encoder,
+        ULOG_INFO("probe: trial encode %s: %s",
+                  d->nvenc_encoder ? d->nvenc_encoder : "-",
                   caps->nvenc ? "ok" : "fail");
         if (reason)
             *reason += std::string("nvenc-enc-") + d->name + "=" +
                        (caps->nvenc ? "ok" : "fail") + ";";
 
-        caps->nvdec = trial_nvdec_decode(d->nvdec_decoder, d->trial_stream,
-                                         d->trial_stream_len)
+        caps->nvdec = (d->nvdec_decoder && d->trial_stream &&
+                       d->trial_stream_len > 0 &&
+                       trial_nvdec_decode(d->nvdec_decoder, d->trial_stream,
+                                          d->trial_stream_len))
                           ? 1
                           : 0;
         if (caps->nvdec) pub->has_nvdec = 1;
-        ULOG_INFO("probe: trial decode %s: %s", d->nvdec_decoder,
+        ULOG_INFO("probe: trial decode %s: %s",
+                  d->nvdec_decoder ? d->nvdec_decoder : "-",
                   caps->nvdec ? "ok" : "fail");
         if (reason)
             *reason += std::string("nvdec-dec-") + d->name + "=" +

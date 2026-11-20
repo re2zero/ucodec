@@ -61,9 +61,15 @@ public:
             if (reason) *reason = err_;
             return UCODEC_ERR_HW_FAILED;
         }
-        /* surfaces or failure: without this the default negotiation may
-         * hand out software frames while the session still reports the
-         * VAAPI path (silent degrade, forbidden by spec §2) */
+        /* surfaces or failure: the get_format callback pins the format
+         * choice to VAAPI, forbidding the default negotiation's silent
+         * software fallback (spec §2). The callback alone is not enough
+         * though - when it returns NONE libavcodec falls back to the
+         * first (software) format of the list, and get_format only
+         * runs when the first packet is decoded, never at open. The
+         * real gate is the post-first-packet pix_fmt check in
+         * decode() (caught live on iHD: find_decoder(AV1) returns
+         * libdav1d, which has no vaapi format at all). */
         ctx_->get_format = ff::require_vaapi_pixfmt;
         if ((err = avcodec_open2(ctx_.get(), codec, nullptr)) < 0) {
             err_ = "avcodec_open2(vaapi-dec): " + ff::err2str(err);
@@ -87,6 +93,19 @@ public:
         av_packet_unref(pkt_.get());
         if (err < 0 && err != AVERROR(EAGAIN)) {
             err_ = "send_packet: " + ff::err2str(err);
+            return UCODEC_ERR_HW_FAILED;
+        }
+        /* get_format has now run (first packet). A software format here
+         * means hw surfaces were refused or the hwaccel init failed and
+         * libavcodec silently picked software - this session must not
+         * decode software frames under a VAAPI badge (spec §2): fail so
+         * the chain falls through honestly (fallback / error state
+         * machine takes over). */
+        if (ctx_->pix_fmt != AV_PIX_FMT_NONE &&
+            ctx_->pix_fmt != AV_PIX_FMT_VAAPI) {
+            err_ = "vaapi " + cfg_.codec +
+                   " decode negotiated a software format (hw refused)";
+            ULOG_WARN("vaapi-dec: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
         return receive_loop(cb);

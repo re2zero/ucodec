@@ -4,7 +4,6 @@
 
 #include "test_vectors.h"
 
-#include <algorithm>
 #include <cctype>
 #include <cstring>
 
@@ -12,9 +11,25 @@ namespace ucodec {
 
 namespace {
 
-/* Alias lists, nullptr-terminated. */
-const char* const kH264Aliases[] = {"avc", nullptr};
-const char* const kHevcAliases[] = {"h265", nullptr};
+/* Alias lists, nullptr-terminated. Standard container tags (avc1/hvc1/
+ * hev1/vp09/av01) ride along so a player can pass what its demuxer
+ * reports without a translation table of its own. */
+const char* const kH264Aliases[] = {"avc", "avc1", nullptr};
+const char* const kHevcAliases[] = {"h265", "hvc1", "hev1", nullptr};
+const char* const kVp9Aliases[] = {"vp09", nullptr};
+const char* const kAv1Aliases[] = {"av01", nullptr};
+
+/* Software encoder option lists (flat key/value pairs). */
+const char* const kX264Ll[] = {"preset", "veryfast", "tune", "zerolatency",
+                                nullptr};
+const char* const kX264Rec[] = {"preset", "medium", nullptr};
+const char* const kX265Ll[] = {"preset", "ultrafast", "tune", "zerolatency",
+                               nullptr};
+const char* const kVpxLl[] = {"deadline", "realtime", "cpu-used", "8",
+                              nullptr};
+const char* const kVpxRec[] = {"deadline", "good", "cpu-used", "4", nullptr};
+const char* const kSvtLl[] = {"preset", "10", nullptr};
+const char* const kSvtRec[] = {"preset", "6", nullptr};
 
 const CodecDesc kCodecs[] = {
     {
@@ -29,7 +44,10 @@ const CodecDesc kCodecs[] = {
         testvec::h264_annexb,
         testvec::h264_annexb_len,
         (1u << UCODEC_FMT_YUV420P) | (1u << UCODEC_FMT_NV12),
-        "veryfast",
+        kX264Ll,
+        kX264Rec,
+        64,  /* vaapi trial: validated S1 shape */
+        256, /* nvenc trial: HEVC-min motivated, S2 */
         3,      /* nvenc recording bf, S7 */
         nullptr, /* vaapi low-latency rc_mode: encoder default */
     },
@@ -48,9 +66,59 @@ const CodecDesc kCodecs[] = {
         testvec::hevc_hw_trial_annexb,
         testvec::hevc_hw_trial_annexb_len,
         (1u << UCODEC_FMT_YUV420P), /* libx265 has no nv12 input */
-        "ultrafast",
+        kX265Ll,
+        kX264Rec,
+        64, /* vaapi trial: validated S1 shape */
+        256,
         0,     /* pre-Turing NVENC has no HEVC B-frames, S7 */
         "CBR", /* VAAPI low-latency rc_mode since S1 */
+    },
+    {
+        "vp9",
+        kVp9Aliases,
+        AV_CODEC_ID_VP9,
+        "libvpx-vp9",
+        "vp9_vaapi",
+        /* Not compiled into every libavcodec (absent from the distro 6.1
+         * build): the probe trial fails honestly with "not in build" and
+         * the bit stays 0 - where it does exist the trial discovers real
+         * capability instead of the row guessing. */
+        "vp9_nvenc",
+        "vp9",
+        "vp9_cuvid",
+        testvec::vp9_hw_trial,
+        testvec::vp9_hw_trial_len,
+        (1u << UCODEC_FMT_YUV420P), /* libvpx has no nv12 input */
+        kVpxLl,
+        kVpxRec,
+        256, /* clears VCU/VP9 encoder minimums */
+        256,
+        0,      /* VP9 has no classic B-frames */
+        nullptr,
+    },
+    {
+        "av1",
+        kAv1Aliases,
+        AV_CODEC_ID_AV1,
+        "libsvtav1",
+        "av1_vaapi",
+        "av1_nvenc",
+        /* FFmpeg's native "av1" decoder is an hwaccel-only stub (it
+         * fails outright without pixel-format hardware: caught live on
+         * the AV1 roundtrip) - dav1d is the de-facto software decoder;
+         * the VAAPI path still goes through avcodec_find_decoder's
+         * native stub, which is exactly the hwaccel frame it wants. */
+        "libdav1d",
+        "av1_cuvid",
+        testvec::av1_hw_trial,
+        testvec::av1_hw_trial_len,
+        (1u << UCODEC_FMT_YUV420P), /* SVT-AV1 8-bit: yuv420p */
+        kSvtLl,
+        kSvtRec,
+        256, /* VA-API AV1 encoders start around 128x128 minimums */
+        256,
+        0,      /* AV1 nvenc B-frames unproven on this fleet, request later */
+        nullptr,
     },
 };
 

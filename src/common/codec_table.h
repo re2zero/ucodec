@@ -38,14 +38,25 @@ struct CodecDesc {
     /* ---- per-codec path quirks, kept as data ---- */
 
     /* UCODEC_FMT_* set (as 1u << fmt) the software encoder takes as RAM
-     * input. libx265 only accepts yuv420p (S1); libx264 takes nv12 too. */
+     * input. libx265/libvpx/libsvt only accept yuv420p; libx264 nv12 too. */
     unsigned sw_enc_fmts;
-    /* Software low-latency preset: x264 "veryfast" / x265 "ultrafast". */
-    const char* sw_ll_preset;
-    /* NVENC recording-session B-frames: h264=3 (Pascal-proven, S7),
-     * hevc=0 (pre-Turing has no HEVC B). VAAPI stays bf=0 for every
-     * codec - iHD accepts the open and dies on the first B frame
-     * (DESIGN 3.10), so no field for it exists. */
+    /* Software encoder options (flat {key, value, ..., nullptr} lists,
+     * applied via av_opt_set): low-latency and recording sessions. Option
+     * names are per-encoder-family: x264/x265 "preset"+"tune", libvpx
+     * "deadline"+"cpu-used", SVT-AV1 "preset". */
+    const char* const* sw_ll_opts;
+    const char* const* sw_rec_opts;
+    /* Trial-encode square size per hw path. VAAPI keeps the historic
+     * 64x64 for h264/hevc (validated shape on r600/iHD); vp9/av1 take
+     * 256x256 to clear VCU/AV1 encoder minimums. NVENC stays 256x256 for
+     * all (HEVC NVENC rejects smaller, S2). */
+    int vaapi_trial_size;
+    int nvenc_trial_size;
+    /* NVENC recording-session B-frames: h264=3 (Pascal-proven, S7), all
+     * others 0 (pre-Turing has no HEVC B; VP9/AV1 untested - request only
+     * when a generation is proven). VAAPI stays bf=0 for every codec -
+     * iHD accepts the open and dies on the first B frame (DESIGN 3.10),
+     * so no field for it exists. */
     int nvenc_recording_bf;
     /* VAAPI low-latency rc_mode override, nullptr = encoder default.
      * HEVC asks for CBR since S1. */

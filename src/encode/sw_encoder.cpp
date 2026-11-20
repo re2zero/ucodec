@@ -50,12 +50,14 @@ public:
             if (n > 0) ctx_->thread_count = n;
         }
 
-        if (cfg_.low_latency) {
-            av_opt_set(ctx_->priv_data, "preset", desc_->sw_ll_preset, 0);
-            av_opt_set(ctx_->priv_data, "tune", "zerolatency", 0);
-        } else {
-            av_opt_set(ctx_->priv_data, "preset", "medium", 0);
-        }
+        /* Per-codec option lists from the descriptor row: preset/tune for
+         * x264/x265, deadline/cpu-used for libvpx, preset for SVT-AV1.
+         * av_opt_set failures are non-fatal (a wrapper without the option
+         * keeps its default). */
+        const char* const* opts =
+            cfg_.low_latency ? desc_->sw_ll_opts : desc_->sw_rec_opts;
+        for (const char* const* o = opts; o && *o; o += 2)
+            av_opt_set(ctx_->priv_data, o[0], o[1], 0);
 
         /* Open lazily at the first frame so the input pix_fmt can decide
          * between yuv420p/nv12; libx265 only takes yuv420p. */
@@ -86,6 +88,7 @@ public:
             const AVCodec* codec = avcodec_find_encoder_by_name(desc_->sw_encoder);
             if (avcodec_open2(ctx_.get(), codec, nullptr) < 0) {
                 err_ = "avcodec_open2(sw) failed";
+                ULOG_DEBUG("sw-encoder: %s", err_.c_str());
                 return UCODEC_ERR_SW_FAILED;
             }
             opened_ = true;
@@ -125,6 +128,7 @@ private:
         int err = avcodec_send_frame(ctx_.get(), frame);
         if (err < 0) {
             err_ = "send_frame: " + ff::err2str(err);
+            ULOG_DEBUG("sw-encoder: %s", err_.c_str());
             return UCODEC_ERR_SW_FAILED;
         }
         return drain(cb, user);
@@ -136,6 +140,7 @@ private:
             if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) return UCODEC_OK;
             if (err < 0) {
                 err_ = "receive_packet: " + ff::err2str(err);
+                ULOG_DEBUG("sw-encoder: %s", err_.c_str());
                 return UCODEC_ERR_SW_FAILED;
             }
             const int64_t dts =

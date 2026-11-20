@@ -6,6 +6,7 @@
 #include "test_util.h"
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -113,6 +114,68 @@ TEST(EncoderRam, HevcRoundTrip) {
     EXPECT_EQ(10u, fs.frames.size());
     ucodec_decoder_destroy(d);
     ucodec_encoder_destroy(e);
+}
+
+/* VP9/AV1 rows ship SW encoders that not every libavcodec build carries
+ * (libvpx / SVT-AV1 are external libraries). Where the encoder is
+ * absent, create fails honestly with SW_FAILED - SKIP, never pretend. */
+static void ModernSwRoundTrip(const char* codec, int frames) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 800000;
+    c.low_latency = 1;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    const ucodec_status st = ucodec_encoder_create(&c, &e);
+    if (st != UCODEC_OK) {
+        ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+        ASSERT_EQ(nullptr, e);
+        GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+    }
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, frames, &sink));
+    ASSERT_FALSE(sink.packets.empty());
+    /* No Annex-B here: VP9 is a raw frame sequence, AV1 is low-overhead
+     * OBU - the packet shape check is the decoder round trip itself. */
+    EXPECT_EQ(1, sink.packets.front().key) << codec;
+
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : sink.packets)
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, p.bytes.data(),
+                                         static_cast<int>(p.bytes.size()),
+                                         p.pts));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    EXPECT_EQ(static_cast<size_t>(frames), fs.frames.size()) << codec;
+    if (!fs.frames.empty()) {
+        EXPECT_EQ(320, fs.frames[0].width) << codec;
+        EXPECT_EQ(240, fs.frames[0].height) << codec;
+    }
+    ucodec_decoder_destroy(d);
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, Vp9RoundTrip) { ModernSwRoundTrip("vp9", 10); }
+
+TEST(EncoderRam, Av1RoundTrip) {
+    /* SVT-AV1 low-latency preset 10: fast enough for a unit-test budget
+     * at 320x240. */
+    ModernSwRoundTrip("av1", 6);
 }
 
 TEST(EncoderRam, LowLatencyDeliversImmediately) {

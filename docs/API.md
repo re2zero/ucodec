@@ -25,7 +25,8 @@ const char* ucodec_probe_last_reason(void);
 
 每进程一次缓存，且绝不崩溃。能力面是 **per-codec 矩阵**
 `codec_caps[] + n_codec_caps`：矩阵恒枚举库内建的全部 codec 行
-（0.x 时为 `"h264"`/`"hevc"`，即 `*_config.codec` 的合法取值），
+（0.1.3 起为 `"h264"/"hevc"/"vp9"/"av1"`，即 `*_config.codec` 的
+合法取值；矩阵行为随 codec 表增长，调用方按 `n_codec_caps` 迭代），
 无硬件机器上各行位全 0（"未验证"，绝不伪造）。每位含义：
 `vaapi_enc/vaapi_dec` 由试探码流/帧验证（试编 64x64 灰帧、试解
 内嵌码流；HEVC 试探码流为 256x256——NVDEC 拒绝低于其 144x144
@@ -42,7 +43,10 @@ NVENC/NVDEC 试探与 VAAPI 链独立探测（NVIDIA 机器常无 VAAPI 驱动
 本 codec 的矩阵位进/跳过（试探未过的 codec 跳过时留
 `nvenc <codec> encode not supported (trial)` 类 reason，不静默）。
 0.1.2 起 `ucodec_probe_result` 布局重构（旧四个命名
-`has_vaapi_*` 字段退役为矩阵，DESIGN §3.11）。
+`has_vaapi_*` 字段退役为矩阵，DESIGN §3.11）。**0.1.3 假阳性修复**：
+VAAPI 试探位以解码后 `pix_fmt==VAAPI` 为真闸——libavcodec 对 get_format
+回调返回 NONE 会静默取软件格式（iHD 上 find_decoder(AV1)=libdav1d 实证），
+生产 VAAPI 解码会话同闸（软格式 → `HW_FAILED` 走回退链）。
 
 命令行等价物：`ucodec-probe`（JSON 输出，`"codecs"` 数组即矩阵）。
 
@@ -63,22 +67,25 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 ```
 
 - `enc_config`：`codec`（规范名，同 `ucodec_probe_result
-  .codec_caps[].codec`，当前 `"h264"/"hevc"`）、`width/height/fps`(>0)、
+  .codec_caps[].codec`，或其标准容器 tag：`avc1/hvc1/hev1/vp09/av01`
+  等别名同被接受）、`width/height/fps`(>0)、
   `bitrate`(bits/s，>0)、`low_latency`(1=远程协助 zerolatency、无 B 帧、
   **dts==pts**；0=录屏默认 medium preset、允许 B 帧)、`prefer_hw`、
   `allow_sw_fallback`。
-- 回调约束：`on_packet` 不可为 NULL；`data` 仅在回调内有效；输出为
-  Annex-B；**包按解码顺序输出，dts 单调递增**；`pts` 为呈现时间戳
+- 回调约束：`on_packet` 不可为 NULL；`data` 仅在回调内有效；h264/hevc
+  输出 Annex-B、vp9 输出裸帧序列、av1 输出 low-overhead OBU（码流封装
+  形态是 codec 表行数据，DESIGN §3.12）；**包按解码顺序输出，dts 单调递增**；`pts` 为呈现时间戳
   （与输入帧同单位，fps 配速下即帧序，B 帧下与输出顺序不同）；
   `key` 为编码器的真实关键帧标志（非首包猜测）。`low_latency=1`
   会话恒 `dts==pts`（RA 腿依赖此不变式）。B 帧策略见 DESIGN §3.10：
   SW 录屏 bf=3，NVENC 仅 h264 bf=3（HEVC Pascal 无 B 帧保持 0）；
   **VAAPI 双 codec bf=0**（iHD VCE open 接受 bf 但运行期首 B 帧失败
   ——h264/hevc 同形实证，故不请求）。
-- 帧约束：`frame->width/height` 必须等于配置值；格式：软编 h264 接受
-  YUV420P/NV12，hevc 仅 YUV420P；VAAPI 路径接受 YUV420P/NV12（内部
-  交织为 NV12，要求偶数尺寸）；NVENC 路径同为 YUV420P/NV12（内部
-  交织为 NV12 后由驱动注册 sysmem 输入，同样要求偶数尺寸）。
+- 帧约束：`frame->width/height` 必须等于配置值；格式（软编接受集为
+  表行数据）：软编 h264 接受 YUV420P/NV12，hevc/vp9/av1 仅 YUV420P
+  （x265/libvpx/SVT 均无 NV12 输入）；VAAPI 路径接受 YUV420P/NV12
+  （内部交织为 NV12，要求偶数尺寸）；NVENC 路径同为 YUV420P/NV12
+  （内部交织为 NV12 后由驱动注册 sysmem 输入，同样要求偶数尺寸）。
 - **encode_dmabuf（S4）**：VAAPI 会话上零拷贝——`ucodec_dmabuf_frame`
   经 libavutil 逐帧 DRM_PRIME→VAAPI map 导入为 VA surface，无任何
   hwupload/hwdownload（r600 实测逐字节内容一致）。输入约束：
@@ -115,9 +122,11 @@ const char*     ucodec_decoder_get_path_reason(ucodec_decoder*);
 void            ucodec_decoder_destroy(ucodec_decoder*);
 ```
 
-- 输入为 **Annex-B** 访问单元（一个包一个 AU 或整段均可；容器侧
-  AVCC/hvcc 转换由调用方/解复用层负责，参考 player_harness 的
-  `*_mp4toannexb` 用法）。坏包：返回 `*_FAILED` 并计数，两个触发器
+- 输入按 codec 的码流封装形态（表行数据）：h264/hevc 为 **Annex-B**
+  访问单元（一个包一个 AU 或整段均可）、vp9 为裸帧序列、av1 为
+  low-overhead OBU；容器侧 AVCC/hvCC 转换由调用方/解复用层负责，参考
+  player_harness 的 `*_mp4toannexb` 用法（0.1.4 计划面
+  `packet_format`+`extradata` 见 DESIGN §3.12 尾条）。坏包：返回 `*_FAILED` 并计数，两个触发器
   命中任一即在线切换 SW 路径（get_path 立即反映，此后应从下一
   关键帧续传）：① 连续错误达 `max_consecutive_errors`（默认 32）；
   ② **S7 错误密度窗**——最近 32 次解码中 ≥24 次失败（针对被间隔回
@@ -177,14 +186,14 @@ target_link_libraries(app PRIVATE ucodec::ucodec)          # 核心
 target_link_libraries(app PRIVATE ucodec::ucodec-egl)      # dmabuf 渲染（可选）
 ```
 
-- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.1.2。
+- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.1.3。
 - **零 find_dependency**（设计立场）：公共头是自包含 C，真实依赖
   （FFmpeg/libva/EGL/GLESv2）全部由已装 .so 的 NEEDED 项承载——与
   deb 的 dpkg-shlibdeps 同一立场，消费者无需在 config 时刻复找任何
   传递依赖（E2E `e2e_dev_config` 全闭环把关）。
-- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.1.2+nvenc`）：SONAME
+- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.1.3+nvenc`）：SONAME
   与默认构建相同（`libucodec.so.0`），但分发物不可混淆；dpkg 版本序
-  `0.1.2 < 0.1.2+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
+  `0.1.3 < 0.1.3+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
   `libucodec0 (= <含后缀版本>)`。
 
 ## 日志

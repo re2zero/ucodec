@@ -354,10 +354,49 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
 - **库语义不变式零变更**：本批是结构改造——回退链优先级、bf/rc
   策略、SW/VAAPI 试探会话形态全部原样；三构建 25/25 + P600 四试探
   全 ok（HEVC NVDEC 能力首次试探实证）。
-- **多格式兼容 B 批（计划态）**：VP9/AV1 描述符行（试探码流按
-  各硬件最小尺寸另生成）+ 别名域吃标准 tag（avc1/hvc1/vp09/av01）
-  + 播放器胶水小面（`packet_format` + `extradata`：库内 bsf 转换，
+- **多格式兼容 B 批：B1 已落地（§3.12，0.1.3）**——VP9/AV1 行、
+  标准别名 tag、VAAPI 假阳性修复。**B2 剩余（0.1.4 计划态）**：
+  播放器胶水小面 `packet_format` + `extradata`（库内 bsf 转换，
   AV1 的 OBU 封装形态差异收进表，零新增依赖）。
+
+## 3.12 VP9/AV1 行落地（多格式兼容 B1，已定）
+
+- **行数据零新代码**：A 批表结构的兑现——vp9/av1 各一行即完成 6 处
+  dispatch、回退链、probe 试探的接入；试探尺寸从共享常量升为**表行
+  字段**（`vaapi_trial_size`/`nvenc_trial_size`：h264/hevc 保持已验
+  64x64 形态不动，vp9/av1 取 256 清 VCU/AV1 编码器最小尺寸）。
+- **AV1 软解码器行名 = libdav1d**（现场抓获）：FFmpeg 的原生 `av1`
+  解码器是 **hwaccel-only 桩**（无硬件时 "Failed to get pixel
+  format" 直接死）——AV1 回环测试首跑即红，改行名后闭环。VP9 原生
+  解码器是完整软解不受影响。
+- **VAAPI 假阳性修复（S2 隐藏 bug 兑现）**：iHD 上试探报
+  `trial-dec-av1=ok` 而 ffmpeg CLI 同流同节点 hwaccel init 失败——
+  复刻取证定案：**libavcodec 对 get_format 回调返回 NONE 会静默取
+  格式列表第一项（软解格式）**，且 `avcodec_find_decoder(AV1)` 在
+  发行版返回 libdav1d（列表无 vaapi）。S2 的 `require_vaapi_
+  pixfmt` 从未真正堵住该分支（h264/hevc 协商真硬解故从未暴露）。
+  修法：**解码首包后 `pix_fmt==VAAPI` 为真闸**——probe 试探与
+  vaapi_decoder 生产会话同闸（会话软格式 → `HW_FAILED` 走回退链，
+  "静默降级禁止"不变式补全）。iHD 修后形态：av1 vaapi_dec=0 诚实。
+- **证据驱动的两处能力修订**：① P600（Pascal）`nvdec-dec-vp9=ok`
+  ——NVDEC VP9 解码自 Pascal 起就有（预判"Turing+"错误，试探修正
+  认知）；② UHD 630（Comet Lake）`vaapi_dec vp9=1`（真 VP9 8-bit
+  硬解）、vp9/av1 vaapi_enc=0（无 VP9 VCE/无 AV1 硬件）——全部为
+  试探实证位，无人工预设。
+- **SW 编码行名**：vp9=libvpx-vp9（BSD）、av1=libsvtav1（发行版
+  6.1.5 已编入；FFmpeg 7+ 有原生）；不在构建内 → 诚实 SW_FAILED +
+  单测 SKIP。选项列表泛化：x264/x265 preset+tune、libvpx
+  deadline+cpu-used、SVT preset（`sw_ll_opts`/`sw_rec_opts` 表行
+  数据，替代单 preset 字符串）。
+- **别名域吃标准 tag**：`avc1/hvc1/hev1/vp09/av01` 与规范名同受
+  （播放器把 demuxer 报的 tag 直传即可）。
+- **试探流规则成文**：试探码流必须清过**全部目标解码器硬件最小
+  分辨率**（NVDEC：h264 48x32 / hevc 144x144 / vp9、av1 128x128）；
+  vp9 裸帧序列（IVF 剥壳）、av1 low-overhead OBU——"Annex-B" 契约
+  本就不覆盖它们，码流封装形态为表行级事实。
+- 验证矩阵（2026-11-20）：本机三树 25/25×3；uzero r600 默认 25/25
+  （-j4 下 soak 偶红、单独/-j2 全绿——桌面并行负载类别）+ ASan
+  25/25；Intel 节点四位复现 + vp9 硬解 1 + av1 假阳性归 0。
 
 ## 4. 测试钩子（env，非公共 API）
 
@@ -378,9 +417,9 @@ stub 短路）；`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`（S3 门禁）、
 ## 5. S7+ 形态预告（保持 §2 决策）
 
 - **S10 已落地（§3.11）**：codec 描述符表 + probe 矩阵化（公共面
-  重构于 0.x 窗口完成）+ NVENC/NVDEC per-codec 试探。多格式兼容
-  B 批为计划态：VP9/AV1 行、标准 tag 别名域、播放器 packet_format/
-  extradata 小面（方案讨论定案于 2026-11-20 会话）。
+  重构于 0.x 窗口完成）+ NVENC/NVDEC per-codec 试探；**B1 已落地
+  （§3.12）**：VP9/AV1 行 + 假阳性修复。剩余 B2（packet_format/
+  extradata 播放器胶水小面）为 0.1.4 计划态。
 - S6 已落地不再预告：ra_harness RA 闭环（RAM/dmabuf-in 编码 → 丢包/
   延迟/抖动链路 → 解码 + EGL 渲染）与 E2E-7 长稳（run_soak_ra.sh
   双门禁：进程内 /proc/self 断言 + 外部采样同窗同阈互为印证，§3.9

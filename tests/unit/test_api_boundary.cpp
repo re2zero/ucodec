@@ -70,7 +70,9 @@ TEST(ApiBoundary, DecoderCreateNullAndBad) {
     ucodec_dec_config c = good_dec();
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, nullptr));
 
-    c.codec = "vp9";
+    /* A plausible name the codec table deliberately does not carry
+     * ("vp9" became a real row in the 0.1.3 matrix batch). */
+    c.codec = "vp8";
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
     c = good_dec(); c.codec = nullptr;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));

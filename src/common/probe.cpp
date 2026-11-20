@@ -101,7 +101,7 @@ ff::BufferRefPtr make_vaapi_device(const char* node) {
     return ff::BufferRefPtr(dev);
 }
 
-bool trial_encode(const char* node, const char* encoder_name) {
+bool trial_encode(const char* node, const char* encoder_name, int size) {
     ff::BufferRefPtr dev = make_vaapi_device(node);
     if (!dev) return false;
 
@@ -110,8 +110,8 @@ bool trial_encode(const char* node, const char* encoder_name) {
     auto* fi = reinterpret_cast<AVHWFramesContext*>(frames->data);
     fi->format = AV_PIX_FMT_VAAPI;
     fi->sw_format = AV_PIX_FMT_NV12;
-    fi->width = 64;
-    fi->height = 64;
+    fi->width = size;
+    fi->height = size;
     if (av_hwframe_ctx_init(frames.get()) < 0) return false;
 
     const AVCodec* codec = avcodec_find_encoder_by_name(encoder_name);
@@ -120,8 +120,8 @@ bool trial_encode(const char* node, const char* encoder_name) {
     if (!ctx) return false;
     ctx->time_base = {1, 25};
     ctx->framerate = {25, 1};
-    ctx->width = 64;
-    ctx->height = 64;
+    ctx->width = size;
+    ctx->height = size;
     ctx->pix_fmt = AV_PIX_FMT_VAAPI;
     ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
     ctx->bit_rate = 200000;
@@ -132,13 +132,15 @@ bool trial_encode(const char* node, const char* encoder_name) {
     /* one NV12 software frame -> hw frame -> encoder */
     ff::FramePtr sw(av_frame_alloc());
     sw->format = AV_PIX_FMT_NV12;
-    sw->width = 64;
-    sw->height = 64;
+    sw->width = size;
+    sw->height = size;
     if (av_frame_get_buffer(sw.get(), 32) < 0) return false;
     av_frame_make_writable(sw.get());
     /* fill with grey */
-    std::memset(sw->data[0], 0x80, static_cast<size_t>(sw->linesize[0]) * 64);
-    std::memset(sw->data[1], 0x80, static_cast<size_t>(sw->linesize[1]) * 32);
+    std::memset(sw->data[0], 0x80,
+                static_cast<size_t>(sw->linesize[0]) * size);
+    std::memset(sw->data[1], 0x80,
+                static_cast<size_t>(sw->linesize[1]) * (size / 2));
 
     ff::FramePtr hw(av_frame_alloc());
     if (av_hwframe_get_buffer(frames.get(), hw.get(), 0) < 0) return false;
@@ -175,7 +177,14 @@ bool trial_decode(const char* node, AVCodecID codec_id,
     if (!ctx) return false;
     ctx->hw_device_ctx = av_buffer_ref(dev.get());
     if (!ctx->hw_device_ctx) return false;
-    /* hw surfaces or nothing: no silent software decode in the probe */
+    /* hw surfaces or nothing: no silent software decode in the probe.
+     * The get_format callback returning NONE does not fail anything -
+     * libavcodec falls back to the first (software) format of the list,
+     * and get_format only runs when the FIRST packet is decoded, never
+     * at open. Caught live on iHD: find_decoder(AV1) hands back
+     * libdav1d, which has no vaapi format at all, and the trial would
+     * have counted software frames as a VAAPI capability. The
+     * post-decode pix_fmt check is the real gate. */
     ctx->get_format = ff::require_vaapi_pixfmt;
     if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
 
@@ -198,7 +207,9 @@ bool trial_decode(const char* node, AVCodecID codec_id,
         if (err < 0) return false;
         ++frames;
     }
-    return frames > 0;
+    /* Negotiation result of the first packet: anything but VAAPI means
+     * software frames under a hw badge - not a capability. */
+    return frames > 0 && ctx->pix_fmt == AV_PIX_FMT_VAAPI;
 }
 
 } // namespace
@@ -209,17 +220,22 @@ void run_hw_trials(const char* render_node, ucodec_probe_result* pub,
         const CodecDesc* d = &codec_table()[i];
         ucodec_codec_caps* caps = &pub->codec_caps[i];
 
-        caps->vaapi_enc = trial_encode(render_node, d->vaapi_encoder) ? 1 : 0;
+        caps->vaapi_enc = (d->vaapi_encoder &&
+                           trial_encode(render_node, d->vaapi_encoder,
+                                        d->vaapi_trial_size))
+                              ? 1
+                              : 0;
         ULOG_INFO("probe: trial encode %s on %s: %s", d->vaapi_encoder,
                   render_node, caps->vaapi_enc ? "ok" : "fail");
         if (reason)
             *reason += std::string("trial-enc-") + d->name + "=" +
                        (caps->vaapi_enc ? "ok" : "fail") + ";";
 
-        caps->vaapi_dec = trial_decode(render_node, d->av_codec_id,
-                                       d->trial_stream, d->trial_stream_len)
-                              ? 1
-                              : 0;
+        caps->vaapi_dec = (d->trial_stream && d->trial_stream_len > 0 &&
+                          trial_decode(render_node, d->av_codec_id,
+                                       d->trial_stream, d->trial_stream_len))
+                             ? 1
+                             : 0;
         ULOG_INFO("probe: trial decode %s/vaapi on %s: %s", d->name,
                   render_node, caps->vaapi_dec ? "ok" : "fail");
         if (reason)
