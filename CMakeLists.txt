@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.0
+    VERSION 0.1.1
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -201,16 +201,17 @@ install(FILES
 # Debian policy: every binary package ships /usr/share/doc/<pkg>/copyright.
 # debian/copyright (DEP5, dual MIT OR Apache-2.0) serves both packaging
 # paths - CPack installs it explicitly below, debhelper picks it up from
-# the .install files. Package names follow the SONAME major (0.x series:
-# libucodec0 / libucodec-egl0).
+# the .install files. Package names follow the SONAME major, derived from
+# PROJECT_VERSION_MAJOR (same rule as the SOVERSION target property) - a
+# major bump renames the packages with zero changes on this side.
 # NB: CMAKE_INSTALL_DOCDIR carries a <PROJECT_NAME> segment - the policy
 # path is <dataroot>/doc/<package-name>, spelled out explicitly here.
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
-        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec0
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec${PROJECT_VERSION_MAJOR}
         COMPONENT runtime
 )
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
-        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec-egl0
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec-egl${PROJECT_VERSION_MAJOR}
         COMPONENT egl
 )
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright

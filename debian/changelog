@@ -1,3 +1,14 @@
+ucodec (0.1.1) unstable; urgency=medium
+
+  * Packaging: binary package names are derived from the SONAME major
+    (PROJECT_VERSION_MAJOR) in the CPack path, so a future SONAME bump
+    renames libucodec0 / libucodec-egl0 / libucodec-dev with no
+    packaging edits. The debhelper recipe keeps its static names,
+    documented as the routine rename point. Both READMEs document the
+    rule.
+
+ -- re2zero <yangwu@uniontech.com>  Fri, 20 Nov 2026 16:56:14 +0800
+
 ucodec (0.1.0) unstable; urgency=medium
 
   * Initial native packaging of ucodec, dual-licensed under

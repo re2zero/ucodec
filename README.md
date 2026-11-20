@@ -89,6 +89,13 @@ Packages: `libucodec0` (runtime + `ucodec-probe` CLI) · `libucodec-egl0`
 (zero-copy EGL helper) · `libucodec-dev` (headers + CMake
 `find_package(ucodec)` config with imported targets).
 
+Binary package names follow the SONAME major — the `0` in `libucodec0`
+tracks the library major version, like every Debian library. The CPack
+path derives the names automatically from the project version (a 1.0.0
+release produces `libucodec1` with zero packaging-side changes); the
+static debhelper recipe in `debian/` needs the routine Debian package
+rename at a SONAME bump (`control`, `*.install`, changelog).
+
 ## Documents
 
 - [DESIGN](docs/DESIGN.md) — settled design decisions

@@ -23,3 +23,6 @@ debian/libucodec-egl0/
 debian/libucodec-dev/
 debian/tmp/
 debian/*.debhelper.log
+
+# Session handoff notes are local-only and never part of the release tree.
+HANDOFF*.md

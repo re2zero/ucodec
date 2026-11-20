@@ -87,6 +87,12 @@ cd build && ctest        # 单元 + E2E（25 项）
 （零拷贝 EGL 辅助）· `libucodec-dev`（头文件 + CMake
 `find_package(ucodec)` config 与导入目标）。
 
+binary 包名跟 SONAME 主版本走——`libucodec0` 里的 `0` 就是库主版本
+号（Debian 库的通行规则）。CPack 路径从项目版本**自动派生**包名
+（升 1.0.0 即自动产出 `libucodec1`，打包侧零改动）；debhelper 的
+静态配方 `debian/` 在 SONAME bump 时需按 Debian 例行仪式改包名
+（`control`、`*.install`、changelog）。
+
 ## 文档
 
 - [DESIGN](docs/DESIGN.md) — 已定设计决策
