@@ -19,6 +19,10 @@ extern const unsigned char h264_annexb[];
 extern const unsigned int h264_annexb_len;   /* 5 frames, 64x64, 25fps */
 extern const unsigned char hevc_annexb[];
 extern const unsigned int hevc_annexb_len;   /* 5 frames, 64x64, 25fps */
+/* HEVC probe-trial stream: 256x256 because NVDEC rejects HEVC below
+ * 144x144 (hardware minimum) - see test_vectors.cpp. */
+extern const unsigned char hevc_hw_trial_annexb[];
+extern const unsigned int hevc_hw_trial_annexb_len; /* 5 frames, 256x256 */
 
 } // namespace testvec
 } // namespace ucodec

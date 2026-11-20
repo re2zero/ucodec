@@ -23,20 +23,28 @@ ucodec_status ucodec_probe(ucodec_probe_result* out);
 const char* ucodec_probe_last_reason(void);
 ```
 
-每进程一次缓存。`out->has_vaapi` 为 0 时其余 VAAPI 能力位必为 0，且绝不崩溃。
-四个 `has_vaapi_{h264,hevc}_{enc,dec}` 位由 64x64 试编/试解码验证，
-`render_node` 为选中节点，`va_driver` 为驱动串。`last_reason()` 返回
-人类可读决策链（静态存储，进程内有效）。
+每进程一次缓存，且绝不崩溃。能力面是 **per-codec 矩阵**
+`codec_caps[] + n_codec_caps`：矩阵恒枚举库内建的全部 codec 行
+（0.x 时为 `"h264"`/`"hevc"`，即 `*_config.codec` 的合法取值），
+无硬件机器上各行位全 0（"未验证"，绝不伪造）。每位含义：
+`vaapi_enc/vaapi_dec` 由试探码流/帧验证（试编 64x64 灰帧、试解
+内嵌码流；HEVC 试探码流为 256x256——NVDEC 拒绝低于其 144x144
+硬件最小分辨率的 HEVC 输入）；`nvenc/nvdec` 仅
+`-DUCODEC_ENABLE_NVENC=ON` 构建有意义（nvenc 为 256x256 sysmem
+NV12 试编、nvdec 为内嵌码流试解），未启用时恒 0 且 reason 记
+`nvenc-not-built`。路径级 `has_nvenc/has_nvdec` 是各 codec 行
+`nvenc/nvdec` 位的 OR；`has_vaapi` 为 0 时所有 `vaapi_*` 位必为 0。
+`render_node` 为选中节点，`va_driver` 为驱动串。`last_reason()`
+返回人类可读决策链（静态存储，进程内有效）。
 
-NVENC/NVDEC（S2，仅 `-DUCODEC_ENABLE_NVENC=ON` 构建生效）：`has_nvenc`
-由 h264_nvenc 256x256 试编验证、`has_nvdec` 由内嵌 h264 码流经
-h264_cuvid 试解验证；两者与 VAAPI 链独立探测（NVIDIA 机器常无 VAAPI
-驱动但有 render 节点）。公共结构仅一位，故 **HEVC 的 NVENC 能力在会话
-创建时验证**（avcodec_open2 失败 → 按 allow_sw_fallback 回退并记入
-path_reason）。未启用该构建选项时两位恒 0，reason 记
-`nvenc-not-built`。
+NVENC/NVDEC 试探与 VAAPI 链独立探测（NVIDIA 机器常无 VAAPI 驱动
+但有 render 节点），且 **per-codec**：回退链的 NVENC/NVDEC 跳按
+本 codec 的矩阵位进/跳过（试探未过的 codec 跳过时留
+`nvenc <codec> encode not supported (trial)` 类 reason，不静默）。
+0.1.2 起 `ucodec_probe_result` 布局重构（旧四个命名
+`has_vaapi_*` 字段退役为矩阵，DESIGN §3.11）。
 
-命令行等价物：`ucodec-probe`（JSON 输出）。
+命令行等价物：`ucodec-probe`（JSON 输出，`"codecs"` 数组即矩阵）。
 
 ## encoder
 
@@ -54,7 +62,8 @@ const char*     ucodec_encoder_get_path_reason(ucodec_encoder*);
 void            ucodec_encoder_destroy(ucodec_encoder*);
 ```
 
-- `enc_config`：`codec`("h264"/"hevc")、`width/height/fps`(>0)、
+- `enc_config`：`codec`（规范名，同 `ucodec_probe_result
+  .codec_caps[].codec`，当前 `"h264"/"hevc"`）、`width/height/fps`(>0)、
   `bitrate`(bits/s，>0)、`low_latency`(1=远程协助 zerolatency、无 B 帧、
   **dts==pts**；0=录屏默认 medium preset、允许 B 帧)、`prefer_hw`、
   `allow_sw_fallback`。
@@ -168,14 +177,14 @@ target_link_libraries(app PRIVATE ucodec::ucodec)          # 核心
 target_link_libraries(app PRIVATE ucodec::ucodec-egl)      # dmabuf 渲染（可选）
 ```
 
-- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.1.0。
+- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.1.2。
 - **零 find_dependency**（设计立场）：公共头是自包含 C，真实依赖
   （FFmpeg/libva/EGL/GLESv2）全部由已装 .so 的 NEEDED 项承载——与
   deb 的 dpkg-shlibdeps 同一立场，消费者无需在 config 时刻复找任何
   传递依赖（E2E `e2e_dev_config` 全闭环把关）。
-- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.1.0+nvenc`）：SONAME
+- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.1.2+nvenc`）：SONAME
   与默认构建相同（`libucodec.so.0`），但分发物不可混淆；dpkg 版本序
-  `0.1.0 < 0.1.0+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
+  `0.1.2 < 0.1.2+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
   `libucodec0 (= <含后缀版本>)`。
 
 ## 日志

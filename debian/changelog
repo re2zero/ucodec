@@ -1,3 +1,27 @@
+ucodec (0.1.2) unstable; urgency=medium
+
+  * Codec descriptor table (src/common/codec_table): per-codec
+    knowledge (canonical names, aliases, per-path FFmpeg codec names,
+    path quirks) as data rows - adding a codec no longer edits six
+    dispatch sites.
+  * Probe API restructured (0.x window): the four hand-named
+    has_vaapi_{h264,hevc}_{enc,dec} fields are replaced by a
+    per-codec capability matrix (codec_caps[] + n_codec_caps) that
+    enumerates every codec row with vaapi_enc/vaapi_dec/nvenc/nvdec
+    trial-verified bits; has_nvenc/has_nvdec become the OR of their
+    per-codec bits.
+  * NVENC/NVDEC probing is now per-codec: hevc_nvenc 256x256 trial
+    encode and hevc_cuvid trial decode join the historic h264 trials
+    (first-ever proof of HEVC NVDEC on Pascal); the fallback chain
+    hops gate on the codec's own bit and record a skip reason.
+  * New embedded 256x256 HEVC probe-trial stream: NVDEC rejects HEVC
+    input below its 144x144 hardware minimum (64x64 trial caught live
+    on P600). Software decode tests keep the 64x64 vector.
+  * Header version macros (stale at 1.1.0 since the 0.1.0 rename)
+    realigned with project(VERSION).
+
+ -- ucodec maintainers <ucodec@localhost>  Fri, 20 Nov 2026 19:30:00 +0800
+
 ucodec (0.1.1) unstable; urgency=medium
 
   * Packaging: binary package names are derived from the SONAME major

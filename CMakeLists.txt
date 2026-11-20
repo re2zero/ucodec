@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.1
+    VERSION 0.1.2
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -48,6 +48,7 @@ endif()
 # UCODEC_ENABLE_NVENC they build as stubs so the fallback chain in
 # encoder.cpp / decoder.cpp stays identical across build configurations.
 add_library(ucodec SHARED
+    src/common/codec_table.cpp
     src/common/format.cpp
     src/common/log.cpp
     src/common/handle_registry.cpp

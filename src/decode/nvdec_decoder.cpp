@@ -16,6 +16,7 @@
  * stance from S2. Revisit if a future libavutil grows the derive path. */
 #include "decoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/uc_log.h"
 
@@ -44,8 +45,8 @@ public:
     explicit NvdecDecoder(const DecConfig& cfg) : cfg_(cfg) {}
 
     ucodec_status init(std::string* reason) {
-        const AVCodec* codec = avcodec_find_decoder_by_name(
-            cfg_.codec == "hevc" ? "hevc_cuvid" : "h264_cuvid");
+        desc_ = find_codec(cfg_.codec);
+        const AVCodec* codec = avcodec_find_decoder_by_name(desc_->nvdec_decoder);
         if (!codec) {
             err_ = "cuvid decoder not in libavcodec build";
             if (reason) *reason = err_;
@@ -141,6 +142,7 @@ private:
     }
 
     DecConfig cfg_;
+    const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     ff::CodecCtxPtr ctx_;
     ff::PacketPtr pkt_;
     ff::FramePtr frame_;

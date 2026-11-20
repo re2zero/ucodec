@@ -5,11 +5,12 @@
  * System-memory NV12 goes straight into the encoder - the nvenc wrapper
  * registers sysmem input resources with the driver and the copy happens
  * on the GPU side, so unlike the VAAPI path there is no hwframes pool
- * and no explicit upload step. HEVC capability is verified here at
- * session creation (avcodec_open2 fails cleanly on GPUs without HEVC
- * NVENC; the probe only carries a single has_nvenc bit). */
+ * and no explicit upload step. Per-codec capability comes from the probe
+ * matrix (codec_caps[].nvenc); a session-create failure still falls
+ * through the chain honestly if a probed capability misbehaves. */
 #include "encoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/uc_log.h"
 
@@ -38,7 +39,8 @@ public:
     explicit NvencEncoder(const EncConfig& cfg) : cfg_(cfg) {}
 
     ucodec_status init(std::string* reason) {
-        const char* name = cfg_.codec == "hevc" ? "hevc_nvenc" : "h264_nvenc";
+        desc_ = find_codec(cfg_.codec);
+        const char* name = desc_->nvenc_encoder;
         const AVCodec* codec = avcodec_find_encoder_by_name(name);
         if (!codec) {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
@@ -53,13 +55,11 @@ public:
         ctx_->framerate = AVRational{cfg_.fps, 1};
         ctx_->bit_rate = cfg_.bitrate;
         ctx_->gop_size = cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10;
-        /* S7: recording sessions allow B-frames on h264 (Pascal NVENC
-         * supports bf<=3). HEVC keeps bf=0: pre-Turing NVENC has no
-         * HEVC B-frames, and requesting them would fail session create
-         * for no recording gain. */
-        ctx_->max_b_frames = (!cfg_.low_latency && cfg_.codec == "h264")
-                                  ? 3
-                                  : 0;
+        /* S7: recording sessions allow B-frames where the table row says
+         * the GPU generation has them (h264 bf<=3 on Pascal); HEVC keeps
+         * bf=0: pre-Turing NVENC has no HEVC B-frames, and requesting
+         * them would fail session create for no recording gain. */
+        ctx_->max_b_frames = cfg_.low_latency ? 0 : desc_->nvenc_recording_bf;
         ctx_->pix_fmt = AV_PIX_FMT_NV12;
         if (cfg_.low_latency) {
             ctx_->rc_buffer_size = static_cast<int>(cfg_.bitrate / cfg_.fps);
@@ -177,6 +177,7 @@ private:
     }
 
     EncConfig cfg_;
+    const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     ff::CodecCtxPtr ctx_;
     ff::PacketPtr pkt_;
     std::string err_;

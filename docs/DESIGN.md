@@ -93,6 +93,8 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   （open 失败→回退带原因）。公共结构体一位字段的最宽利用；P600
   实测两者皆可用。CUDA 试探用 256x256（HEVC NVENC 拒绝 64x64 以下
   尺寸，h264 试编尺寸保持与 VAAPI 一致的余量）。
+  **0.1.2 修订（§3.11）**：单 bit 语义已被 per-codec 试探位取代
+  （hevc_nvenc/hevc_cuvid 试探加入，HEVC 不再靠会话层验证）。
 - **测试钩子语义**：FORCE_NO_HW / FORCE_HW_FAIL / RENDER_NODE=none
   同样压制 CUDA 试探（"无 GPU / 全硬件坏"语义覆盖所有硬件族）。
 - **包后缀未区分**：NVENC 与默认构建的 deb 同为 1.0.0 同名——分发
@@ -325,6 +327,38 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   （debhelper 标准打包路径新增；SONAME/包名随主版本变为
   libucodec.so.0 / libucodec0——0.x 段 API 未稳，包名跟 SONAME 走）。
 
+## 3.11 描述符表与 probe 矩阵化（多格式兼容第一步，已定）
+
+- **一行即一个 codec 的全部知识**：`src/common/codec_table` 描述符行
+  载 name/别名/AVCodecID/每路径 FFmpeg 编解码器名/试探码流/路径
+  quirk（软编低延迟 preset、软编输入格式集、NVENC 录屏 bf、VAAPI
+  低延迟 rc_mode）。六处 dispatch（sw/vaapi/nvenc/nvdec × 编/解）
+  全部查表；加 codec = 加一行 + 试探码流，不再改六处三元式。
+- **probe 面矩阵化（0.x 窗口期兑现）**：`ucodec_probe_result` 四个
+  命名 `has_vaapi_*` 字段退役为 `codec_caps[] + n_codec_caps` 矩阵
+  ——恒枚举全部 codec 行、位零即"未验证/不支持"，语义与旧字段
+  逐位对齐（has_vaapi=0 ⇒ vaapi 位全 0；无 GPU 机器行在位零）。
+  **公共面零耦合增长**：后续加 codec 不再加公共字段，调用方迭代
+  矩阵即可。头版本宏（0.1.0 改名批漏改、停在 1.1.0）同批修正。
+- **NVENC/NVDEC 试探 per-codec 化**：hevc_nvenc 试编 + hevc_cuvid
+  试解加入；`has_nvenc/has_nvdec` 升级为各行位的 OR。回退链按本
+  codec 位进/跳，试探未过的 codec 跳过时留
+  `nvenc <codec> encode not supported (trial)` 类 reason——"每跳
+  必记"不变式保持（链上无一跳静默消失）。
+- **试探码流必须清过全部解码器的硬件最小分辨率**：内嵌 HEVC
+  64x64 向量被 NVDEC 拒（HEVC 硬件最小 144x144，P600 现场抓获
+  `nvdec-dec-hevc=fail`——旧设计 hevc 从不做 cuvid 试探故从未暴
+  露）；新增 256x256 专用试探向量 `hevc_hw_trial_annexb`（与
+  nvenc 试探尺寸同"一尺寸通吃"原则），64x64 向量保留给 SW 解码
+  单测。h264 64x64 清过 NVDEC h264 最小（48x32）不动。
+- **库语义不变式零变更**：本批是结构改造——回退链优先级、bf/rc
+  策略、SW/VAAPI 试探会话形态全部原样；三构建 25/25 + P600 四试探
+  全 ok（HEVC NVDEC 能力首次试探实证）。
+- **多格式兼容 B 批（计划态）**：VP9/AV1 描述符行（试探码流按
+  各硬件最小尺寸另生成）+ 别名域吃标准 tag（avc1/hvc1/vp09/av01）
+  + 播放器胶水小面（`packet_format` + `extradata`：库内 bsf 转换，
+  AV1 的 OBU 封装形态差异收进表，零新增依赖）。
+
 ## 4. 测试钩子（env，非公共 API）
 
 | 变量 | 作用 |
@@ -343,6 +377,10 @@ stub 短路）；`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`（S3 门禁）、
 
 ## 5. S7+ 形态预告（保持 §2 决策）
 
+- **S10 已落地（§3.11）**：codec 描述符表 + probe 矩阵化（公共面
+  重构于 0.x 窗口完成）+ NVENC/NVDEC per-codec 试探。多格式兼容
+  B 批为计划态：VP9/AV1 行、标准 tag 别名域、播放器 packet_format/
+  extradata 小面（方案讨论定案于 2026-11-20 会话）。
 - S6 已落地不再预告：ra_harness RA 闭环（RAM/dmabuf-in 编码 → 丢包/
   延迟/抖动链路 → 解码 + EGL 渲染）与 E2E-7 长稳（run_soak_ra.sh
   双门禁：进程内 /proc/self 断言 + 外部采样同窗同阈互为印证，§3.9

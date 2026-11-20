@@ -28,12 +28,17 @@ int main() {
     std::printf("  \"has_vaapi\": %d,\n", r.has_vaapi);
     std::printf("  \"has_nvenc\": %d,\n", r.has_nvenc);
     std::printf("  \"has_nvdec\": %d,\n", r.has_nvdec);
-    std::printf("  \"vaapi\": {\n");
-    std::printf("    \"h264_enc\": %d,\n", r.has_vaapi_h264_enc);
-    std::printf("    \"h264_dec\": %d,\n", r.has_vaapi_h264_dec);
-    std::printf("    \"hevc_enc\": %d,\n", r.has_vaapi_hevc_enc);
-    std::printf("    \"hevc_dec\": %d\n", r.has_vaapi_hevc_dec);
-    std::printf("  },\n");
+    std::printf("  \"codecs\": [\n");
+    for (int i = 0; i < r.n_codec_caps; ++i) {
+        const ucodec_codec_caps* c = &r.codec_caps[i];
+        std::printf("    {\"codec\": ");
+        jstr(c->codec);
+        std::printf(", \"vaapi_enc\": %d, \"vaapi_dec\": %d, "
+                    "\"nvenc\": %d, \"nvdec\": %d}%s\n",
+                    c->vaapi_enc, c->vaapi_dec, c->nvenc, c->nvdec,
+                    i + 1 < r.n_codec_caps ? "," : "");
+    }
+    std::printf("  ],\n");
     std::printf("  \"render_node\": ");
     jstr(r.render_node);
     std::printf(",\n  \"va_driver\": ");

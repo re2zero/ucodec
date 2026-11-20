@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 #include "probe.h"
 
+#include "codec_table.h"
 #include "ffmpeg_util.h"
 #include "probe_cuda.h"
-#include "test_vectors.h"
 #include "uc_log.h"
 
 extern "C" {
@@ -205,30 +205,27 @@ bool trial_decode(const char* node, AVCodecID codec_id,
 
 void run_hw_trials(const char* render_node, ucodec_probe_result* pub,
                    std::string* reason) {
-    pub->has_vaapi_h264_enc = trial_encode(render_node, "h264_vaapi");
-    ULOG_INFO("probe: trial encode h264_vaapi on %s: %s", render_node,
-              pub->has_vaapi_h264_enc ? "ok" : "fail");
-    if (reason) *reason += "trial-enc-h264=" +
-                           std::string(pub->has_vaapi_h264_enc ? "ok" : "fail") + ";";
-    pub->has_vaapi_hevc_enc = trial_encode(render_node, "hevc_vaapi");
-    ULOG_INFO("probe: trial encode hevc_vaapi on %s: %s", render_node,
-              pub->has_vaapi_hevc_enc ? "ok" : "fail");
-    if (reason) *reason += "trial-enc-hevc=" +
-                           std::string(pub->has_vaapi_hevc_enc ? "ok" : "fail") + ";";
-    pub->has_vaapi_h264_dec =
-        trial_decode(render_node, AV_CODEC_ID_H264, testvec::h264_annexb,
-                     testvec::h264_annexb_len);
-    ULOG_INFO("probe: trial decode h264/vaapi on %s: %s", render_node,
-              pub->has_vaapi_h264_dec ? "ok" : "fail");
-    if (reason) *reason += "trial-dec-h264=" +
-                           std::string(pub->has_vaapi_h264_dec ? "ok" : "fail") + ";";
-    pub->has_vaapi_hevc_dec =
-        trial_decode(render_node, AV_CODEC_ID_HEVC, testvec::hevc_annexb,
-                     testvec::hevc_annexb_len);
-    ULOG_INFO("probe: trial decode hevc_vaapi on %s: %s", render_node,
-              pub->has_vaapi_hevc_dec ? "ok" : "fail");
-    if (reason) *reason += "trial-dec-hevc=" +
-                           std::string(pub->has_vaapi_hevc_dec ? "ok" : "fail") + ";";
+    for (int i = 0; i < codec_table_size(); ++i) {
+        const CodecDesc* d = &codec_table()[i];
+        ucodec_codec_caps* caps = &pub->codec_caps[i];
+
+        caps->vaapi_enc = trial_encode(render_node, d->vaapi_encoder) ? 1 : 0;
+        ULOG_INFO("probe: trial encode %s on %s: %s", d->vaapi_encoder,
+                  render_node, caps->vaapi_enc ? "ok" : "fail");
+        if (reason)
+            *reason += std::string("trial-enc-") + d->name + "=" +
+                       (caps->vaapi_enc ? "ok" : "fail") + ";";
+
+        caps->vaapi_dec = trial_decode(render_node, d->av_codec_id,
+                                       d->trial_stream, d->trial_stream_len)
+                              ? 1
+                              : 0;
+        ULOG_INFO("probe: trial decode %s/vaapi on %s: %s", d->name,
+                  render_node, caps->vaapi_dec ? "ok" : "fail");
+        if (reason)
+            *reason += std::string("trial-dec-") + d->name + "=" +
+                       (caps->vaapi_dec ? "ok" : "fail") + ";";
+    }
 }
 
 const ProbeDetail& probe_cached() {
@@ -241,6 +238,14 @@ const ProbeDetail& probe_cached() {
         d.pub.has_nvdec = 0;
         d.pub.render_node[0] = '\0';
         d.pub.va_driver[0] = '\0';
+        /* Matrix skeleton: every codec row gets a named entry up front so
+         * callers iterate without a has-hw precheck; bits stay 0 until a
+         * trial (or a stub build) leaves them at "not verified". */
+        d.pub.n_codec_caps = codec_table_size();
+        for (int i = 0; i < d.pub.n_codec_caps; ++i)
+            std::snprintf(d.pub.codec_caps[i].codec,
+                          sizeof(d.pub.codec_caps[i].codec), "%s",
+                          codec_table()[i].name);
 
         d.forced_no_hw = env_flag("UCODEC_FORCE_NO_HW");
         d.forced_hw_fail = env_flag("UCODEC_FORCE_HW_FAIL");

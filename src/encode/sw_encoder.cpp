@@ -4,6 +4,7 @@
  * This is the fallback baseline; no trial needed at session creation. */
 #include "encoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/uc_log.h"
 
@@ -18,7 +19,8 @@ public:
     SwEncoder(const EncConfig& cfg) : cfg_(cfg) {}
 
     ucodec_status init(std::string* reason) {
-        const char* name = cfg_.codec == "hevc" ? "libx265" : "libx264";
+        desc_ = find_codec(cfg_.codec);
+        const char* name = desc_->sw_encoder;
         const AVCodec* codec = avcodec_find_encoder_by_name(name);
         if (!codec) {
             fail(reason, std::string("encoder ") + name + " not in libavcodec build");
@@ -49,13 +51,8 @@ public:
         }
 
         if (cfg_.low_latency) {
-            if (cfg_.codec == "h264") {
-                av_opt_set(ctx_->priv_data, "preset", "veryfast", 0);
-                av_opt_set(ctx_->priv_data, "tune", "zerolatency", 0);
-            } else {
-                av_opt_set(ctx_->priv_data, "preset", "ultrafast", 0);
-                av_opt_set(ctx_->priv_data, "tune", "zerolatency", 0);
-            }
+            av_opt_set(ctx_->priv_data, "preset", desc_->sw_ll_preset, 0);
+            av_opt_set(ctx_->priv_data, "tune", "zerolatency", 0);
         } else {
             av_opt_set(ctx_->priv_data, "preset", "medium", 0);
         }
@@ -68,8 +65,7 @@ public:
     }
 
     bool accepts_format(int fmt) const override {
-        if (cfg_.codec == "hevc") return fmt == UCODEC_FMT_YUV420P;
-        return fmt == UCODEC_FMT_YUV420P || fmt == UCODEC_FMT_NV12;
+        return fmt > 0 && fmt < 32 && (desc_->sw_enc_fmts & (1u << fmt)) != 0;
     }
 
     ucodec_status encode_ram(const ucodec_frame* frame, PacketCb cb,
@@ -87,8 +83,7 @@ public:
         if (!opened_) {
             ctx_->pix_fmt =
                 static_cast<AVPixelFormat>(avpixfmt_from_ucodec_fmt(frame->format));
-            const AVCodec* codec = avcodec_find_encoder_by_name(
-                cfg_.codec == "hevc" ? "libx265" : "libx264");
+            const AVCodec* codec = avcodec_find_encoder_by_name(desc_->sw_encoder);
             if (avcodec_open2(ctx_.get(), codec, nullptr) < 0) {
                 err_ = "avcodec_open2(sw) failed";
                 return UCODEC_ERR_SW_FAILED;
@@ -152,6 +147,7 @@ private:
     }
 
     EncConfig cfg_;
+    const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     ff::CodecCtxPtr ctx_;
     ff::PacketPtr pkt_;
     bool opened_ = false;

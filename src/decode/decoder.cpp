@@ -6,6 +6,7 @@
  * session on software instead of crashing or retrying forever. */
 #include "decoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/handle_registry.h"
 #include "../common/probe.h"
@@ -38,7 +39,7 @@ bool validate_dec_config(const ucodec_dec_config* c, DecConfig* out,
     if (!c || !out) return false;
     std::string codec = canonical_codec(c->codec);
     if (codec.empty()) {
-        *reason = "codec must be \"h264\" or \"hevc\"";
+        *reason = "codec must be one of " + codec_name_list();
         return false;
     }
     out->codec = codec;
@@ -74,6 +75,15 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
     dec->cfg = cfg;
 
     const ucodec::ProbeDetail& probe = ucodec::probe_cached();
+    const ucodec_codec_caps* caps = ucodec::find_caps(probe.pub, cfg.codec);
+    if (!caps) {
+        /* Unreachable for a validated canonical name (the matrix always
+         * enumerates the whole codec table); guards table/matrix drift. */
+        why = "codec " + cfg.codec + " missing from probe matrix";
+        ULOG_WARN("decoder: %s", why.c_str());
+        delete dec;
+        return UCODEC_ERR_INTERNAL;
+    }
 
     if (cfg.prefer_hw) {
         /* ---- hw hop 1: VAAPI ---- */
@@ -82,8 +92,7 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
             ULOG_INFO("decoder: %s", why.c_str());
             dec->path_reason += why + ";";
         } else {
-            const bool cap_bit = cfg.codec == "hevc" ? probe.pub.has_vaapi_hevc_dec
-                                                     : probe.pub.has_vaapi_h264_dec;
+            const bool cap_bit = caps->vaapi_dec != 0;
             if (probe.forced_hw_fail) {
                 why = "hw-forced-fail: decode trial suppressed";
             } else if (!cap_bit) {
@@ -108,8 +117,13 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
             }
         }
 
-        /* ---- hw hop 2: NVDEC (S2; no-op unless built + probed) ---- */
-        if (!dec->impl && probe.pub.has_nvdec) {
+        /* ---- hw hop 2: NVDEC (S2; per-codec trial bit) ---- */
+        if (!dec->impl && probe.pub.has_nvdec && !caps->nvdec) {
+            why = "nvdec " + cfg.codec + " decode not supported (trial)";
+            ULOG_INFO("decoder: %s", why.c_str());
+            dec->path_reason += why + ";";
+        }
+        if (!dec->impl && caps->nvdec) {
             std::string create_reason;
             dec->impl = ucodec::create_nvdec_decoder(cfg, &create_reason);
             if (dec->impl) {

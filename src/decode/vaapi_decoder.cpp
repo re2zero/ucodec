@@ -7,6 +7,7 @@
  * on this path (spec §2 invariant 3, gated by ff::hw_transfer). */
 #include "decoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/uc_log.h"
 
@@ -24,15 +25,15 @@ public:
         : cfg_(cfg), node_(node ? node : "") {}
 
     ucodec_status init(std::string* reason) {
+        desc_ = find_codec(cfg_.codec);
         /* VAAPI decode rides the generic hwaccel path: the *software*
          * decoder + hw_device_ctx makes libavcodec decode on VA surfaces
          * (libavcodec has no h264_vaapi named decoder - unlike cuvid).
          * Output frames arrive as AV_PIX_FMT_VAAPI and deliver()
          * downloads them, same contract as before. */
-        const AVCodec* codec = avcodec_find_decoder(
-            cfg_.codec == "hevc" ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+        const AVCodec* codec = avcodec_find_decoder(desc_->av_codec_id);
         if (!codec) {
-            err_ = "h264/hevc decoder not in libavcodec build";
+            err_ = cfg_.codec + " decoder not in libavcodec build";
             if (reason) *reason = err_;
             return UCODEC_ERR_UNSUPPORTED;
         }
@@ -167,6 +168,7 @@ private:
     }
 
     DecConfig cfg_;
+    const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     std::string node_;
     ff::BufferRefPtr dev_;
     ff::CodecCtxPtr ctx_;

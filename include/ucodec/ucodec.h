@@ -17,9 +17,10 @@
 extern "C" {
 #endif
 
+/* Keep in sync with project(ucodec VERSION ...) in CMakeLists.txt. */
 #define UCODEC_VERSION_MAJOR 0
 #define UCODEC_VERSION_MINOR 1
-#define UCODEC_VERSION_PATCH 1
+#define UCODEC_VERSION_PATCH 2
 
 /* ------------------------------------------------------------------ */
 /* Status codes                                                        */
@@ -62,14 +63,32 @@ enum {
 /* Probe                                                               */
 /* ------------------------------------------------------------------ */
 
+/* Per-codec capability row of the probe matrix. Every codec the library
+ * understands gets an entry (n_codec_caps mirrors the built-in table),
+ * so callers iterate instead of testing hand-named fields. Bits are 1
+ * only when the corresponding trial actually succeeded on this machine;
+ * 0 means "not verified / unsupported", never a guess. */
+#define UCODEC_CODEC_NAME_MAX 16
+#define UCODEC_MAX_CODECS 8
+
 typedef struct {
-    int has_vaapi;              /* 1 if a render node passed vaInitialize */
-    int has_nvenc;              /* 1 if NVENC usable (optional build)     */
-    int has_nvdec;              /* 1 if NVDEC usable (optional build)     */
-    int has_vaapi_h264_enc;     /* trial-encode verified on this node     */
-    int has_vaapi_h264_dec;     /* trial-decode verified on this node     */
-    int has_vaapi_hevc_enc;
-    int has_vaapi_hevc_dec;
+    char codec[UCODEC_CODEC_NAME_MAX]; /* canonical name, see config.codec */
+    int vaapi_enc;                     /* trial-encode verified on this node */
+    int vaapi_dec;                     /* trial-decode verified on this node */
+    int nvenc;                         /* NVENC trial-encode verified
+                                          (optional build, 0 when absent)   */
+    int nvdec;                         /* NVDEC trial-decode verified       */
+} ucodec_codec_caps;
+
+typedef struct {
+    int has_vaapi;  /* 1 if a render node passed vaInitialize            */
+    int has_nvenc;  /* 1 if any codec's NVENC trial passed (optional)    */
+    int has_nvdec;  /* 1 if any codec's NVDEC trial passed (optional)    */
+    /* Per-codec matrix; n_codec_caps == the library's codec table size.
+     * Entries always exist - a machine without usable hardware simply
+     * reports all-zero bits. */
+    ucodec_codec_caps codec_caps[UCODEC_MAX_CODECS];
+    int n_codec_caps;
     char render_node[64];       /* selected /dev/dri/renderD* path, "" if none */
     char va_driver[64];         /* VA driver in use, "" if none            */
 } ucodec_probe_result;
@@ -121,7 +140,8 @@ typedef struct {
 typedef struct ucodec_encoder ucodec_encoder;
 
 typedef struct {
-    const char* codec;      /* "h264" | "hevc" (required)                */
+    const char* codec;      /* canonical name, see ucodec_probe_result
+                               codec_caps[].codec ("h264"/"hevc")        */
     int width, height;      /* > 0 required                              */
     int fps;                /* > 0 required                              */
     int64_t bitrate;        /* bits/s, > 0 required                      */
@@ -185,7 +205,7 @@ void ucodec_encoder_destroy(ucodec_encoder* enc);
 typedef struct ucodec_decoder ucodec_decoder;
 
 typedef struct {
-    const char* codec;               /* "h264" | "hevc"                 */
+    const char* codec;               /* see ucodec_enc_config.codec      */
     int prefer_hw;
     int allow_sw_fallback;
     int max_consecutive_errors;      /* >0: after N consecutive corrupt

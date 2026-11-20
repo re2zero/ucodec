@@ -100,9 +100,6 @@ ucodec_status import_dmabuf_frame(const ff::BufferRefPtr& frames,
 int avpixfmt_from_ucodec_fmt(int ucodec_fmt);   /* AVPixelFormat as int */
 int ucodec_fmt_from_avpixfmt(int avpix_fmt);    /* UCODEC_FMT_* or 0    */
 
-/* Map "h264"/"hevc" (case-insensitive) to canonical lowercase, else "". */
-std::string canonical_codec(const char* codec);
-
 } // namespace ucodec
 
 #endif

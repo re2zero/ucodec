@@ -19,6 +19,15 @@ bool nvenc_available() {
     return r.has_nvenc != 0;
 }
 
+/* Matrix row lookup by canonical name (rows always exist). */
+const ucodec_codec_caps* caps_for(const ucodec_probe_result& r,
+                                  const char* codec) {
+    for (int i = 0; i < r.n_codec_caps; ++i)
+        if (std::strcmp(r.codec_caps[i].codec, codec) == 0)
+            return &r.codec_caps[i];
+    return nullptr;
+}
+
 ucodec_enc_config enc_cfg(const char* codec) {
     ucodec_enc_config c{};
     c.codec = codec;
@@ -76,11 +85,13 @@ TEST(Nvenc, H264RoundtripNvencToNvdec) {
     if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
 
     ucodec_path path = UCODEC_PATH_SW;
     std::string reason;
     auto packets = encode_n(enc_cfg("h264"), 30, &path, &reason);
-    if (r.has_vaapi && r.has_vaapi_h264_enc) {
+    if (r.has_vaapi && h264->vaapi_enc) {
         /* VAAPI wins by priority on hybrid machines */
         ASSERT_EQ(UCODEC_PATH_VAAPI, path) << reason;
         GTEST_SKIP() << "VAAPI takes priority over NVENC here";
@@ -91,7 +102,7 @@ TEST(Nvenc, H264RoundtripNvencToNvdec) {
     EXPECT_TRUE(has_startcode(packets.front().bytes.data(),
                               packets.front().bytes.size()));
 
-    if (!r.has_nvdec) GTEST_SKIP() << "no NVDEC for roundtrip";
+    if (!h264->nvdec) GTEST_SKIP() << "no NVDEC for roundtrip";
     ucodec_dec_config dc{};
     dc.codec = "h264";
     dc.prefer_hw = 1;
@@ -123,18 +134,25 @@ TEST(Nvenc, HevcEncodesValidStream) {
     if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
-    if (r.has_vaapi && r.has_vaapi_hevc_enc) {
+    const ucodec_codec_caps* hevc = caps_for(r, "hevc");
+    ASSERT_NE(nullptr, hevc);
+    if (r.has_vaapi && hevc->vaapi_enc) {
         GTEST_SKIP() << "VAAPI takes priority over NVENC here";
     }
 
     ucodec_path path = UCODEC_PATH_SW;
     std::string reason;
     auto packets = encode_n(enc_cfg("hevc"), 10, &path, &reason);
-    /* HEVC capability is verified at session level (single probe bit);
-     * on success it must be NVENC, on GPU gap it falls back with a trace. */
+    /* Per-codec gate: hevc nvenc either passed its probe trial (session
+     * must be NVENC) or did not (chain skips the hop with a trial
+     * reason). A probed-on but failing open still leaves the historic
+     * create-failure trace - both shapes keep the trail honest. */
     if (path != UCODEC_PATH_NVENC) {
         EXPECT_EQ(UCODEC_PATH_SW, path);
-        EXPECT_NE(std::string::npos, reason.find("nvenc session create failed"))
+        EXPECT_TRUE(reason.find("nvenc hevc encode not supported (trial)") !=
+                        std::string::npos ||
+                    reason.find("nvenc session create failed") !=
+                        std::string::npos)
             << reason;
         GTEST_SKIP() << "GPU lacks HEVC NVENC (recorded in path_reason)";
     }
@@ -164,7 +182,9 @@ TEST(Nvenc, DeniedSwStillAllowsNvenc) {
     if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
-    if (r.has_vaapi && r.has_vaapi_h264_enc) {
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc) {
         GTEST_SKIP() << "hybrid machine: VAAPI answers before denial matters";
     }
     /* allow_sw_fallback=0 blocks only the SW hop; hw-to-hw failover is
@@ -181,7 +201,9 @@ TEST(Nvenc, PtsOrderPreserved) {
     if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
-    if (r.has_vaapi && r.has_vaapi_h264_enc) {
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc) {
         GTEST_SKIP() << "VAAPI path covered by encoder_ram tests";
     }
     ucodec_path path = UCODEC_PATH_SW;

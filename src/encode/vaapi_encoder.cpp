@@ -8,6 +8,7 @@
  * session creation so we never "fake support". */
 #include "encoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/uc_log.h"
 
@@ -23,7 +24,8 @@ public:
         : cfg_(cfg), node_(node ? node : "") {}
 
     ucodec_status init(std::string* reason) {
-        const char* name = cfg_.codec == "hevc" ? "hevc_vaapi" : "h264_vaapi";
+        desc_ = find_codec(cfg_.codec);
+        const char* name = desc_->vaapi_encoder;
         const AVCodec* codec = avcodec_find_encoder_by_name(name);
         if (!codec) {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
@@ -77,8 +79,9 @@ public:
         ctx_->sw_pix_fmt = AV_PIX_FMT_NV12;
         if (cfg_.low_latency) {
             ctx_->rc_buffer_size = static_cast<int>(cfg_.bitrate / cfg_.fps);
-            if (cfg_.codec == "hevc")
-                av_opt_set(ctx_->priv_data, "rc_mode", "CBR", 0);
+            if (desc_->vaapi_ll_rc_mode)
+                av_opt_set(ctx_->priv_data, "rc_mode", desc_->vaapi_ll_rc_mode,
+                           0);
         }
         ctx_->hw_frames_ctx = av_buffer_ref(frames_.get());
         if (!ctx_->hw_frames_ctx) {
@@ -233,6 +236,7 @@ private:
     }
 
     EncConfig cfg_;
+    const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     std::string node_;
     ff::BufferRefPtr dev_;
     ff::BufferRefPtr frames_;

@@ -14,6 +14,8 @@ namespace ucodec {
 void run_cuda_trials(ucodec_probe_result* pub, std::string* reason) {
     pub->has_nvenc = 0;
     pub->has_nvdec = 0;
+    /* Matrix rows keep their names; nvenc/nvdec bits stay 0 - "not
+     * verified" is the honest value for a build without the path. */
     if (reason) *reason += "nvenc-not-built;";
 }
 
@@ -21,8 +23,8 @@ void run_cuda_trials(ucodec_probe_result* pub, std::string* reason) {
 
 #else /* UCODEC_WITH_NVENC */
 
+#include "codec_table.h"
 #include "ffmpeg_util.h"
-#include "test_vectors.h"
 
 #include <cstring>
 
@@ -108,19 +110,31 @@ bool trial_nvdec_decode(const char* decoder_name, const unsigned char* annexb,
 } // namespace
 
 void run_cuda_trials(ucodec_probe_result* pub, std::string* reason) {
-    pub->has_nvenc = trial_nvenc_encode("h264_nvenc") ? 1 : 0;
-    ULOG_INFO("probe: trial encode h264_nvenc: %s",
-              pub->has_nvenc ? "ok" : "fail");
-    if (reason) *reason += "nvenc-enc-h264=" +
-                           std::string(pub->has_nvenc ? "ok" : "fail") + ";";
-    pub->has_nvdec = trial_nvdec_decode("h264_cuvid", testvec::h264_annexb,
-                                        testvec::h264_annexb_len)
-                         ? 1
-                         : 0;
-    ULOG_INFO("probe: trial decode h264_cuvid: %s",
-              pub->has_nvdec ? "ok" : "fail");
-    if (reason) *reason += "nvdec-dec-h264=" +
-                           std::string(pub->has_nvdec ? "ok" : "fail") + ";";
+    pub->has_nvenc = 0;
+    pub->has_nvdec = 0;
+    for (int i = 0; i < codec_table_size(); ++i) {
+        const CodecDesc* d = &codec_table()[i];
+        ucodec_codec_caps* caps = &pub->codec_caps[i];
+
+        caps->nvenc = trial_nvenc_encode(d->nvenc_encoder) ? 1 : 0;
+        if (caps->nvenc) pub->has_nvenc = 1;
+        ULOG_INFO("probe: trial encode %s: %s", d->nvenc_encoder,
+                  caps->nvenc ? "ok" : "fail");
+        if (reason)
+            *reason += std::string("nvenc-enc-") + d->name + "=" +
+                       (caps->nvenc ? "ok" : "fail") + ";";
+
+        caps->nvdec = trial_nvdec_decode(d->nvdec_decoder, d->trial_stream,
+                                         d->trial_stream_len)
+                          ? 1
+                          : 0;
+        if (caps->nvdec) pub->has_nvdec = 1;
+        ULOG_INFO("probe: trial decode %s: %s", d->nvdec_decoder,
+                  caps->nvdec ? "ok" : "fail");
+        if (reason)
+            *reason += std::string("nvdec-dec-") + d->name + "=" +
+                       (caps->nvdec ? "ok" : "fail") + ";";
+    }
 }
 
 } // namespace ucodec

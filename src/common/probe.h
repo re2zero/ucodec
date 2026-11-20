@@ -31,10 +31,10 @@ struct ProbeDetail {
 /* Thread-safe, computed once per process. */
 const ProbeDetail& probe_cached();
 
-/* FFmpeg-level trial on `render_node`. Encodes one 64x64 NV12 frame with
- * h264_vaapi/hevc_vaapi and decodes the embedded test streams. Fills
- * the four capability bits in `pub`. Cheap to call directly (used by
- * tests); sessions use probe_cached(). */
+/* FFmpeg-level trial on `render_node`: one 64x64 NV12 trial encode and
+ * one embedded-stream trial decode per codec row of the codec table,
+ * filling the vaapi_enc/vaapi_dec bits of pub->codec_caps. Cheap to
+ * call directly (used by tests); sessions use probe_cached(). */
 void run_hw_trials(const char* render_node, ucodec_probe_result* pub,
                    std::string* reason);
 

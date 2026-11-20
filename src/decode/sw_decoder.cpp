@@ -3,6 +3,7 @@
 /* Software decoder: FFmpeg native h264/hevc decoders, RAM output. */
 #include "decoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/uc_log.h"
 
@@ -17,10 +18,10 @@ public:
     explicit SwDecoder(const DecConfig& cfg) : cfg_(cfg) {}
 
     ucodec_status init(std::string* reason) {
-        const AVCodec* codec =
-            avcodec_find_decoder_by_name(cfg_.codec == "hevc" ? "hevc" : "h264");
+        desc_ = find_codec(cfg_.codec);
+        const AVCodec* codec = avcodec_find_decoder_by_name(desc_->sw_decoder);
         if (!codec) {
-            err_ = "native decoder missing from libavcodec";
+            err_ = "native decoder missing from libavcodec build";
             if (reason) *reason = err_;
             return UCODEC_ERR_SW_FAILED;
         }
@@ -112,6 +113,7 @@ private:
     }
 
     DecConfig cfg_;
+    const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     ff::CodecCtxPtr ctx_;
     ff::PacketPtr pkt_;
     ff::FramePtr frame_;

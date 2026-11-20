@@ -11,6 +11,7 @@
  */
 #include "encoder_impl.h"
 
+#include "../common/codec_table.h"
 #include "../common/ffmpeg_util.h"
 #include "../common/handle_registry.h"
 #include "../common/probe.h"
@@ -34,7 +35,7 @@ bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
     if (!c || !out) return false;
     std::string codec = canonical_codec(c->codec);
     if (codec.empty()) {
-        *reason = "codec must be \"h264\" or \"hevc\"";
+        *reason = "codec must be one of " + codec_name_list();
         return false;
     }
     if (c->width <= 0 || c->height <= 0) {
@@ -83,6 +84,15 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
     enc->cfg = cfg;
 
     const ucodec::ProbeDetail& probe = ucodec::probe_cached();
+    const ucodec_codec_caps* caps = ucodec::find_caps(probe.pub, cfg.codec);
+    if (!caps) {
+        /* Unreachable for a validated canonical name (the matrix always
+         * enumerates the whole codec table); guards table/matrix drift. */
+        reason = "codec " + cfg.codec + " missing from probe matrix";
+        ULOG_WARN("encoder: %s", reason.c_str());
+        delete enc;
+        return UCODEC_ERR_INTERNAL;
+    }
 
     if (cfg.prefer_hw) {
         /* ---- hw hop 1: VAAPI ---- */
@@ -91,8 +101,7 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
             ULOG_INFO("encoder: %s", reason.c_str());
             enc->path_reason += reason + ";";
         } else {
-            const bool cap_bit = cfg.codec == "hevc" ? probe.pub.has_vaapi_hevc_enc
-                                                     : probe.pub.has_vaapi_h264_enc;
+            const bool cap_bit = caps->vaapi_enc != 0;
             if (probe.forced_hw_fail) {
                 reason = "hw-forced-fail: encode trial suppressed";
             } else if (!cap_bit) {
@@ -119,8 +128,13 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
             }
         }
 
-        /* ---- hw hop 2: NVENC (S2; no-op unless built + probed) ---- */
-        if (!enc->impl && probe.pub.has_nvenc) {
+        /* ---- hw hop 2: NVENC (S2; per-codec trial bit) ---- */
+        if (!enc->impl && probe.pub.has_nvenc && !caps->nvenc) {
+            reason = "nvenc " + cfg.codec + " encode not supported (trial)";
+            ULOG_INFO("encoder: %s", reason.c_str());
+            enc->path_reason += reason + ";";
+        }
+        if (!enc->impl && caps->nvenc) {
             std::string create_reason;
             enc->impl = ucodec::create_nvenc_encoder(cfg, &create_reason);
             if (enc->impl) {

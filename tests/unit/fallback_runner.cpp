@@ -22,9 +22,19 @@
 using namespace ucodec_test;
 
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace {
+
+/* Matrix row lookup by canonical name (rows always exist). */
+const ucodec_codec_caps* caps_for(const ucodec_probe_result& r,
+                                  const char* codec) {
+    for (int i = 0; i < r.n_codec_caps; ++i)
+        if (std::strcmp(r.codec_caps[i].codec, codec) == 0)
+            return &r.codec_caps[i];
+    return nullptr;
+}
 
 ucodec_enc_config enc_cfg(int prefer_hw, int allow_sw) {
     ucodec_enc_config c{};
@@ -56,13 +66,17 @@ ucodec_dec_config dec_cfg(int prefer_hw, int allow_sw) {
 TEST(FallbackOk, MatchesProbe) {
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    const ucodec_codec_caps* hevc = caps_for(r, "hevc");
+    ASSERT_NE(nullptr, h264);
+    ASSERT_NE(nullptr, hevc);
 
     ucodec_encoder* e = nullptr;
     { ucodec_enc_config _c = enc_cfg(1, 1); ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&_c, &e)); }
     ucodec_path p = ucodec_encoder_get_path(e);
-    if (r.has_vaapi && r.has_vaapi_h264_enc) {
+    if (r.has_vaapi && h264->vaapi_enc) {
         EXPECT_EQ(UCODEC_PATH_VAAPI, p);
-    } else if (r.has_nvenc) {
+    } else if (h264->nvenc) {
         EXPECT_EQ(UCODEC_PATH_NVENC, p);
     } else {
         EXPECT_EQ(UCODEC_PATH_SW, p);
@@ -73,9 +87,9 @@ TEST(FallbackOk, MatchesProbe) {
     ucodec_decoder* d = nullptr;
     { ucodec_dec_config _c = dec_cfg(1, 1); ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&_c, &d)); }
     p = ucodec_decoder_get_path(d);
-    if (r.has_vaapi && r.has_vaapi_h264_dec) {
+    if (r.has_vaapi && h264->vaapi_dec) {
         EXPECT_EQ(UCODEC_PATH_VAAPI, p);
-    } else if (r.has_nvdec) {
+    } else if (h264->nvdec) {
         EXPECT_EQ(UCODEC_PATH_NVDEC, p);
     } else {
         EXPECT_EQ(UCODEC_PATH_SW, p);
@@ -86,11 +100,11 @@ TEST(FallbackOk, MatchesProbe) {
     ucodec_encoder* e2 = nullptr;
     ucodec_enc_config _c2 = enc_cfg(1, 0);
     ucodec_status st = ucodec_encoder_create(&_c2, &e2);
-    if (r.has_vaapi && r.has_vaapi_h264_enc) {
+    if (r.has_vaapi && h264->vaapi_enc) {
         ASSERT_EQ(UCODEC_OK, st);
         EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_encoder_get_path(e2));
         ucodec_encoder_destroy(e2);
-    } else if (r.has_nvenc) {
+    } else if (h264->nvenc) {
         /* hw-to-hw failover is inside prefer_hw; denial only blocks SW */
         ASSERT_EQ(UCODEC_OK, st);
         EXPECT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e2));
@@ -115,8 +129,14 @@ TEST(FallbackNoHw, ProbeReportsNothing) {
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
     EXPECT_EQ(0, r.has_vaapi);
-    EXPECT_EQ(0, r.has_vaapi_h264_enc);
     EXPECT_EQ('\0', r.render_node[0]);
+    /* Matrix rows exist but every bit is 0 - nothing was verified. */
+    for (int i = 0; i < r.n_codec_caps; ++i) {
+        EXPECT_EQ(0, r.codec_caps[i].vaapi_enc);
+        EXPECT_EQ(0, r.codec_caps[i].vaapi_dec);
+        EXPECT_EQ(0, r.codec_caps[i].nvenc);
+        EXPECT_EQ(0, r.codec_caps[i].nvdec);
+    }
 }
 
 TEST(FallbackNoHw, EncoderFallsBackToSw) {
@@ -151,9 +171,12 @@ TEST(FallbackNoHw, DecoderWithoutFallbackFails) {
 TEST(FallbackHwFail, ProbeSaysVaapiButNoCaps) {
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
-    EXPECT_EQ(1, r.has_vaapi);              /* node + vaInitialize ok */
-    EXPECT_EQ(0, r.has_vaapi_h264_enc);     /* but trials "failed" */
-    EXPECT_EQ(0, r.has_vaapi_h264_dec);
+    EXPECT_EQ(1, r.has_vaapi); /* node + vaInitialize ok */
+    /* but the trials are suppressed -> every matrix bit stays 0 */
+    for (int i = 0; i < r.n_codec_caps; ++i) {
+        EXPECT_EQ(0, r.codec_caps[i].vaapi_enc);
+        EXPECT_EQ(0, r.codec_caps[i].vaapi_dec);
+    }
 }
 
 TEST(FallbackHwFail, EncoderFallsBackWithReason) {

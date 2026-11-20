@@ -10,7 +10,6 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
-#include <cctype>
 #include <cstring>
 
 namespace ucodec {
@@ -41,15 +40,6 @@ int ucodec_fmt_from_avpixfmt(int avpix_fmt) {
         case AV_PIX_FMT_BGRA:    return UCODEC_FMT_BGRA;
         default: return UCODEC_FMT_NONE;
     }
-}
-
-std::string canonical_codec(const char* codec) {
-    if (!codec) return "";
-    std::string s(codec);
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (s == "h264" || s == "avc") return "h264";
-    if (s == "hevc" || s == "h265") return "hevc";
-    return "";
 }
 
 bool export_dmabuf_frame(const AVFrame* hw, ucodec_dmabuf_frame* out,

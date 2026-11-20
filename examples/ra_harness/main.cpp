@@ -599,6 +599,14 @@ struct OutputMode {
     std::string reason;
 };
 
+/* Probe matrix row lookup by canonical name (rows always exist). */
+static const ucodec_codec_caps* caps_for(const ucodec_probe_result& r,
+                                         const std::string& codec) {
+    for (int i = 0; i < r.n_codec_caps; ++i)
+        if (codec == r.codec_caps[i].codec) return &r.codec_caps[i];
+    return nullptr;
+}
+
 OutputMode resolve_output(const Args& a) {
     OutputMode out;
     if (!a.dmabuf) return out;
@@ -609,7 +617,8 @@ OutputMode resolve_output(const Args& a) {
         out.reason = "no-vaapi";
         return out;
     }
-    const int bit = a.codec == "hevc" ? pr.has_vaapi_hevc_dec : pr.has_vaapi_h264_dec;
+    const ucodec_codec_caps* caps = caps_for(pr, a.codec);
+    const int bit = caps ? caps->vaapi_dec : 0;
     if (!bit) {
         out.shape = "not-run";
         out.reason = "vaapi-" + a.codec + "-dec-bit-clear";
@@ -1081,8 +1090,8 @@ int run_dmabuf_in(const Args& a) {
             la.n);
         return 0; /* honest: no dmabuf source exists on this machine    */
     }
-    const int dec_bit = la.codec == "hevc" ? pr.has_vaapi_hevc_dec
-                                           : pr.has_vaapi_h264_dec;
+    const ucodec_codec_caps* caps = caps_for(pr, la.codec);
+    const int dec_bit = caps ? caps->vaapi_dec : 0;
     if (!dec_bit) {
         std::printf(
             "{\"harness\":\"ra-dmabuf-in\",\"dmabuf_in\":\"not-run\","

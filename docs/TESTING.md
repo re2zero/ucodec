@@ -26,7 +26,7 @@ NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 
 | 项 | 覆盖 | 关键边界 |
 |---|---|---|
-| probe | NULL 参数；结果自洽（有 vaapi 则节点串合法，无则能力位全 0）；last_reason 非空；重复调用稳定 | 无 /dev/dri、权限不足、驱动损坏（本机即 NVIDIA 无 VAAPI 场景） |
+| probe | NULL 参数；结果自洽（有 vaapi 则节点串合法；矩阵恒枚举全部 codec 行且串 NUL 终止，has_vaapi=0 ⇒ vaapi 位全 0；has_nvenc/has_nvdec = 各行位 OR）；last_reason 非空；重复调用稳定（矩阵逐行逐位比对） | 无 /dev/dri、权限不足、驱动损坏（本机即 NVIDIA 无 VAAPI 场景） |
 | api_boundary | create NULL/坏配置（codec/尺寸/fps/bitrate/超限）；NULL/垃圾/已 destroy 句柄的全部入口；帧 NULL data、尺寸不匹配、非法格式；DMABUF+prefer_hw=0 拒绝；encode_dmabuf 的 UNSUPPORTED | 全部返回 INVALID_ARG / UNSUPPORTED，不段错误；double destroy 幂等 |
 | fallback_hw_ok | 真实机器状态：路径与 probe 一致；prefer_hw=0 → SW | — |
 | fallback_no_hw | FORCE_NO_HW：probe 全 0；编码/解码回退 SW 且 reason 可查；禁止回退 → NO_DEVICE | 不静默降级 |
@@ -38,7 +38,7 @@ NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 | enc_dmabuf_input | 全机会话形状：SW/NVENC 会话 encode_dmabuf → UNSUPPORTED 且会话仍可用于 RAM；VCE 机会话内坏输入三态（INVALID_ARG/UNSUPPORTED）；VAAPI 机内部导入函数输入校验（负 fd/零 stride/尺寸不符 INVALID_ARG，多 object/非 NV12 UNSUPPORTED）+ **decode-export → 导入 → 下载逐字节回路**（导入发生在导出回调内；导出方 fd 关闭后 VA surface 仍有效；fd 计数不漂移） | 导入需 VAAPI 但无需 VCE（r600 可跑）；喂入粒度：整流一包恒 1 帧（libavcodec 无 parser 时一包一 AU，根因定案见 DESIGN §3.7） |
 | egl_import | 全非法参数不崩溃；GBM NV12 真导入（fd/texture/image 无泄漏、可重复）；无 EGL/GBM 自动 SKIP | 无头机器 |
 | perf_encode_1080p | 1080p 静态 200 帧，x264 单线程（ctest 注入 UCODEC_ENC_THREADS=1） | ≥60 FPS（UCODEC_PERF_MIN_FPS 可调） |
-| nvenc_roundtrip | probe 位与 reason；NVENC h264 编码→NVDEC 解码往返（帧数/尺寸/NV12）；HEVC NVENC 编码→软解验证（GPU 不支持则 SKIP 且 reason 留痕）；denied-SW 仍走 NVENC；pts 严格递增 | 无 NVENC 机器/构建自动 SKIP；混合机（VAAPI+NVIDIA）VAAPI 优先断言 |
+| nvenc_roundtrip | probe 位与 reason（per-codec 矩阵行）；NVENC h264 编码→NVDEC 解码往返（帧数/尺寸/NV12）；HEVC NVENC 编码→软解验证（试探未过则跳且 reason 留痕 trial/create-fail 两形；0.1.2 起 hevc_cuvid 试探位把过，P600 四试探全 ok 实证）；denied-SW 仍走 NVENC；pts 严格递增 | 无 NVENC 机器/构建自动 SKIP；混合机（VAAPI+NVIDIA）VAAPI 优先断言 |
 
 ## 3. E2E（tests/e2e/*.sh，ctest 注册）
 
@@ -87,8 +87,8 @@ NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 
 ```bash
 cd build && cpack
-dpkg-deb -c libucodec0_*.deb     # so.0.1.0 + so.0 + ucodec-probe
-dpkg-deb -c libucodec-egl0_*.deb # libucodec-egl.so.0.1.0 + so.0
+dpkg-deb -c libucodec0_*.deb     # so.0.1.2 + so.0 + ucodec-probe
+dpkg-deb -c libucodec-egl0_*.deb # libucodec-egl.so.0.1.2 + so.0
 dpkg-deb -c libucodec-dev_*.deb  # ucodec.h + ucodec_egl.h + so 链接
                                    # + lib/cmake/ucodec/ 三件套（S7）
 dpkg -i libucodec0_*.deb libucodec-egl0_*.deb libucodec-dev_*.deb  # 需 root
@@ -101,5 +101,5 @@ staged install + `find_package(ucodec)` 消费者全闭环（含 ASan 树）。
 
 NVENC 构建出包：`cd build-nvenc && cpack`——依赖同默认构建
 （nvenc/cuvid 由 libavcodec dlopen 驱动库，无额外 NEEDED）。S7 起版本
-带 `+nvenc` 后缀（如 `0.1.0+nvenc`）：默认与 NVENC 两套 deb 可同目录
-共存不混淆，dpkg 升级序 `0.1.0 < 0.1.0+nvenc`（DESIGN §3.10）。
+带 `+nvenc` 后缀（如 `0.1.2+nvenc`）：默认与 NVENC 两套 deb 可同目录
+共存不混淆，dpkg 升级序 `0.1.2 < 0.1.2+nvenc`（DESIGN §3.10）。
