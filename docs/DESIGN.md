@@ -355,9 +355,35 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   策略、SW/VAAPI 试探会话形态全部原样；三构建 25/25 + P600 四试探
   全 ok（HEVC NVDEC 能力首次试探实证）。
 - **多格式兼容 B 批：B1 已落地（§3.12，0.1.3）**——VP9/AV1 行、
-  标准别名 tag、VAAPI 假阳性修复。**B2 剩余（0.1.4 计划态）**：
+  标准别名 tag、VAAPI 假阳性修复。**B2 已落地（§3.13，0.1.4）**：
   播放器胶水小面 `packet_format` + `extradata`（库内 bsf 转换，
-  AV1 的 OBU 封装形态差异收进表，零新增依赖）。
+  零新增依赖）。
+
+## 3.13 播放器胶水小面（B2，0.1.4，已定）
+
+- **形态 2 兑现（A 批讨论定案）**：`ucodec_dec_config` 尾部追加
+  `packet_format`（`UCODEC_PKTS_ANNEXB=0` 默认兼容现状 /
+  `LENGTH_PREFIXED=1`）+ `extradata/extradata_size`（create 期拷
+  贝）。LP 会话在**公共层**（decoder.cpp，先于任何 impl）经表行
+  bsf 转换——三 impl 对封装形态无感，"每 impl 只认本形态"不变式
+  保持。库不吞并 demux 的立场不变（形态 3 否决维持）。
+- **表行 `mp4_bsf` 字段**：h264/hevc 挂 `*_mp4toannexb`；vp9/av1
+  nullptr——样本本就是裸流形态，两模式恒等直通（不建 bsf）。
+- **错误语义定案（实证驱动）**：非法 packet_format / LP+h264/
+  hevc 缺 extradata → create 期 `INVALID_ARG`；畸形 extradata 的
+  bsf **init 只警告不拒**（探针实证 "SPS NALU missing or invalid"
+  + accepted）→ 会话建立，**转换期拒绝**返回 `INVALID_ARG`——
+  延迟配置错：不喂连错/密度窗、不触发回退升级（坏输入不是解码
+  健康信号）。一次 `decode()` 调用记一次密度窗结果位（无论转换
+  出多少 AU）。
+- **flush 双段**：LP 会话 flush 先 drain bsf（EOF + receive 循环
+  喂 impl）再 impl flush——转换出的尾 AU 不丢。
+- **测试合成哲学**：test_pkts 不内嵌 MP4 样本，而是**运行时 SW
+  编码产物合成**——首包抽参数集构造 avcC/hvcC、逐 AU 包转 4 字节
+  长度前缀样本（muxer 存储形状的精确复刻），机器无关、与编码器
+  代际解耦。ctest 26 项（+packet_formats）。
+- 验证：三树 26/26（并行 -j4 下 soak/e2e_ra 负载偶红、单独复跑
+  绿——本会话既有抖动类别）+ uzero r600 26/26。
 
 ## 3.12 VP9/AV1 行落地（多格式兼容 B1，已定）
 
@@ -418,8 +444,9 @@ stub 短路）；`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`（S3 门禁）、
 
 - **S10 已落地（§3.11）**：codec 描述符表 + probe 矩阵化（公共面
   重构于 0.x 窗口完成）+ NVENC/NVDEC per-codec 试探；**B1 已落地
-  （§3.12）**：VP9/AV1 行 + 假阳性修复。剩余 B2（packet_format/
-  extradata 播放器胶水小面）为 0.1.4 计划态。
+  （§3.12）**：VP9/AV1 行 + 假阳性修复；**B2 已落地（§3.13）**：
+  packet_format/extradata 播放器胶水小面。多格式兼容三批
+  （0.1.2/0.1.3/0.1.4）全部闭环。
 - S6 已落地不再预告：ra_harness RA 闭环（RAM/dmabuf-in 编码 → 丢包/
   延迟/抖动链路 → 解码 + EGL 渲染）与 E2E-7 长稳（run_soak_ra.sh
   双门禁：进程内 /proc/self 断言 + 外部采样同窗同阈互为印证，§3.9

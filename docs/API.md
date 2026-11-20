@@ -124,9 +124,18 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
 
 - 输入按 codec 的码流封装形态（表行数据）：h264/hevc 为 **Annex-B**
   访问单元（一个包一个 AU 或整段均可）、vp9 为裸帧序列、av1 为
-  low-overhead OBU；容器侧 AVCC/hvCC 转换由调用方/解复用层负责，参考
-  player_harness 的 `*_mp4toannexb` 用法（0.1.4 计划面
-  `packet_format`+`extradata` 见 DESIGN §3.12 尾条）。坏包：返回 `*_FAILED` 并计数，两个触发器
+  low-overhead OBU（`packet_format=0`，默认）。
+- **`packet_format=UCODEC_PKTS_LENGTH_PREFIXED`（0.1.4 落地）**：直接
+  吃解复用器的 MP4/Matroska 逐样本包——h264/hevc 由库内表行 bsf
+  （`h264/hevc_mp4toannexb`）转换、参数集从 `extradata`（avcC/hvcC，
+  该模式下必填，create 期拷贝）注入；vp9/av1 两模式恒等直通（样本本
+  就是裸流形态，extradata 可选不消费）。校验：非法 `packet_format` 值
+  与 LP+h264/hevc 缺 extradata → `INVALID_ARG`；bsf 对畸形 extradata
+  只警告（创建通过）——**转换期拒绝**（包/数据与声明形态不符）返回
+  `INVALID_ARG`（延迟配置错，不喂错计数机器、不触发回退升级）。
+  一次 `decode()` 调用无论转换出多少 AU 均记一次结果位（密度窗）。
+  播放器集成收敛为一次 create：demuxer 报什么 codec tag 传什么、样本
+  选 LP + 附 extradata，其余交给 probe 矩阵与回退链。坏包：返回 `*_FAILED` 并计数，两个触发器
   命中任一即在线切换 SW 路径（get_path 立即反映，此后应从下一
   关键帧续传）：① 连续错误达 `max_consecutive_errors`（默认 32）；
   ② **S7 错误密度窗**——最近 32 次解码中 ≥24 次失败（针对被间隔回
@@ -186,14 +195,14 @@ target_link_libraries(app PRIVATE ucodec::ucodec)          # 核心
 target_link_libraries(app PRIVATE ucodec::ucodec-egl)      # dmabuf 渲染（可选）
 ```
 
-- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.1.3。
+- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.1.4。
 - **零 find_dependency**（设计立场）：公共头是自包含 C，真实依赖
   （FFmpeg/libva/EGL/GLESv2）全部由已装 .so 的 NEEDED 项承载——与
   deb 的 dpkg-shlibdeps 同一立场，消费者无需在 config 时刻复找任何
   传递依赖（E2E `e2e_dev_config` 全闭环把关）。
-- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.1.3+nvenc`）：SONAME
+- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.1.4+nvenc`）：SONAME
   与默认构建相同（`libucodec.so.0`），但分发物不可混淆；dpkg 版本序
-  `0.1.3 < 0.1.3+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
+  `0.1.4 < 0.1.4+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
   `libucodec0 (= <含后缀版本>)`。
 
 ## 日志

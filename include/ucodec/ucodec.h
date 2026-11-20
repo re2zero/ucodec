@@ -20,7 +20,7 @@ extern "C" {
 /* Keep in sync with project(ucodec VERSION ...) in CMakeLists.txt. */
 #define UCODEC_VERSION_MAJOR 0
 #define UCODEC_VERSION_MINOR 1
-#define UCODEC_VERSION_PATCH 3
+#define UCODEC_VERSION_PATCH 4
 
 /* ------------------------------------------------------------------ */
 /* Status codes                                                        */
@@ -47,6 +47,19 @@ typedef enum {
 
 /* Decoder output mode; chosen at create time, never implicit. */
 typedef enum { UCODEC_OUTPUT_RAM = 0, UCODEC_OUTPUT_DMABUF } ucodec_output;
+
+/* Packet framing accepted by ucodec_decoder_decode (0.1.4). Default 0
+ * is the historic per-codec elementary form: h264/hevc Annex-B, vp9
+ * raw frames, av1 low-overhead OBU. Mode 1 is the per-sample form a
+ * demuxer hands out of MP4/Matroska (length-prefixed NALs, parameter
+ * sets in extradata): the session converts through the codec's
+ * bitstream filter in-library, so a player integrates with a single
+ * create call and no bsf plumbing of its own. vp9/av1 accept both
+ * modes identically (their samples already are the elementary form). */
+enum {
+    UCODEC_PKTS_ANNEXB = 0,
+    UCODEC_PKTS_LENGTH_PREFIXED = 1,
+};
 
 /* Pixel formats for ucodec_frame.format (library-local, not FFmpeg values) */
 enum {
@@ -217,6 +230,14 @@ typedef struct {
                                         consecutive count reset (latched
                                         hw sessions - see DESIGN 3.9). */
     ucodec_output output;            /* RAM, or DMABUF (S3: VAAPI only) */
+    int packet_format;               /* UCODEC_PKTS_* (0.1.4); 0 default */
+    /* avcC/hvcC blob, required with UCODEC_PKTS_LENGTH_PREFIXED for
+     * h264/hevc (parameter sets must live somewhere); ignored in the
+     * default mode; optional for vp9/av1 (av1C may be passed, current
+     * versions do not consume it - the stream carries what decoders
+     * need). Copied at create: caller memory may die right after. */
+    const uint8_t* extradata;
+    int extradata_size;              /* > 0 together with extradata */
 } ucodec_dec_config;
 
 ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,

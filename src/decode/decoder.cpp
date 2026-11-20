@@ -13,6 +13,7 @@
 #include "../common/uc_log.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 struct ucodec_decoder {
@@ -30,6 +31,10 @@ struct ucodec_decoder {
     uint32_t err_window = 0;
     int window_calls = 0;
     bool switched_to_sw = false;
+    /* B2 length-prefixed relay: the codec row's bsf (h264/hevc only);
+     * null for pass-through rows or the default mode. */
+    ucodec::ff::BsfPtr bsf;
+    ucodec::ff::PacketPtr bsf_out = ucodec::ff::make_packet();
 };
 
 namespace ucodec {
@@ -54,6 +59,32 @@ bool validate_dec_config(const ucodec_dec_config* c, DecConfig* out,
                   "RAM-only)";
         return false;
     }
+    /* 0.1.4 packet framing (B2). */
+    if (c->packet_format != UCODEC_PKTS_ANNEXB &&
+        c->packet_format != UCODEC_PKTS_LENGTH_PREFIXED) {
+        *reason = "packet_format must be UCODEC_PKTS_ANNEXB(0) or "
+                  "UCODEC_PKTS_LENGTH_PREFIXED(1)";
+        return false;
+    }
+    out->length_prefixed =
+        c->packet_format == UCODEC_PKTS_LENGTH_PREFIXED;
+    if (out->length_prefixed) {
+        const CodecDesc* d = find_codec(codec);
+        if (d && d->mp4_bsf) {
+            /* h264/hevc: the bsf injects the parameter sets stored in
+             * extradata, so without a blob there is nothing to convert
+             * from - a config error, not a runtime one. */
+            if (!c->extradata || c->extradata_size <= 0) {
+                *reason = "length-prefixed " + codec +
+                          " requires extradata (avcC/hvcC)";
+                return false;
+            }
+            out->extradata.assign(c->extradata,
+                                  c->extradata + c->extradata_size);
+        }
+        /* vp9/av1 rows carry no bsf: their container samples already are
+         * the elementary form and both modes pass through identically. */
+    }
     return true;
 }
 
@@ -73,6 +104,42 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
     auto* dec = new (std::nothrow) ucodec_decoder();
     if (!dec) return UCODEC_ERR_INTERNAL;
     dec->cfg = cfg;
+
+    /* B2: length-prefixed sessions own their conversion filter up
+     * front - a bogus extradata is a config error, reported before
+     * any path work happens. */
+    if (cfg.length_prefixed) {
+        const ucodec::CodecDesc* d = ucodec::find_codec(cfg.codec);
+        if (d && d->mp4_bsf) {
+            const AVBitStreamFilter* bsf = av_bsf_get_by_name(d->mp4_bsf);
+            AVBSFContext* raw = nullptr;
+            if (!bsf || av_bsf_alloc(bsf, &raw) < 0 || !raw) {
+                ULOG_WARN("decoder: bsf %s missing from libavcodec build",
+                          d->mp4_bsf);
+                delete dec;
+                return UCODEC_ERR_INTERNAL;
+            }
+            dec->bsf.reset(raw);
+            auto* par = dec->bsf->par_in;
+            par->codec_id = d->av_codec_id;
+            par->extradata = static_cast<uint8_t*>(
+                av_memdup(cfg.extradata.data(), cfg.extradata.size()));
+            if (!par->extradata) {
+                delete dec;
+                return UCODEC_ERR_INTERNAL;
+            }
+            par->extradata_size = static_cast<int>(cfg.extradata.size());
+            if (av_bsf_init(dec->bsf.get()) < 0) {
+                why = std::string("length-prefixed extradata rejected by ") +
+                      d->mp4_bsf;
+                ULOG_WARN("decoder: %s", why.c_str());
+                delete dec;
+                return UCODEC_ERR_INVALID_ARG;
+            }
+        }
+        /* Rows without mp4_bsf (vp9/av1) pass through: both modes are
+         * already the elementary form, no filter to build. */
+    }
 
     const ucodec::ProbeDetail& probe = ucodec::probe_cached();
     const ucodec_codec_caps* caps = ucodec::find_caps(probe.pub, cfg.codec);
@@ -232,6 +299,48 @@ static bool maybe_fallback_after_errors(ucodec_decoder* dec) {
     return true;
 }
 
+/* Length-prefixed sessions (B2): one caller sample becomes one or more
+ * elementary packets through the codec row's bitstream filter; flush
+ * first drains the filter so no converted AU is lost. One decode_common
+ * call is one outcome for the error-density window, whatever the number
+ * of packets the relay produced. */
+static ucodec_status relay_through_bsf(ucodec_decoder* dec,
+                                       const uint8_t* data, int size,
+                                       int64_t pts, bool flush_only) {
+    if (!flush_only) {
+        ff::PacketPtr in(ff::make_packet());
+        if (av_new_packet(in.get(), size) < 0) return UCODEC_ERR_INTERNAL;
+        std::memcpy(in->data, data, static_cast<size_t>(size));
+        in->pts = pts;
+        if (av_bsf_send_packet(dec->bsf.get(), in.get()) < 0)
+            return UCODEC_ERR_INTERNAL;
+    } else {
+        av_bsf_send_packet(dec->bsf.get(), nullptr); /* EOF: drain */
+    }
+
+    ucodec_status st = UCODEC_OK;
+    while (true) {
+        int err = av_bsf_receive_packet(dec->bsf.get(), dec->bsf_out.get());
+        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
+        if (err < 0) {
+            /* Conversion refused: the declared framing cannot apply to
+             * this data - a deferred config error, not decode health, so
+             * it bypasses the error machine (no fallback escalation from
+             * bad input). The bsf accepted the extradata at init with a
+             * warning and only fails per-packet (caught live: a garbage
+             * avcC has no parameter sets to inject). */
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        st = dec->impl->decode(dec->bsf_out->data, dec->bsf_out->size,
+                               dec->bsf_out->pts, dec->cb);
+        av_packet_unref(dec->bsf_out.get());
+        if (st != UCODEC_OK) break; /* surfaces to the error machine; the
+                                       next call re-relays from the caller */
+    }
+    if (flush_only && st == UCODEC_OK) st = dec->impl->flush(dec->cb);
+    return st;
+}
+
 static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
                                    int size, int64_t pts, bool flush_only) {
     /* Density window bookkeeping: one bit per decode outcome, newest in
@@ -254,8 +363,11 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
         return UCODEC_ERR_HW_FAILED;
     }
 
-    ucodec_status st = flush_only ? dec->impl->flush(dec->cb)
-                                  : dec->impl->decode(data, size, pts, dec->cb);
+    ucodec_status st = dec->bsf
+                           ? relay_through_bsf(dec, data, size, pts, flush_only)
+                           : (flush_only ? dec->impl->flush(dec->cb)
+                                         : dec->impl->decode(data, size, pts,
+                                                             dec->cb));
     if (st == UCODEC_OK) {
         dec->consecutive_errors = 0;
         if (!flush_only) record_outcome(true);

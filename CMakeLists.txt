@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.3
+    VERSION 0.1.4
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 

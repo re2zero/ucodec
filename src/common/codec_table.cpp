@@ -50,6 +50,7 @@ const CodecDesc kCodecs[] = {
         256, /* nvenc trial: HEVC-min motivated, S2 */
         3,      /* nvenc recording bf, S7 */
         nullptr, /* vaapi low-latency rc_mode: encoder default */
+        "h264_mp4toannexb",
     },
     {
         "hevc",
@@ -72,6 +73,7 @@ const CodecDesc kCodecs[] = {
         256,
         0,     /* pre-Turing NVENC has no HEVC B-frames, S7 */
         "CBR", /* VAAPI low-latency rc_mode since S1 */
+        "hevc_mp4toannexb",
     },
     {
         "vp9",
@@ -95,6 +97,7 @@ const CodecDesc kCodecs[] = {
         256,
         0,      /* VP9 has no classic B-frames */
         nullptr,
+        nullptr, /* samples already are raw frames: both modes identical */
     },
     {
         "av1",
@@ -119,6 +122,7 @@ const CodecDesc kCodecs[] = {
         256,
         0,      /* AV1 nvenc B-frames unproven on this fleet, request later */
         nullptr,
+        nullptr, /* samples already are low-overhead OBU */
     },
 };
 

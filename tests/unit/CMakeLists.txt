@@ -11,11 +11,13 @@ add_executable(uc-test-encoder-ram test_encoder_ram.cpp)
 add_executable(uc-test-decoder-ram test_decoder_ram.cpp)
 add_executable(uc-test-nvenc test_nvenc.cpp)
 add_executable(uc-test-dmabuf test_dmabuf.cpp)
+add_executable(uc-test-pkts test_pkts.cpp)
 add_executable(uc-fallback-runner fallback_runner.cpp)
 add_executable(uc-test-perf test_perf_encode.cpp)
 
 foreach(t uc-test-probe uc-test-api uc-test-encoder-ram uc-test-decoder-ram
-         uc-test-nvenc uc-test-dmabuf uc-fallback-runner uc-test-perf)
+         uc-test-nvenc uc-test-dmabuf uc-test-pkts uc-fallback-runner
+         uc-test-perf)
     target_link_libraries(${t} PRIVATE ucodec GTest::gtest GTest::gtest_main)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_options(${t} PRIVATE -Wno-unused-parameter)
@@ -53,6 +55,7 @@ add_test(NAME decoder_ram COMMAND uc-test-decoder-ram)
 add_test(NAME nvenc_roundtrip COMMAND uc-test-nvenc)
 add_test(NAME dmabuf_output COMMAND uc-test-dmabuf)
 add_test(NAME enc_dmabuf_input COMMAND uc-test-encdmabuf)
+add_test(NAME packet_formats COMMAND uc-test-pkts)
 add_test(NAME fallback_hw_ok COMMAND uc-fallback-runner ok)
 add_test(NAME fallback_no_hw COMMAND uc-fallback-runner nohw)
 add_test(NAME fallback_hw_fail COMMAND uc-fallback-runner hwfail)
@@ -61,7 +64,7 @@ add_test(NAME perf_encode_1080p COMMAND uc-test-perf)
 
 set_tests_properties(
     probe api_boundary encoder_ram decoder_ram nvenc_roundtrip dmabuf_output
-    enc_dmabuf_input
+    enc_dmabuf_input packet_formats
     fallback_hw_ok fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
     PROPERTIES LABELS "unit")
 set_tests_properties(perf_encode_1080p PROPERTIES LABELS "unit;perf")
@@ -84,7 +87,7 @@ if(UCODEC_ENABLE_ASAN)
         "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/../lsan-suppressions.txt")
     foreach(t IN ITEMS probe api_boundary encoder_ram decoder_ram
                      nvenc_roundtrip dmabuf_output enc_dmabuf_input
-                     fallback_hw_ok
+                     packet_formats fallback_hw_ok
                      fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw)
         set_tests_properties(${t} PROPERTIES ENVIRONMENT "${_lsan_env}")
     endforeach()

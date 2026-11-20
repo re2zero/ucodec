@@ -6,8 +6,10 @@
 
 #include "ucodec/ucodec.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace ucodec {
 
@@ -18,11 +20,17 @@ struct FrameCb {
 };
 
 struct DecConfig {
-    std::string codec; /* canonical "h264"/"hevc" */
+    std::string codec; /* canonical table name */
     bool prefer_hw = true;
     bool allow_sw_fallback = true;
     int max_consecutive_errors = 32;
     ucodec_output output = UCODEC_OUTPUT_RAM;
+    /* 0.1.4 packet framing: UCODEC_PKTS_LENGTH_PREFIXED sessions relay
+     * every packet through the codec row's bitstream filter (公共层,
+     * decoder.cpp) before it reaches any impl - impls only ever see the
+     * codec's elementary form. */
+    bool length_prefixed = false;
+    std::vector<uint8_t> extradata; /* avcC/hvcC copy, when required */
 };
 
 /* One decoder path implementation. `errors` reports how many consecutive

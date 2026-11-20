@@ -8,6 +8,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavutil/avutil.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
@@ -34,13 +35,17 @@ struct AvPacketDeleter {
     void operator()(AVPacket* p) const { if (p) av_packet_free(&p); }
 };
 struct AvBufferRefDeleter {
-    void operator()(AVBufferRef* p) const { if (p) av_buffer_unref(&p); }
+    void operator()(AVBufferRef* p) const { av_buffer_unref(&p); }
+};
+struct AvBsfDeleter {
+    void operator()(AVBSFContext* p) const { if (p) av_bsf_free(&p); }
 };
 
 using CodecCtxPtr = std::unique_ptr<AVCodecContext, AvCodecContextDeleter>;
 using FramePtr = std::unique_ptr<AVFrame, AvFrameDeleter>;
 using PacketPtr = std::unique_ptr<AVPacket, AvPacketDeleter>;
 using BufferRefPtr = std::unique_ptr<AVBufferRef, AvBufferRefDeleter>;
+using BsfPtr = std::unique_ptr<AVBSFContext, AvBsfDeleter>;
 
 inline FramePtr make_frame() { return FramePtr(av_frame_alloc()); }
 inline PacketPtr make_packet() { return PacketPtr(av_packet_alloc()); }

@@ -1,3 +1,24 @@
+ucodec (0.1.4) unstable; urgency=medium
+
+  * Player glue surface (matrix batch 3): ucodec_dec_config gains
+    packet_format (UCODEC_PKTS_ANNEXB=0 default / LENGTH_PREFIXED=1)
+    and extradata/extradata_size (copied at create). A player feeds
+    its demuxer's MP4/Matroska samples directly: h264/hevc convert
+    through the codec row's bitstream filter (h264/hevc_mp4toannexb,
+    parameter sets injected from the avcC/hvcC blob), vp9/av1 pass
+    through both modes identically. The relay lives in the session
+    common layer - path implementations only ever see elementary
+    streams. ctest grows to 26 (packet_formats: synthesizes avcC/hvcC
+    + per-frame samples from the software encoder's own output).
+  * Error semantics on evidence: the bitstream filter only warns at
+    init on a malformed extradata ("SPS NALU missing or invalid") and
+    accepts the session; a conversion-time refusal is a deferred config
+    error (INVALID_ARG) that bypasses the error machine - bad input is
+    not decode health. Invalid packet_format values and a missing
+    required extradata stay create-time INVALID_ARG.
+
+ -- ucodec maintainers <ucodec@localhost>  Fri, 20 Nov 2026 23:30:00 +0800
+
 ucodec (0.1.3) unstable; urgency=medium
 
   * VP9 + AV1 codec rows (matrix batch 2): the probe matrix now

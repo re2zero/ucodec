@@ -61,6 +61,12 @@ struct CodecDesc {
     /* VAAPI low-latency rc_mode override, nullptr = encoder default.
      * HEVC asks for CBR since S1. */
     const char* vaapi_ll_rc_mode;
+    /* Bitstream filter converting MP4/Matroska per-sample packets
+     * (length-prefixed NALs, parameter sets in extradata) into the
+     * codec's elementary form, for UCODEC_PKTS_LENGTH_PREFIXED
+     * sessions. nullptr = samples already are the elementary form
+     * (vp9 raw frames, av1 low-overhead OBU): both modes pass through. */
+    const char* mp4_bsf;
 };
 
 /* All rows, in probe codec_caps order. Size <= UCODEC_MAX_CODECS. */
