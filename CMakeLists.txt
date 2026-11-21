@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.4
+    VERSION 0.1.5
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -45,8 +45,8 @@ endif()
 
 # ---------------------------------------------------------------- lib
 # nvenc_encoder / nvdec_decoder / probe_cuda are always compiled; without
-# UCODEC_ENABLE_NVENC they build as stubs so the fallback chain in
-# encoder.cpp / decoder.cpp stays identical across build configurations.
+# UCODEC_ENABLE_NVENC they build as stubs so the engine chains in
+# encoder.cpp / decoder.cpp stay identical across build configurations.
 add_library(ucodec SHARED
     src/common/codec_table.cpp
     src/common/format.cpp
@@ -55,6 +55,7 @@ add_library(ucodec SHARED
     src/common/probe.cpp
     src/common/probe_cuda.cpp
     src/common/test_vectors.cpp
+    src/engine/engine_registry.cpp
     src/encode/encoder.cpp
     src/encode/sw_encoder.cpp
     src/encode/vaapi_encoder.cpp

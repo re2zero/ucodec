@@ -424,6 +424,27 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   （-j4 下 soak 偶红、单独/-j2 全绿——桌面并行负载类别）+ ASan
   25/25；Intel 节点四位复现 + vp9 硬解 1 + av1 假阳性归 0。
 
+## 3.14 引擎抽象层 E0（0.1.5，已定）
+
+**解除 FFmpeg 依赖的引擎时代开启**（规范全文：docs/DESIGN-ENGINES.md，
+含四项已拍板决策，勿翻案）：
+
+- **缝合线沿用**：S1 的 `IEncoderImpl`/`IDecoderImpl` 即引擎契约
+  （纯 C POD 签名本就零 libav 泄漏），唯一新增 = `engine_id()`
+  （注册表槽位身份，创建期与链 id 交叉核对作漂移守卫）。
+- **链成行数据**：codec_table 每行新增 `enc_engines`/`dec_engines`
+  有序列表（`{"va","nvenc","x264"}` 形态，SW 居尾），经
+  `src/engine/` 注册表解析；状态机迭代链代替硬编码跳序，
+  `allow_sw_fallback` 从"封末跳"升级为"禁入 kind==Software"。
+- **语义逐字面保真**：probe 门控位平移为引擎 gate（含
+  FORCE_HW_FAIL 只作用于 va 的既有形状）、reason 字符串不动
+  （单测/harness 解析依赖）、hw→hw failover 在 prefer_hw 内不变
+  （S2）、DMABUF 无 SW 跳平移为 kind 判定（S3）。**E0 = 纯重构，
+  行为零变化（26/26 ×3 门禁）**。
+- 后续批次 E1-E6（NVENC/NVDEC 直调 → SW 直链 → parse/va_drmio →
+  VAAPI 编码直调 → VAAPI 解码直调 → 跨平台缝）按 DESIGN-ENGINES §5
+  推进；`ff-h264`/`ff-hevc` 两行按决策保留 libav 底层。
+
 ## 4. 测试钩子（env，非公共 API）
 
 | 变量 | 作用 |

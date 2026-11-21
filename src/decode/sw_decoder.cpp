@@ -15,7 +15,8 @@ namespace {
 
 class SwDecoder final : public IDecoderImpl {
 public:
-    explicit SwDecoder(const DecConfig& cfg) : cfg_(cfg) {}
+    SwDecoder(const DecConfig& cfg, const char* engine_id)
+        : cfg_(cfg), engine_id_(engine_id ? engine_id : "sw") {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
@@ -72,6 +73,7 @@ public:
     }
 
     ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return engine_id_; }
     const std::string& last_error() const override { return err_; }
 
 private:
@@ -113,6 +115,7 @@ private:
     }
 
     DecConfig cfg_;
+    const char* engine_id_; /* injected chain-slot identity, E0 */
     const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     ff::CodecCtxPtr ctx_;
     ff::PacketPtr pkt_;
@@ -122,9 +125,10 @@ private:
 
 } // namespace
 
-std::unique_ptr<IDecoderImpl> create_sw_decoder(const DecConfig& cfg,
+std::unique_ptr<IDecoderImpl> create_sw_decoder(const char* engine_id,
+                                                const DecConfig& cfg,
                                                 std::string* reason) {
-    auto dec = std::make_unique<SwDecoder>(cfg);
+    auto dec = std::make_unique<SwDecoder>(cfg, engine_id);
     if (dec->init(reason) != UCODEC_OK) return nullptr;
     return dec;
 }

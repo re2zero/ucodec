@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Public encoder API + hardware-first/software-fallback state machine.
  *
- * Decision order at create time (spec §2.1):
- *   1. probe (cached): node found? vaInitialize ok? trial encode ok?
- *   2. prefer_hw && usable hw  -> create VAAPI session at target size,
- *      then NVENC if VAAPI did not yield a session (S2 chain);
- *      exhausted-chain failure falls back / fails per allow_sw_fallback.
- *   3. never silently degrade: every hop is recorded in path_reason.
+ * Decision order at create time (spec §2.1): the codec row's ordered
+ * engine chain (codec_table enc_engines, resolved through the engine
+ * registry) is tried engine by engine under prefer_hw; probe gates each
+ * engine (skipped engines explain themselves in path_reason, never
+ * silently), allow_sw_fallback denies the software leg by engine kind.
  */
 #include "encoder_impl.h"
 
@@ -16,6 +15,9 @@
 #include "../common/handle_registry.h"
 #include "../common/probe.h"
 #include "../common/uc_log.h"
+#include "../engine/engine_registry.h"
+
+#include <cstring>
 
 #include <new>
 
@@ -93,90 +95,105 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
         delete enc;
         return UCODEC_ERR_INTERNAL;
     }
+    const ucodec::CodecDesc* desc = ucodec::find_codec(cfg.codec);
+    if (!desc || !desc->enc_engines) {
+        /* Same drift class as the matrix guard above. */
+        reason = "codec " + cfg.codec + " missing from codec table";
+        ULOG_WARN("encoder: %s", reason.c_str());
+        delete enc;
+        return UCODEC_ERR_INTERNAL;
+    }
 
-    if (cfg.prefer_hw) {
-        /* ---- hw hop 1: VAAPI ---- */
-        if (!probe.pub.has_vaapi) {
-            reason = "no VAAPI device: " + probe.reason;
-            ULOG_INFO("encoder: %s", reason.c_str());
-            enc->path_reason += reason + ";";
-        } else {
-            const bool cap_bit = caps->vaapi_enc != 0;
-            if (probe.forced_hw_fail) {
-                reason = "hw-forced-fail: encode trial suppressed";
-            } else if (!cap_bit) {
-                reason = "vaapi " + cfg.codec + " encode not supported by driver (trial)";
-            }
-            if (!reason.empty()) {
-                ULOG_INFO("encoder: %s", reason.c_str());
-                enc->path_reason += reason + ";";
-            } else {
-                std::string create_reason;
-                enc->impl = ucodec::create_vaapi_encoder(
-                    cfg, probe.pub.render_node, &create_reason);
-                if (enc->impl) {
-                    enc->path = UCODEC_PATH_VAAPI;
-                    enc->path_reason =
-                        "hw-ok(" + std::string(probe.pub.render_node) + ")";
-                    ULOG_INFO("encoder: VAAPI %s %dx%d on %s", cfg.codec.c_str(),
-                              cfg.width, cfg.height, probe.pub.render_node);
-                } else {
-                    reason = "vaapi session create failed: " + create_reason;
-                    ULOG_INFO("encoder: %s", reason.c_str());
-                    enc->path_reason += reason + ";";
-                }
+    if (!cfg.prefer_hw) enc->path_reason = "forced-sw (prefer_hw=0)";
+
+    /* Table-driven engine chain (E0, docs/DESIGN-ENGINES.md): one loop
+     * replaces the per-hop blocks; try order == the codec row's chain,
+     * probe gating lives in each engine's gate, and allow_sw_fallback
+     * gates by engine kind instead of chain position (S2 semantics:
+     * hw->hw failover stays inside prefer_hw, denial only blocks the
+     * software leg). Reason strings keep their recorded shapes - unit
+     * tests and harnesses parse path_reason. */
+    std::string sw_create_reason; /* software-slot failure detail */
+    for (const char* const* e = desc->enc_engines; e && *e; ++e) {
+        const ucodec::EngineDesc* ed = ucodec::find_engine(*e);
+        if (!ed || !ed->create_encoder) {
+            reason = std::string("engine ") + *e +
+                     " missing from engine registry (table drift)";
+            ULOG_WARN("encoder: %s", reason.c_str());
+            delete enc;
+            return UCODEC_ERR_INTERNAL;
+        }
+        if (ed->kind == ucodec::EngineKind::Software) {
+            if (cfg.prefer_hw && !cfg.allow_sw_fallback) break;
+        } else if (!cfg.prefer_hw) {
+            continue; /* forced-sw: hardware engines are not candidates */
+        }
+
+        if (ed->enc_gate) {
+            const ucodec::EngineVerdict v =
+                ed->enc_gate(probe, *caps, cfg.codec);
+            if (v.verdict == ucodec::EngineGate::Skip) continue;
+            if (v.verdict == ucodec::EngineGate::NotSupported) {
+                ULOG_INFO("encoder: %s", v.reason.c_str());
+                enc->path_reason += v.reason + ";";
+                continue;
             }
         }
 
-        /* ---- hw hop 2: NVENC (S2; per-codec trial bit) ---- */
-        if (!enc->impl && probe.pub.has_nvenc && !caps->nvenc) {
-            reason = "nvenc " + cfg.codec + " encode not supported (trial)";
-            ULOG_INFO("encoder: %s", reason.c_str());
-            enc->path_reason += reason + ";";
-        }
-        if (!enc->impl && caps->nvenc) {
-            std::string create_reason;
-            enc->impl = ucodec::create_nvenc_encoder(cfg, &create_reason);
-            if (enc->impl) {
-                enc->path = UCODEC_PATH_NVENC;
+        std::string create_reason;
+        enc->impl = ed->create_encoder(ed->id, cfg, probe, &create_reason);
+        if (enc->impl) {
+            if (std::strcmp(enc->impl->engine_id(), ed->id) != 0)
+                ULOG_WARN("encoder: impl reports engine '%s', chain slot '%s'",
+                          enc->impl->engine_id(), ed->id);
+            enc->path = ed->path;
+            if (ed->kind == ucodec::EngineKind::Software) {
+                if (enc->path_reason.empty()) enc->path_reason = "sw";
+                else enc->path_reason += " -> sw";
+            } else if (ed->path == UCODEC_PATH_VAAPI) {
+                enc->path_reason =
+                    "hw-ok(" + std::string(probe.pub.render_node) + ")";
+                ULOG_INFO("encoder: VAAPI %s %dx%d on %s", cfg.codec.c_str(),
+                          cfg.width, cfg.height, probe.pub.render_node);
+            } else { /* UCODEC_PATH_NVENC */
                 enc->path_reason += "nvenc-ok";
                 ULOG_INFO("encoder: NVENC %s %dx%d", cfg.codec.c_str(),
                           cfg.width, cfg.height);
-            } else {
-                reason = "nvenc session create failed: " + create_reason;
-                ULOG_INFO("encoder: %s", reason.c_str());
-                enc->path_reason += reason + ";";
             }
+            break;
         }
+        /* Create failure: hardware hops record the reason and the chain
+         * moves on; the software slot surfaces through the block below
+         * (exactly one sw attempt per create - the chain owns it). */
+        if (ed->kind == ucodec::EngineKind::Software) {
+            sw_create_reason = create_reason;
+            break;
+        }
+        reason = std::string(ed->enc_fail_prefix) + ": " + create_reason;
+        ULOG_INFO("encoder: %s", reason.c_str());
+        enc->path_reason += reason + ";";
+    }
 
-        /* ---- hw chain exhausted: SW per allow_sw_fallback, else fail ---- */
-        if (!enc->impl && !cfg.allow_sw_fallback) {
-            const std::string trail = enc->path_reason;
-            delete enc;
-            if (probe.pub.has_vaapi || probe.pub.has_nvenc) {
-                ULOG_WARN("encoder: hw chain failed (fallback denied): %s",
-                          trail.c_str());
-                return UCODEC_ERR_HW_FAILED;
-            }
-            ULOG_WARN("encoder: no usable hardware (fallback denied)");
-            return UCODEC_ERR_NO_DEVICE;
+    /* ---- hw chain exhausted: SW per allow_sw_fallback, else fail ---- */
+    if (cfg.prefer_hw && !enc->impl && !cfg.allow_sw_fallback) {
+        const std::string trail = enc->path_reason;
+        delete enc;
+        if (probe.pub.has_vaapi || probe.pub.has_nvenc) {
+            ULOG_WARN("encoder: hw chain failed (fallback denied): %s",
+                      trail.c_str());
+            return UCODEC_ERR_HW_FAILED;
         }
-    } else {
-        enc->path_reason = "forced-sw (prefer_hw=0)";
+        ULOG_WARN("encoder: no usable hardware (fallback denied)");
+        return UCODEC_ERR_NO_DEVICE;
     }
 
     if (!enc->impl) {
-        std::string create_reason;
-        enc->impl = ucodec::create_sw_encoder(cfg, &create_reason);
-        if (!enc->impl) {
-            reason = "software encoder unavailable: " + create_reason;
-            ULOG_ERROR("encoder: %s", reason.c_str());
-            delete enc;
-            return UCODEC_ERR_SW_FAILED;
-        }
-        enc->path = UCODEC_PATH_SW;
-        if (enc->path_reason.empty()) enc->path_reason = "sw";
-        else enc->path_reason += " -> sw";
+        /* The software slot failed its single attempt (forced-sw, or the
+         * chain tail after hardware hops). */
+        reason = "software encoder unavailable: " + sw_create_reason;
+        ULOG_ERROR("encoder: %s", reason.c_str());
+        delete enc;
+        return UCODEC_ERR_SW_FAILED;
     }
 
     ucodec::handle_registry_add(enc);

@@ -46,15 +46,22 @@ public:
     /* Does this implementation accept UCODEC_FMT_* as RAM input? */
     virtual bool accepts_format(int ucodec_fmt) const = 0;
     virtual ucodec_path path() const = 0;
+    /* Engine identity (E0, docs/DESIGN-ENGINES.md): the registry slot
+     * this session fills. The chain cross-checks it at create as a
+     * table/registry drift guard; software impls serve per-codec slots
+     * and report the injected id. */
+    virtual const char* engine_id() const = 0;
     /* Last internal failure detail, for path_reason / logging. */
     virtual const std::string& last_error() const = 0;
 };
 
 /* Factories return nullptr with `err` set and `reason` filled on failure.
  * The nvenc factory is always declared; without UCODEC_ENABLE_NVENC it is
- * compiled as a stub returning nullptr, keeping the fallback chain in
- * encoder.cpp free of #ifdef ladders. */
-std::unique_ptr<IEncoderImpl> create_sw_encoder(const EncConfig& cfg,
+ * compiled as a stub returning nullptr, keeping the chain in encoder.cpp
+ * free of #ifdef ladders. engine_id names the chain slot being filled
+ * ("x264"/"x265"/...) - create through the engine registry, not ad hoc. */
+std::unique_ptr<IEncoderImpl> create_sw_encoder(const char* engine_id,
+                                                const EncConfig& cfg,
                                                 std::string* reason);
 std::unique_ptr<IEncoderImpl> create_vaapi_encoder(const EncConfig& cfg,
                                                    const char* render_node,

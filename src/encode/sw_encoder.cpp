@@ -16,7 +16,8 @@ namespace {
 
 class SwEncoder final : public IEncoderImpl {
 public:
-    SwEncoder(const EncConfig& cfg) : cfg_(cfg) {}
+    SwEncoder(const EncConfig& cfg, const char* engine_id)
+        : cfg_(cfg), engine_id_(engine_id ? engine_id : "sw") {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
@@ -115,6 +116,7 @@ public:
     }
 
     ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return engine_id_; }
     const std::string& last_error() const override { return err_; }
 
 private:
@@ -152,6 +154,7 @@ private:
     }
 
     EncConfig cfg_;
+    const char* engine_id_; /* injected chain-slot identity, E0 */
     const CodecDesc* desc_ = nullptr; /* resolved in init (canonical codec) */
     ff::CodecCtxPtr ctx_;
     ff::PacketPtr pkt_;
@@ -161,9 +164,10 @@ private:
 
 } // namespace
 
-std::unique_ptr<IEncoderImpl> create_sw_encoder(const EncConfig& cfg,
+std::unique_ptr<IEncoderImpl> create_sw_encoder(const char* engine_id,
+                                                const EncConfig& cfg,
                                                 std::string* reason) {
-    auto enc = std::make_unique<SwEncoder>(cfg);
+    auto enc = std::make_unique<SwEncoder>(cfg, engine_id);
     if (enc->init(reason) != UCODEC_OK) return nullptr;
     return enc;
 }

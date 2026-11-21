@@ -1,3 +1,22 @@
+ucodec (0.1.5) unstable; urgency=medium
+
+  * Engine abstraction layer (E0, docs/DESIGN-ENGINES.md): the
+    create-time fallback chain becomes table-driven. Each codec row
+    carries ordered enc_engines/dec_engines lists resolved through a new
+    engine registry (src/engine/) - one row per engine slot (va, nvenc,
+    cuvid, x264, x265, vpx-vp9, svt-av1, ff-h264, ff-hevc, dav1d); the
+    encoder/decoder state machines iterate the chain instead of
+    hardcoding per-path hops, allow_sw_fallback denies the software leg
+    by engine kind instead of chain position, and the online-switch
+    rebuild goes through the row's software engine slot. Reason strings
+    and every recorded behavior stay verbatim - pure refactor, the E0
+    gate. Engine ids name the direct engines to come: E1+ (nvenc/cuvid
+    direct, SW direct-bind, VAAPI direct) swap backings in place.
+  * Version marks the start of the de-FFmpeg engine era; the public API
+    surface is unchanged (SONAME stays libucodec.so.0).
+
+ -- ucodec maintainers <ucodec@localhost>  Sat, 21 Nov 2026 12:00:00 +0800
+
 ucodec (0.1.4) unstable; urgency=medium
 
   * Player glue surface (matrix batch 3): ucodec_dec_config gains

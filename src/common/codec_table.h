@@ -67,6 +67,17 @@ struct CodecDesc {
      * sessions. nullptr = samples already are the elementary form
      * (vp9 raw frames, av1 low-overhead OBU): both modes pass through. */
     const char* mp4_bsf;
+
+    /* E0 engine chains (docs/DESIGN-ENGINES.md): ordered engine-registry
+     * ids tried at create, nullptr-terminated, software engine last.
+     * The state machines iterate the list; allow_sw_fallback gates
+     * entries by engine kind, not chain position - each codec can carry
+     * its own chain order (platform rows will list d3d11/mft instead of
+     * va/nvenc with zero state-machine changes). Ids name the engine
+     * slot; E0 backings are the libavcodec wrappers, swapped in place
+     * by the E1/E2/E4/E5 direct-engine batches. */
+    const char* const* enc_engines;
+    const char* const* dec_engines;
 };
 
 /* All rows, in probe codec_caps order. Size <= UCODEC_MAX_CODECS. */

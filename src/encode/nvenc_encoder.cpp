@@ -133,6 +133,7 @@ public:
     }
 
     ucodec_path path() const override { return UCODEC_PATH_NVENC; }
+    const char* engine_id() const override { return "nvenc"; }
     const std::string& last_error() const override { return err_; }
 
 private:

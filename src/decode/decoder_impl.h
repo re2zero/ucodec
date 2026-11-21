@@ -42,10 +42,16 @@ public:
                                  const FrameCb& cb) = 0;
     virtual ucodec_status flush(const FrameCb& cb) = 0;
     virtual ucodec_path path() const = 0;
+    /* Engine identity (E0, docs/DESIGN-ENGINES.md): the registry slot
+     * this session fills; software impls report the injected id. */
+    virtual const char* engine_id() const = 0;
     virtual const std::string& last_error() const = 0;
 };
 
-std::unique_ptr<IDecoderImpl> create_sw_decoder(const DecConfig& cfg,
+/* engine_id names the chain slot being filled ("ff-h264"/"dav1d"/...) -
+ * create through the engine registry, not ad hoc. */
+std::unique_ptr<IDecoderImpl> create_sw_decoder(const char* engine_id,
+                                                const DecConfig& cfg,
                                                 std::string* reason);
 std::unique_ptr<IDecoderImpl> create_vaapi_decoder(const DecConfig& cfg,
                                                    const char* render_node,

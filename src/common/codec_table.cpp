@@ -31,6 +31,20 @@ const char* const kVpxRec[] = {"deadline", "good", "cpu-used", "4", nullptr};
 const char* const kSvtLl[] = {"preset", "10", nullptr};
 const char* const kSvtRec[] = {"preset", "6", nullptr};
 
+/* E0 engine chains: ordered registry ids (src/engine/engine_registry),
+ * chain order == create-time try order, software slot last. Ids name
+ * the slot (the direct engine to come); E0 backings are the libavcodec
+ * wrappers. ff-h264/ff-hevc keep their libav backing by decision
+ * (DESIGN-ENGINES.md section 1.1). */
+const char* const kH264EncChain[] = {"va", "nvenc", "x264", nullptr};
+const char* const kH264DecChain[] = {"va", "cuvid", "ff-h264", nullptr};
+const char* const kHevcEncChain[] = {"va", "nvenc", "x265", nullptr};
+const char* const kHevcDecChain[] = {"va", "cuvid", "ff-hevc", nullptr};
+const char* const kVp9EncChain[] = {"va", "nvenc", "vpx-vp9", nullptr};
+const char* const kVp9DecChain[] = {"va", "cuvid", "vpx-vp9", nullptr};
+const char* const kAv1EncChain[] = {"va", "nvenc", "svt-av1", nullptr};
+const char* const kAv1DecChain[] = {"va", "cuvid", "dav1d", nullptr};
+
 const CodecDesc kCodecs[] = {
     {
         "h264",
@@ -51,6 +65,8 @@ const CodecDesc kCodecs[] = {
         3,      /* nvenc recording bf, S7 */
         nullptr, /* vaapi low-latency rc_mode: encoder default */
         "h264_mp4toannexb",
+        kH264EncChain,
+        kH264DecChain,
     },
     {
         "hevc",
@@ -74,6 +90,8 @@ const CodecDesc kCodecs[] = {
         0,     /* pre-Turing NVENC has no HEVC B-frames, S7 */
         "CBR", /* VAAPI low-latency rc_mode since S1 */
         "hevc_mp4toannexb",
+        kHevcEncChain,
+        kHevcDecChain,
     },
     {
         "vp9",
@@ -98,6 +116,8 @@ const CodecDesc kCodecs[] = {
         0,      /* VP9 has no classic B-frames */
         nullptr,
         nullptr, /* samples already are raw frames: both modes identical */
+        kVp9EncChain,
+        kVp9DecChain,
     },
     {
         "av1",
@@ -123,6 +143,8 @@ const CodecDesc kCodecs[] = {
         0,      /* AV1 nvenc B-frames unproven on this fleet, request later */
         nullptr,
         nullptr, /* samples already are low-overhead OBU */
+        kAv1EncChain,
+        kAv1DecChain,
     },
 };
 

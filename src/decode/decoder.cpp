@@ -11,6 +11,7 @@
 #include "../common/handle_registry.h"
 #include "../common/probe.h"
 #include "../common/uc_log.h"
+#include "../engine/engine_registry.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -151,78 +152,95 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
         delete dec;
         return UCODEC_ERR_INTERNAL;
     }
-
-    if (cfg.prefer_hw) {
-        /* ---- hw hop 1: VAAPI ---- */
-        if (!probe.pub.has_vaapi) {
-            why = "no VAAPI device: " + probe.reason;
-            ULOG_INFO("decoder: %s", why.c_str());
-            dec->path_reason += why + ";";
-        } else {
-            const bool cap_bit = caps->vaapi_dec != 0;
-            if (probe.forced_hw_fail) {
-                why = "hw-forced-fail: decode trial suppressed";
-            } else if (!cap_bit) {
-                why = "vaapi " + cfg.codec + " decode not supported by driver (trial)";
-            }
-            if (!why.empty()) {
-                ULOG_INFO("decoder: %s", why.c_str());
-                dec->path_reason += why + ";";
-            } else {
-                std::string create_reason;
-                dec->impl = ucodec::create_vaapi_decoder(
-                    cfg, probe.pub.render_node, &create_reason);
-                if (dec->impl) {
-                    dec->path = UCODEC_PATH_VAAPI;
-                    dec->path_reason =
-                        "hw-ok(" + std::string(probe.pub.render_node) + ")";
-                } else {
-                    why = "vaapi session create failed: " + create_reason;
-                    ULOG_INFO("decoder: %s", why.c_str());
-                    dec->path_reason += why + ";";
-                }
-            }
-        }
-
-        /* ---- hw hop 2: NVDEC (S2; per-codec trial bit) ---- */
-        if (!dec->impl && probe.pub.has_nvdec && !caps->nvdec) {
-            why = "nvdec " + cfg.codec + " decode not supported (trial)";
-            ULOG_INFO("decoder: %s", why.c_str());
-            dec->path_reason += why + ";";
-        }
-        if (!dec->impl && caps->nvdec) {
-            std::string create_reason;
-            dec->impl = ucodec::create_nvdec_decoder(cfg, &create_reason);
-            if (dec->impl) {
-                dec->path = UCODEC_PATH_NVDEC;
-                dec->path_reason += "nvdec-ok";
-                ULOG_INFO("decoder: NVDEC %s", cfg.codec.c_str());
-            } else {
-                why = "nvdec session create failed: " + create_reason;
-                ULOG_INFO("decoder: %s", why.c_str());
-                dec->path_reason += why + ";";
-            }
-        }
-
-        /* ---- hw chain exhausted: SW per allow_sw_fallback, else fail ---- */
-        if (!dec->impl && !cfg.allow_sw_fallback) {
-            const std::string trail = dec->path_reason;
-            delete dec;
-            if (probe.pub.has_vaapi || probe.pub.has_nvdec) {
-                ULOG_WARN("decoder: hw chain failed (fallback denied): %s",
-                          trail.c_str());
-                return UCODEC_ERR_HW_FAILED;
-            }
-            ULOG_WARN("decoder: no usable hardware (fallback denied)");
-            return UCODEC_ERR_NO_DEVICE;
-        }
-    } else {
-        dec->path_reason = "forced-sw (prefer_hw=0)";
+    const ucodec::CodecDesc* desc = ucodec::find_codec(cfg.codec);
+    if (!desc || !desc->dec_engines) {
+        why = "codec " + cfg.codec + " missing from codec table";
+        ULOG_WARN("decoder: %s", why.c_str());
+        delete dec;
+        return UCODEC_ERR_INTERNAL;
     }
 
-    /* DMABUF output has no software hop: RAM frames cannot become dma-bufs
-     * without the copy this API refuses to fake, so the (exhausted) hw
-     * chain was the last resort. allow_sw_fallback does not apply. */
+    if (!cfg.prefer_hw) dec->path_reason = "forced-sw (prefer_hw=0)";
+
+    /* Table-driven engine chain (E0, docs/DESIGN-ENGINES.md): mirrors
+     * encoder.cpp; try order == the codec row's chain, probe gating in
+     * each engine's gate, allow_sw_fallback denies the software leg by
+     * engine kind. DMABUF output additionally has no software hop (S3):
+     * RAM frames cannot become dma-bufs without the copy this API
+     * refuses to fake. Reason strings keep their recorded shapes. */
+    std::string sw_create_reason; /* software-slot failure detail */
+    for (const char* const* e = desc->dec_engines; e && *e; ++e) {
+        const ucodec::EngineDesc* ed = ucodec::find_engine(*e);
+        if (!ed || !ed->create_decoder) {
+            why = std::string("engine ") + *e +
+                  " missing from engine registry (table drift)";
+            ULOG_WARN("decoder: %s", why.c_str());
+            delete dec;
+            return UCODEC_ERR_INTERNAL;
+        }
+        if (ed->kind == ucodec::EngineKind::Software) {
+            if (cfg.prefer_hw && !cfg.allow_sw_fallback) break;
+            if (cfg.output == UCODEC_OUTPUT_DMABUF) break;
+        } else if (!cfg.prefer_hw) {
+            continue; /* forced-sw: hardware engines are not candidates */
+        }
+
+        if (ed->dec_gate) {
+            const ucodec::EngineVerdict v =
+                ed->dec_gate(probe, *caps, cfg.codec);
+            if (v.verdict == ucodec::EngineGate::Skip) continue;
+            if (v.verdict == ucodec::EngineGate::NotSupported) {
+                ULOG_INFO("decoder: %s", v.reason.c_str());
+                dec->path_reason += v.reason + ";";
+                continue;
+            }
+        }
+
+        std::string create_reason;
+        dec->impl = ed->create_decoder(ed->id, cfg, probe, &create_reason);
+        if (dec->impl) {
+            if (std::strcmp(dec->impl->engine_id(), ed->id) != 0)
+                ULOG_WARN("decoder: impl reports engine '%s', chain slot '%s'",
+                          dec->impl->engine_id(), ed->id);
+            dec->path = ed->path;
+            if (ed->kind == ucodec::EngineKind::Software) {
+                if (dec->path_reason.empty()) dec->path_reason = "sw";
+                else dec->path_reason += " -> sw";
+            } else if (ed->path == UCODEC_PATH_VAAPI) {
+                dec->path_reason =
+                    "hw-ok(" + std::string(probe.pub.render_node) + ")";
+            } else { /* UCODEC_PATH_NVDEC */
+                dec->path_reason += "nvdec-ok";
+                ULOG_INFO("decoder: NVDEC %s", cfg.codec.c_str());
+            }
+            break;
+        }
+        /* Create failure: hardware hops record the reason and the chain
+         * moves on; the software slot surfaces through the block below. */
+        if (ed->kind == ucodec::EngineKind::Software) {
+            sw_create_reason = create_reason;
+            break;
+        }
+        why = std::string(ed->dec_fail_prefix) + ": " + create_reason;
+        ULOG_INFO("decoder: %s", why.c_str());
+        dec->path_reason += why + ";";
+    }
+
+    /* ---- hw chain exhausted: SW per allow_sw_fallback, else fail ---- */
+    if (cfg.prefer_hw && !dec->impl && !cfg.allow_sw_fallback) {
+        const std::string trail = dec->path_reason;
+        delete dec;
+        if (probe.pub.has_vaapi || probe.pub.has_nvdec) {
+            ULOG_WARN("decoder: hw chain failed (fallback denied): %s",
+                      trail.c_str());
+            return UCODEC_ERR_HW_FAILED;
+        }
+        ULOG_WARN("decoder: no usable hardware (fallback denied)");
+        return UCODEC_ERR_NO_DEVICE;
+    }
+
+    /* DMABUF output has no software hop: the (exhausted) hw chain was the
+     * last resort. allow_sw_fallback does not apply. */
     if (!dec->impl && cfg.output == UCODEC_OUTPUT_DMABUF) {
         const std::string trail = dec->path_reason;
         delete dec;
@@ -236,17 +254,12 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
     }
 
     if (!dec->impl) {
-        std::string create_reason;
-        dec->impl = ucodec::create_sw_decoder(cfg, &create_reason);
-        if (!dec->impl) {
-            ULOG_ERROR("decoder: software decoder unavailable: %s",
-                       create_reason.c_str());
-            delete dec;
-            return UCODEC_ERR_SW_FAILED;
-        }
-        dec->path = UCODEC_PATH_SW;
-        if (dec->path_reason.empty()) dec->path_reason = "sw";
-        else dec->path_reason += " -> sw";
+        /* The software slot failed its single attempt (forced-sw, or the
+         * chain tail after hardware hops). */
+        ULOG_ERROR("decoder: software decoder unavailable: %s",
+                   sw_create_reason.c_str());
+        delete dec;
+        return UCODEC_ERR_SW_FAILED;
     }
 
     ucodec::handle_registry_add(dec);
@@ -276,11 +289,17 @@ static bool maybe_fallback_after_errors(ucodec_decoder* dec) {
                              dec->cfg.max_consecutive_errors;
     if (!consecutive && !density) return false;
 
+    /* Rebuild through the codec row's software engine slot (E0): the new
+     * session keeps the row's engine identity instead of an ad hoc name. */
+    const CodecDesc* drow = find_codec(dec->cfg.codec);
+    const EngineDesc* swd = drow ? sw_chain_engine(*drow, false) : nullptr;
     std::string reason;
-    auto sw = create_sw_decoder(dec->cfg, &reason);
+    auto sw = swd ? swd->create_decoder(swd->id, dec->cfg, probe_cached(),
+                                        &reason)
+                  : nullptr;
     if (!sw) {
         ULOG_ERROR("decoder: error-triggered sw fallback failed: %s",
-                   reason.c_str());
+                   swd ? reason.c_str() : "no software engine in chain");
         return false;
     }
     dec->impl = std::move(sw);
