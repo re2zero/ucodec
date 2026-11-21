@@ -63,6 +63,13 @@ public:
 std::unique_ptr<IEncoderImpl> create_sw_encoder(const char* engine_id,
                                                 const EncConfig& cfg,
                                                 std::string* reason);
+/* E1 direct engine (src/hw/nv/nvenc_direct.cpp): the "nvenc" chain slot. */
+std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig& cfg,
+                                                   std::string* reason);
+/* E1 comparison engine (libavcodec wrapper here): cross-validation only,
+ * never a chain slot (DESIGN-ENGINES.md decision 1.2). */
+std::unique_ptr<IEncoderImpl> create_ffnvenc_encoder(const EncConfig& cfg,
+                                                     std::string* reason);
 std::unique_ptr<IEncoderImpl> create_vaapi_encoder(const EncConfig& cfg,
                                                    const char* render_node,
                                                    std::string* reason);

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
-/* NVENC encoder (RAM input): h264_nvenc / hevc_nvenc through libavcodec.
- *
- * System-memory NV12 goes straight into the encoder - the nvenc wrapper
- * registers sysmem input resources with the driver and the copy happens
- * on the GPU side, so unlike the VAAPI path there is no hwframes pool
- * and no explicit upload step. Per-codec capability comes from the probe
- * matrix (codec_caps[].nvenc); a session-create failure still falls
- * through the chain honestly if a probed capability misbehaves. */
+/* FFmpeg-backed NVENC encoder - the "ff-nvenc" comparison engine (E1,
+ * decision 1.2): h264_nvenc / hevc_nvenc through libavcodec. Not a
+ * chain slot anymore (the direct engine owns "nvenc"); it exists for
+ * bit-exact cross-validation against src/hw/nv/nvenc_direct.cpp and is
+ * built while UCODEC_ENABLE_FFENGINE is on (one version cycle), then
+ * retires with the rest of the FFmpeg adapters. */
 #include "encoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -20,9 +18,17 @@
 
 namespace ucodec {
 
+/* Stub pair: the direct engine ("nvenc" chain slot) and the FFmpeg
+ * comparison adapter - both honest "not built" without NVENC. */
 std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig&,
                                                    std::string* reason) {
     if (reason) *reason = "nvenc not built (UCODEC_ENABLE_NVENC=OFF)";
+    return nullptr;
+}
+
+std::unique_ptr<IEncoderImpl> create_ffnvenc_encoder(const EncConfig&,
+                                                     std::string* reason) {
+    if (reason) *reason = "ff-nvenc not built (UCODEC_ENABLE_NVENC=OFF)";
     return nullptr;
 }
 
@@ -133,7 +139,7 @@ public:
     }
 
     ucodec_path path() const override { return UCODEC_PATH_NVENC; }
-    const char* engine_id() const override { return "nvenc"; }
+    const char* engine_id() const override { return "ff-nvenc"; }
     const std::string& last_error() const override { return err_; }
 
 private:
@@ -192,8 +198,8 @@ private:
 
 } // namespace
 
-std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig& cfg,
-                                                   std::string* reason) {
+std::unique_ptr<IEncoderImpl> create_ffnvenc_encoder(const EncConfig& cfg,
+                                                     std::string* reason) {
     auto enc = std::make_unique<NvencEncoder>(cfg);
     if (enc->init(reason) != UCODEC_OK) return nullptr;
     return enc;

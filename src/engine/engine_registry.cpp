@@ -62,7 +62,8 @@ EngineVerdict gate_cuvid_dec(const ProbeDetail& p,
     return {EngineGate::Skip, ""};
 }
 
-/* ---- create adapters (E0 backings: the libav wrapper factories) --- */
+/* ---- create adapters (E1: direct nv engines own the chain slots; the
+ * va row still rides the libav wrapper until E4/E5) ------------------ */
 
 std::unique_ptr<IEncoderImpl> va_enc_create(const char* id,
                                             const EncConfig& cfg,
@@ -84,7 +85,7 @@ std::unique_ptr<IEncoderImpl> nvenc_enc_create(const char* id,
                                                const EncConfig& cfg,
                                                const ProbeDetail&,
                                                std::string* reason) {
-    (void)id;
+    (void)id; /* the direct engine is the nvenc slot: fixed identity */
     return create_nvenc_encoder(cfg, reason);
 }
 
@@ -95,6 +96,25 @@ std::unique_ptr<IDecoderImpl> cuvid_dec_create(const char* id,
     (void)id;
     return create_nvdec_decoder(cfg, reason);
 }
+
+#if defined(UCODEC_WITH_NVENC) && defined(UCODEC_WITH_FFENGINE)
+/* Comparison engines (decision 1.2): cross-validation only. */
+std::unique_ptr<IEncoderImpl> ff_nvenc_enc_create(const char* id,
+                                                  const EncConfig& cfg,
+                                                  const ProbeDetail&,
+                                                  std::string* reason) {
+    (void)id;
+    return create_ffnvenc_encoder(cfg, reason);
+}
+
+std::unique_ptr<IDecoderImpl> ff_cuvid_dec_create(const char* id,
+                                                  const DecConfig& cfg,
+                                                  const ProbeDetail&,
+                                                  std::string* reason) {
+    (void)id;
+    return create_ffcuvid_decoder(cfg, reason);
+}
+#endif
 
 std::unique_ptr<IEncoderImpl> sw_enc_create(const char* id,
                                             const EncConfig& cfg,
@@ -118,7 +138,9 @@ const EngineDesc kEngines[] = {
      gate_va_enc, gate_va_dec, va_enc_create, va_dec_create,
      "vaapi session create failed", "vaapi session create failed"},
 
-    /* Vendor hardware: driver-shipped SDKs, dlopen'd. */
+    /* Vendor hardware: driver-shipped SDKs, dlopen'd. E1 backings are
+     * the direct engines (src/hw/nv/); the libavcodec wrappers stay as
+     * ff-nvenc/ff-cuvid comparison rows below (decision 1.2). */
     {"nvenc", EngineKind::VendorHw, UCODEC_PATH_NVENC,
      gate_nvenc_enc, nullptr, nvenc_enc_create, nullptr,
      "nvenc session create failed", nullptr},
@@ -144,6 +166,19 @@ const EngineDesc kEngines[] = {
      nullptr, nullptr, nullptr, sw_dec_create, nullptr, nullptr},
     {"dav1d", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, nullptr, sw_dec_create, nullptr, nullptr},
+
+#if defined(UCODEC_WITH_NVENC) && defined(UCODEC_WITH_FFENGINE)
+    /* Comparison engines: same hardware behind the libavcodec wrapper,
+     * for the cross-validation tests (nvenc_crossval/cuvid_crossval).
+     * Not referenced by any codec row chain; retires with the FFEngine
+     * flag after the one-version-cycle window (decision 1.2). */
+    {"ff-nvenc", EngineKind::VendorHw, UCODEC_PATH_NVENC,
+     gate_nvenc_enc, nullptr, ff_nvenc_enc_create, nullptr,
+     "ff-nvenc session create failed", nullptr},
+    {"ff-cuvid", EngineKind::VendorHw, UCODEC_PATH_NVDEC,
+     nullptr, gate_cuvid_dec, nullptr, ff_cuvid_dec_create,
+     nullptr, "ff-cuvid session create failed"},
+#endif
 };
 
 } // namespace

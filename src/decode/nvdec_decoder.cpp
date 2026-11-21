@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
-/* NVDEC decoder, RAM output: h264_cuvid / hevc_cuvid through libavcodec.
- *
- * Without hw_device_ctx the cuvid wrapper delivers system-memory NV12
- * directly (it owns its CUDA context and downloads internally) - its
- * designed ffmpeg-CLI mode, and exactly the library's RAM contract, so
- * there is no explicit transfer step to write.
+/* FFmpeg-backed NVDEC decoder - the "ff-cuvid" comparison engine (E1,
+ * decision 1.2): h264_cuvid / hevc_cuvid through libavcodec. Not a
+ * chain slot anymore (the direct engine owns "cuvid"); it exists for
+ * pixel-exact cross-validation against src/hw/nv/cuvid_direct.cpp.
  *
  * DMABUF output is refused with evidence: libavutil 6.1 has no CUDA ->
- * DRM_PRIME mapping. av_hwdevice_ctx_create_derived(DRM <- CUDA) returns
- * ENOSYS (verified: quadro-p600, 580.173.02) and hwcontext_cuda only
- * implements sysmem transfer, so CUDA frames cannot leave the GPU as
- * dma-bufs without a hand-rolled CUDA-driver-API interop (cuMem* fd
- * export + EGL-CUDA), which would break the "no CUDA SDK dependency"
- * stance from S2. Revisit if a future libavutil grows the derive path. */
+ * DRM_PRIME mapping (DESIGN section 3.6); the direct engine carries the
+ * EGL-CUDA export follow-up. */
 #include "decoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -26,9 +20,17 @@
 
 namespace ucodec {
 
+/* Stub pair: direct engine slot + comparison adapter, both honest
+ * "not built" without NVENC. */
 std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig&,
                                                    std::string* reason) {
     if (reason) *reason = "nvdec not built (UCODEC_ENABLE_NVENC=OFF)";
+    return nullptr;
+}
+
+std::unique_ptr<IDecoderImpl> create_ffcuvid_decoder(const DecConfig&,
+                                                     std::string* reason) {
+    if (reason) *reason = "ff-cuvid not built (UCODEC_ENABLE_NVENC=OFF)";
     return nullptr;
 }
 
@@ -115,7 +117,7 @@ public:
     }
 
     ucodec_path path() const override { return UCODEC_PATH_NVDEC; }
-    const char* engine_id() const override { return "cuvid"; }
+    const char* engine_id() const override { return "ff-cuvid"; }
     const std::string& last_error() const override { return err_; }
 
 private:
@@ -158,11 +160,11 @@ private:
 
 } // namespace
 
-std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
-                                                   std::string* reason) {
+std::unique_ptr<IDecoderImpl> create_ffcuvid_decoder(const DecConfig& cfg,
+                                                     std::string* reason) {
     if (cfg.output == UCODEC_OUTPUT_DMABUF) {
         if (reason)
-            *reason = "nvdec cannot export dmabuf: libavutil 6.1 has no "
+            *reason = "ff-cuvid cannot export dmabuf: libavutil 6.1 has no "
                       "cuda->drm_prime map (device derive ENOSYS)";
         return nullptr;
     }

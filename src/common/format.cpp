@@ -214,13 +214,11 @@ ucodec_status import_dmabuf_frame(const ff::BufferRefPtr& frames,
 
 extern "C" int ucodec_format_plane_count(int ucodec_fmt) {
     switch (ucodec_fmt) {
-        case UCODEC_FMT_YUV420P:
+        case UCODEC_FMT_YUV420P: return 3; /* planar Y, U, V            */
         case UCODEC_FMT_NV12:
-        case UCODEC_FMT_YUV422P:
-        case UCODEC_FMT_NV16:
-        case UCODEC_FMT_BGRA:
-            return ucodec_fmt == UCODEC_FMT_BGRA ? 1 : 3;
-        default:
-            return 0;
+        case UCODEC_FMT_NV16:    return 2; /* semi-planar: Y + interl. */
+        case UCODEC_FMT_YUV422P: return 3; /* planar Y, U, V            */
+        case UCODEC_FMT_BGRA:    return 1; /* packed                    */
+        default:                 return 0;
     }
 }

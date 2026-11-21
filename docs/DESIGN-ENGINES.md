@@ -29,6 +29,12 @@ hwaccel-only 桩、协商层默认取软格式——DESIGN §3.12）在直调架
 3. **NVDEC dmabuf**（E1 支线）：cuvidMapVideoFrame + EGL-CUDA
    导出自行实现（~300 行），解锁 DESIGN §3.6 记录的
    libavutil 6.1 无 CUDA→DRM_PRIME 映射死路。
+   **E1 评估结论（2026-11-21）**：cuvid 的输出面是解码器内部分配，
+   无法直接导出；可行路径 = 解码输出 →（GPU 侧一次拷贝）→
+   cuMemCreate 可导出分配 → cuMemExportToShareableHandle →
+   EGL import，约 400-600 行且需 EGL-CUDA 消费端配合。**改判 E5**
+   （届时 E3 的 dmabuf 机制已就位、VAAPI 直调已完成，可复用同一
+   导出层）；E1 直调解码按 RAM 契约交付（与 wrapper 等价）。
 4. **probe JSON**：per-engine 明细进 `codecs[]` 数组元素内，顶层
    兼容字段（`has_vaapi` 等）不动（e2e 脚本 grep 依赖）。
 
@@ -124,7 +130,7 @@ E1/E2/E4/E5 原位换底层、id 与链不动。
 | 批 | 内容 | 新增 LOC | 门禁 |
 |---|---|---|---|
 | **E0** | 契约 + 注册表 + 表驱动链；8 impl 挂契约**底下仍调 libav**；帧/包类型占位 | ~1k | 纯重构：26/26 ×3，行为零变化（reason 字符串逐字面保真） |
-| **E1** | NVENC/NVDEC 直调 + `nv_dl` dlopen 桩；NVDEC dmabuf 支线（决策 3） | ~2k | 直调 vs FFmpeg 引擎同输入**逐位对比**（同驱动） |
+| **E1** | NVENC/NVDEC 直调 + `nv_dl` dlopen 桩 | ~2.4k | **nvenc_crossval 达成**：LL/录制（bf=3）码流**逐位一致**、cuvid 解码**逐像素一致**+pts 序列一致（同机同驱动，对照=ff-nvenc/ff-cuvid）；26+1skip/27+1skip 三树 + r600 27/27 |
 | **E2** | SW 直链：x264/x265/vpx/dav1d | ~1k | 同上逐位；deb Depends 换链入批 |
 | **E3** | `parse/`（annexb+extradata）+ `va_drmio`：bsf 中继与 dmabuf 出入脱离 libavutil | ~1.5k | B2 错误语义单测逐条继承（DESIGN §3.13） |
 | **E4** | VAAPI 编码直调：SPS/PPS 头写入器 + 参数缓冲 + RC；iHD bf=0（§3.10）平移为引擎参数 | ~3k | 逐位对比 + r600/iHD 双机矩阵 |
@@ -134,6 +140,42 @@ E1/E2/E4/E5 原位换底层、id 与链不动。
 E0-E5 合计 ~14.5-17.5k 行。每批：三构建门禁（默认 / NVENC+Werror /
 ASan）+ 双节点 probe 矩阵 + 直调/FFmpeg 双路径并存交叉验证——
 **码流级可逐位对比是双路径并存的红利**，验证强度高于单路径。
+
+## 5.5 E1 实证记录（2026-11-21，P600 + 580.173.02 + SDK 12.1 头）
+
+直调引擎 = libavcodec wrapper 的实证形态复刻（全部实源/实测驱动
+结论，不凭记忆写 ABI）：
+
+- **管线模型**：`enableEncodeAsync=0`（异步模式本机被驱动拒：
+  "invalid param"；wrapper n6.1 实源同为 0）。EncodePicture 返回
+  NEED_MORE_INPUT = 管线缓冲（非错误）、返回 SUCCESS = 此前全部
+  pending 已出流 → pending→ready 队列、阻塞锁 doNotWait=0。
+  交付序 = 提交序（显示序），dts = 提交 pts FIFO 出队 −
+  (frameIntervalP−1)，与 wrapper 在 1/fps 时基下的算术逐位一致。
+- **陷阱一**：`nvEncUnlockBitstream` 签名是裸指针（非 lock 结构
+  体地址）——传错即驱动内 SEGV。
+- **陷阱二**：`hwEncodeStatus` 不可作闸——本驱动对有效输出也报
+  NV_ENC_ERR_UNSUPPORTED_DEVICE（独立最小探针实证：码流 ffprobe
+  认 High profile）；wrapper 从不读它。
+- **陷阱三**：preset 取用必须 Ex 变体；P4+UNDEFINED 被驱动拒——
+  wrapper 默认实为 **tune=HIGH_QUALITY**（选项表实源）、profile=
+  MAIN。LL 形态 = P1+ULL + CBR，recording = P4+HQ + 默认 VBR +
+  set_vbr 初始 QP（P=26/I=18/B=33）。
+- **wrapper dressing 复刻**（交叉验证逐位的前提）：MAIN profile
+  强制、repeatSPSPPS=1、idrPeriod=gopLength、CBR 缓冲期 SEI、
+  图时序 SEI、multiPass=DISABLED、vbvBufferSize=rc_buffer_size
+  **原值传递**（libavcodec 字节直入驱动的位域——wrapper 的真实
+  行为）。
+- **cuvid 直调**：parser 回调宿主纯 plumbing（CodecSpecific 由
+  parser 填）；序列回调**返回 surface 数（>1）覆盖 parser DPB**——
+  不返回则 CurrPicIdx 越界（DecodePicture/MapVideoFrame 双
+  INVALID_VALUE）；创建参数 = wrapper 形态（PreferCUVID、
+  surfaces=min+3、显式 display/target rect）；交付显示尺寸
+  （display_area 裁切，如 640x360 流跑在 640x368 编码栅格上）。
+- **顺手修的公共 bug**：`ucodec_format_plane_count` 对
+  NV12/NV16 返回 3，与头契约（"1 packed, 2 NV12, 3 YUV420"）矛盾；
+  半平面帧的第三面遍历会读越界（交叉验证测试的堆损坏即此暴露，
+  此前靠 libavcodec 帧的数据布局侥幸存活）。修为 2。
 
 ## 6. 风险与验证要点
 

@@ -53,6 +53,12 @@ public:
 std::unique_ptr<IDecoderImpl> create_sw_decoder(const char* engine_id,
                                                 const DecConfig& cfg,
                                                 std::string* reason);
+/* E1 direct engine (src/hw/nv/cuvid_direct.cpp): the "cuvid" chain slot. */
+std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
+                                                   std::string* reason);
+/* E1 comparison engine (libavcodec wrapper here): cross-validation only. */
+std::unique_ptr<IDecoderImpl> create_ffcuvid_decoder(const DecConfig& cfg,
+                                                     std::string* reason);
 std::unique_ptr<IDecoderImpl> create_vaapi_decoder(const DecConfig& cfg,
                                                    const char* render_node,
                                                    std::string* reason);

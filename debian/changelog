@@ -1,3 +1,26 @@
+ucodec (0.1.6) unstable; urgency=medium
+
+  * Engine batch E1 (docs/DESIGN-ENGINES.md): the "nvenc"/"cuvid" chain
+    slots now run direct engine implementations (src/hw/nv/) -
+    nvEncodeAPI + cuvid parser through the driver-shipped libraries
+    (dlopen'd via the ffnvcodec dynlink tables, no CUDA SDK hard
+    dependency). The libavcodec wrappers stay as the ff-nvenc/ff-cuvid
+    comparison engines (UCODEC_ENABLE_FFENGINE, default on for one
+    version cycle) and the new nvenc_crossval ctest gates the direct
+    engines bit-exact (encode, both session shapes) / pixel-exact
+    (decode, incl. pts sequences) against them on the same driver.
+  * Direct-engine pipeline = the wrapper's proven sync-mode shape
+    (NEED_MORE_INPUT/SUCCESS pending->ready queue, blocking locks,
+    dts = submitted-pts FIFO minus B-frame delay). The wrapper's
+    config dressing is replicated verbatim (preset P1+ULL / P4+HQ,
+    CBR/VBR rc mapping, MAIN profile, repeatSPSPPS, HRD SEIs).
+  * Fix: ucodec_format_plane_count reported 3 planes for the
+    semi-planar formats (NV12/NV16) against the header contract
+    ("1 packed, 2 NV12, 3 YUV420") - callers iterating the third
+    plane of an NV12 RAM frame read past the real planes.
+
+ -- ucodec maintainers <ucodec@localhost>  Sat, 21 Nov 2026 14:30:00 +0800
+
 ucodec (0.1.5) unstable; urgency=medium
 
   * Engine abstraction layer (E0, docs/DESIGN-ENGINES.md): the

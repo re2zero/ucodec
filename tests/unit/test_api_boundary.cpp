@@ -212,7 +212,10 @@ TEST(ApiBoundary, DecoderDecodeBadArgs) {
 
 TEST(ApiBoundary, FormatPlaneCount) {
     EXPECT_EQ(3, ucodec_format_plane_count(UCODEC_FMT_YUV420P));
-    EXPECT_EQ(3, ucodec_format_plane_count(UCODEC_FMT_NV12));
+    /* Header contract (ucodec.h): 1 packed, 2 NV12, 3 YUV420. The
+     * historic value was 3 for NV12 - callers iterating it would read
+     * past the real planes of a semi-planar frame. */
+    EXPECT_EQ(2, ucodec_format_plane_count(UCODEC_FMT_NV12));
     EXPECT_EQ(1, ucodec_format_plane_count(UCODEC_FMT_BGRA));
     EXPECT_EQ(0, ucodec_format_plane_count(UCODEC_FMT_NONE));
     EXPECT_EQ(0, ucodec_format_plane_count(987654));

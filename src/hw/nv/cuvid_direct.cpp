@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Direct NVDEC engine (E1, DESIGN-ENGINES.md section 5): cuvid parser
+ * + decoder through the driver-shipped libnvcuvid/libcuda (dlopen'd,
+ * ffnvcodec dynlink tables). The parser owns NAL parsing, DPB and
+ * reference handling - the host only plumbs callbacks, exactly the
+ * "RAM 统一底座" contract: mapped NV12 frames are downloaded to system
+ * memory and delivered as views valid until the next decode call.
+ * Fills the "cuvid" chain slot; the libavcodec wrapper stays as the
+ * ff-cuvid comparison engine (decision 1.2), cross-validated
+ * pixel-exact against this file by the cuvid_crossval tests.
+ *
+ * 8-bit NV12 output only (cudaVideoSurfaceFormat_NV12): 10-bit content
+ * is honestly refused at the sequence callback until a P010 output
+ * format lands (the fleet's test vectors and current consumers are
+ * 8-bit; UCODEC_FMT has no 10-bit entry yet). */
+#include "../../decode/decoder_impl.h"
+
+#include "../../common/codec_table.h"
+#include "../../common/uc_log.h"
+#include "nv_dl.h"
+
+#include <cstring>
+#include <vector>
+
+namespace ucodec {
+
+namespace {
+
+cudaVideoCodec cuvid_codec_for(const std::string& codec) {
+    if (codec == "h264") return cudaVideoCodec_H264;
+    if (codec == "hevc") return cudaVideoCodec_HEVC;
+    if (codec == "vp9") return cudaVideoCodec_VP9;
+    if (codec == "av1") return cudaVideoCodec_AV1;
+    return cudaVideoCodec_NumCodecs; /* invalid marker */
+}
+
+class CuvidDirect;
+
+/* Parser callback context: statics because the callbacks are plain C
+ * function pointers. One session per instance; a session is never
+ * called concurrently with itself (handle contract). */
+struct ParserCtx {
+    CuvidDirect* self = nullptr;
+};
+
+class CuvidDirect final : public IDecoderImpl {
+public:
+    explicit CuvidDirect(const DecConfig& cfg) : cfg_(cfg) {}
+
+    ucodec_status init(std::string* reason) {
+        desc_ = find_codec(cfg_.codec);
+        const cudaVideoCodec codec = cuvid_codec_for(cfg_.codec);
+        if (codec == cudaVideoCodec_NumCodecs || !desc_->nvdec_decoder) {
+            err_ = "no cuvid decoder for " + cfg_.codec;
+            if (reason) *reason = err_;
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        api_ = nv::api(&load_reason_);
+        if (!api_) {
+            if (reason) *reason = load_reason_;
+            return UCODEC_ERR_HW_FAILED;
+        }
+
+        ctx_ = nv::make_context(*api_, &init_reason_);
+        if (!ctx_) {
+            if (reason) *reason = init_reason_;
+            return UCODEC_ERR_HW_FAILED;
+        }
+        nv::CtxGuard guard(*api_, ctx_);
+
+        if (api_->cuvid->cuvidCtxLockCreate(&vidlock_, ctx_) !=
+            CUDA_SUCCESS) {
+            init_reason_ = "cuvidCtxLockCreate failed";
+            if (reason) *reason = init_reason_;
+            return UCODEC_ERR_HW_FAILED;
+        }
+
+        CUVIDPARSERPARAMS pp{};
+        pp.CodecType = codec;
+        pp.ulMaxNumDecodeSurfaces = 16; /* parser DPB ceiling */
+        pp.ulClockRate = 1;             /* 1 Hz: pts passes through 1:1 */
+        pp.ulMaxDisplayDelay = 0;       /* deliver as soon as shown */
+        pp.pUserData = &pctx_;
+        pp.pfnSequenceCallback = seq_cb;
+        pp.pfnDecodePicture = decode_cb;
+        pp.pfnDisplayPicture = display_cb;
+        if (api_->cuvid->cuvidCreateVideoParser(&parser_, &pp) !=
+            CUDA_SUCCESS) {
+            init_reason_ = "cuvidCreateVideoParser failed";
+            if (reason) *reason = init_reason_;
+            return UCODEC_ERR_HW_FAILED;
+        }
+        return UCODEC_OK;
+    }
+
+    ~CuvidDirect() override {
+        if (api_) {
+            nv::CtxGuard guard(*api_, ctx_);
+            if (parser_)
+                api_->cuvid->cuvidDestroyVideoParser(parser_);
+            if (decoder_)
+                api_->cuvid->cuvidDestroyDecoder(decoder_);
+            if (vidlock_) api_->cuvid->cuvidCtxLockDestroy(vidlock_);
+        }
+        if (api_ && ctx_) api_->cu->cuCtxDestroy(ctx_);
+    }
+
+    ucodec_status decode(const uint8_t* data, int size, int64_t pts,
+                         const FrameCb& cb) override {
+        if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
+        nv::CtxGuard guard(*api_, ctx_);
+        err_pending_ = false;
+        active_cb_ = &cb;
+
+        CUVIDSOURCEDATAPACKET pkt{};
+        pkt.payload = data;
+        pkt.payload_size = static_cast<unsigned long>(size);
+        pkt.flags = CUVID_PKT_TIMESTAMP;
+        pkt.timestamp = static_cast<unsigned long long>(pts);
+        if (api_->cuvid->cuvidParseVideoData(parser_, &pkt) != CUDA_SUCCESS) {
+            err_ = "cuvidParseVideoData failed";
+            ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_HW_FAILED;
+        }
+        if (err_pending_) {
+            err_ = "cuvidDecodePicture failed on this stream";
+            ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_HW_FAILED;
+        }
+        return UCODEC_OK;
+    }
+
+    ucodec_status flush(const FrameCb& cb) override {
+        nv::CtxGuard guard(*api_, ctx_);
+        err_pending_ = false;
+        active_cb_ = &cb;
+        CUVIDSOURCEDATAPACKET pkt{};
+        pkt.flags = CUVID_PKT_ENDOFSTREAM;
+        if (api_->cuvid->cuvidParseVideoData(parser_, &pkt) != CUDA_SUCCESS) {
+            err_ = "cuvidParseVideoData(EOF) failed";
+            ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_HW_FAILED;
+        }
+        return UCODEC_OK;
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_NVDEC; }
+    const char* engine_id() const override { return "cuvid"; }
+    const std::string& last_error() const override { return err_; }
+
+private:
+    /* ---- parser callbacks (static, CUDAAPI) ------------------------ */
+
+    static int CUDAAPI seq_cb(void* user, CUVIDEOFORMAT* fmt) {
+        auto* p = static_cast<ParserCtx*>(user);
+        /* Return > 1: overrides the parser DPB to the decoder's surface
+         * count (cuviddec.c shape) - CurrPicIdx must stay in range. */
+        return p->self->on_sequence(fmt);
+    }
+
+    static int CUDAAPI decode_cb(void* user, CUVIDPICPARAMS* pic) {
+        auto* p = static_cast<ParserCtx*>(user);
+        return p->self->on_decode(pic) ? 1 : 0;
+    }
+
+    static int CUDAAPI display_cb(void* user, CUVIDPARSERDISPINFO* disp) {
+        auto* p = static_cast<ParserCtx*>(user);
+        return p->self->on_display(disp) ? 1 : 0;
+    }
+
+    /* ---- callback bodies ------------------------------------------- */
+
+    int on_sequence(const CUVIDEOFORMAT* fmt) {
+        if (decoder_) return 1; /* already sized; format changes are
+                                   beyond the fleet's shapes */
+        if (fmt->bit_depth_luma_minus8 != 0) {
+            err_ = "cuvid direct: 10-bit content needs P010 output (honest "
+                   "refusal)";
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return 0;
+        }
+        /* Creation recipe = the libavcodec wrapper's proven shape
+         * (cuviddec.c n6.1): dedicated video engines, surfaces =
+         * minimum + 3, explicit display/target rects. */
+        CUVIDDECODECREATEINFO di{};
+        di.ulWidth = fmt->coded_width;
+        di.ulHeight = fmt->coded_height;
+        di.ulNumDecodeSurfaces = fmt->min_num_decode_surfaces + 3;
+        di.CodecType = fmt->codec;
+        di.ChromaFormat = fmt->chroma_format;
+        di.ulCreationFlags = cudaVideoCreate_PreferCUVID;
+        di.bitDepthMinus8 = fmt->bit_depth_luma_minus8;
+        di.display_area.left = fmt->display_area.left;
+        di.display_area.top = fmt->display_area.top;
+        di.display_area.right = fmt->display_area.right;
+        di.display_area.bottom = fmt->display_area.bottom;
+        di.OutputFormat = cudaVideoSurfaceFormat_NV12;
+        di.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
+        di.ulTargetWidth = (fmt->coded_width + 1) & ~1;
+        di.ulTargetHeight = (fmt->coded_height + 1) & ~1;
+        di.ulNumOutputSurfaces = 2;
+        di.vidLock = vidlock_;
+        di.target_rect.left = 0;
+        di.target_rect.top = 0;
+        di.target_rect.right = static_cast<short>(di.ulTargetWidth);
+        di.target_rect.bottom = static_cast<short>(di.ulTargetHeight);
+        if (api_->cuvid->cuvidCreateDecoder(&decoder_, &di) != CUDA_SUCCESS) {
+            err_ = "cuvidCreateDecoder failed";
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return 0;
+        }
+        coded_w_ = static_cast<int>(di.ulTargetWidth);
+        coded_h_ = static_cast<int>(di.ulTargetHeight);
+        /* Deliver display dimensions (the wrapper's contract): the
+         * mapped surface spans the coded size, but consumers see the
+         * display crop - e.g. 640x360 streams decode on a 640x368
+         * coded grid and must not surface the padding rows. */
+        disp_w_ = fmt->display_area.right - fmt->display_area.left;
+        disp_h_ = fmt->display_area.bottom - fmt->display_area.top;
+        if (disp_w_ <= 0 || disp_h_ <= 0) {
+            disp_w_ = coded_w_;
+            disp_h_ = coded_h_;
+        }
+        return static_cast<int>(di.ulNumDecodeSurfaces);
+    }
+
+    bool on_decode(CUVIDPICPARAMS* pic) {
+        if (!decoder_ || !pic) return true; /* parser buffers pre-seq */
+        const CUresult r = api_->cuvid->cuvidDecodePicture(decoder_, pic);
+        if (r != CUDA_SUCCESS) {
+            ULOG_DEBUG("cuvid-direct: DecodePicture idx=%d %s", pic->CurrPicIdx,
+                       nv::cu_err(r).c_str());
+            err_pending_ = true; /* surfaced as HW_FAILED after parse */
+        }
+        return true;
+    }
+
+    bool on_display(const CUVIDPARSERDISPINFO* disp) {
+        if (!disp) return true; /* EOF notice: nothing to deliver */
+        if (!active_cb_ || !active_cb_->ram) return true;
+
+        CUVIDPROCPARAMS pp{};
+        pp.progressive_frame = disp->progressive_frame;
+        pp.top_field_first = disp->top_field_first;
+        pp.second_field = 0;
+        unsigned long long dev = 0;
+        unsigned pitch = 0;
+        const CUresult mr = api_->cuvid->cuvidMapVideoFrame(
+            decoder_, disp->picture_index, &dev, &pitch, &pp);
+        if (mr != CUDA_SUCCESS) {
+            err_ = "cuvidMapVideoFrame: " + nv::cu_err(mr);
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return false;
+        }
+        /* One contiguous staging buffer, views into it - the download is
+         * a single DtoH, no per-plane copy. The view dies with the next
+         * decode call (library contract, same shape as the wrapper). */
+        const size_t need = static_cast<size_t>(pitch) * coded_h_ * 3 / 2;
+        if (staging_.size() < need) staging_.resize(need);
+        const CUresult r = api_->cu->cuMemcpyDtoH(staging_.data(), dev, need);
+        api_->cuvid->cuvidUnmapVideoFrame(decoder_, dev);
+        if (r != CUDA_SUCCESS) {
+            err_ = "cuMemcpyDtoH: " + nv::cu_err(r);
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return false;
+        }
+
+        ucodec_frame out{};
+        out.data[0] = staging_.data();
+        out.linesize[0] = static_cast<int>(pitch);
+        out.data[1] = staging_.data() + static_cast<size_t>(pitch) * coded_h_;
+        out.linesize[1] = static_cast<int>(pitch);
+        out.format = UCODEC_FMT_NV12;
+        out.width = disp_w_;
+        out.height = disp_h_;
+        out.pts = static_cast<int64_t>(disp->timestamp);
+        active_cb_->ram(&out, active_cb_->user);
+        return true;
+    }
+
+    DecConfig cfg_;
+    const CodecDesc* desc_ = nullptr;
+    const nv::Api* api_ = nullptr;
+    std::string load_reason_;
+    std::string init_reason_;
+    CUcontext ctx_ = nullptr;
+    CUvideoctxlock vidlock_ = nullptr;
+    CUvideoparser parser_ = nullptr;
+    CUvideodecoder decoder_ = nullptr;
+    ParserCtx pctx_{this};
+    const FrameCb* active_cb_ = nullptr;
+    int coded_w_ = 0, coded_h_ = 0;
+    int disp_w_ = 0, disp_h_ = 0;
+    std::vector<uint8_t> staging_;
+    bool err_pending_ = false;
+    std::string err_;
+};
+
+} // namespace
+
+std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
+                                                   std::string* reason) {
+    if (cfg.output == UCODEC_OUTPUT_DMABUF) {
+        if (reason)
+            *reason = "nvdec cannot export dmabuf yet (EGL-CUDA export "
+                      "planned as the E1 follow-up)";
+        return nullptr;
+    }
+    auto dec = std::make_unique<CuvidDirect>(cfg);
+    if (dec->init(reason) != UCODEC_OK) return nullptr;
+    return dec;
+}
+
+} // namespace ucodec

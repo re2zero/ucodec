@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.5
+    VERSION 0.1.6
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -17,6 +17,10 @@ option(UCODEC_BUILD_TESTS "Build unit + e2e tests" ON)
 option(UCODEC_BUILD_EXAMPLES "Build example harnesses" ON)
 option(UCODEC_ENABLE_ASAN "AddressSanitizer instrumentation" OFF)
 option(UCODEC_ENABLE_NVENC "NVIDIA NVENC/NVDEC paths (S2, optional)" OFF)
+# FFEngine = the libavcodec-backed comparison adapters (E1 decision 1.2):
+# kept one version cycle for the cross-validation tests, then retires
+# with the rest of the FFmpeg wrappers (DESIGN-ENGINES.md).
+option(UCODEC_ENABLE_FFENGINE "FFmpeg comparison engines (nvenc/cuvid)" ON)
 option(UCODEC_WERROR "Treat warnings as errors" OFF)
 
 if(UCODEC_WERROR)
@@ -69,8 +73,26 @@ add_library(ucodec::ucodec ALIAS ucodec)
 
 if(UCODEC_ENABLE_NVENC)
     target_compile_definitions(ucodec PRIVATE UCODEC_WITH_NVENC=1)
-    message(STATUS "ucodec: NVENC/NVDEC paths compiled in (runtime-probed, "
-                   "needs libavcodec built with nvenc + NVIDIA driver)")
+    # E1 direct engines (src/hw/nv/) compile against the ffnvcodec
+    # headers (libffmpeg-nvenc-dev: nvEncodeAPI.h + dynlink_* loader
+    # family). All driver libraries stay dlopen'd at runtime - no CUDA
+    # SDK hard dependency (DESIGN section 3.5).
+    find_path(FFNV_INCLUDE_DIR nvEncodeAPI.h
+        PATH_SUFFIXES ffnvcodec
+        REQUIRED
+        DOC "ffnvcodec headers (libffmpeg-nvenc-dev)")
+    target_include_directories(ucodec PRIVATE ${FFNV_INCLUDE_DIR})
+    target_sources(ucodec PRIVATE
+        src/hw/nv/nv_dl.cpp
+        src/hw/nv/nvenc_direct.cpp
+        src/hw/nv/cuvid_direct.cpp
+    )
+    message(STATUS "ucodec: NVENC/NVDEC direct engines compiled in "
+                   "(ffnvcodec headers: ${FFNV_INCLUDE_DIR})")
+endif()
+
+if(UCODEC_ENABLE_FFENGINE)
+    target_compile_definitions(ucodec PRIVATE UCODEC_WITH_FFENGINE=1)
 endif()
 
 set_target_properties(ucodec PROPERTIES

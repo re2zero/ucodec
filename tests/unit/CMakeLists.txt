@@ -15,6 +15,16 @@ add_executable(uc-test-pkts test_pkts.cpp)
 add_executable(uc-fallback-runner fallback_runner.cpp)
 add_executable(uc-test-perf test_perf_encode.cpp)
 
+# E1 cross-validation: direct engines vs the FFEngine comparison
+# adapters on the same driver (self-skips without NVENC hardware or
+# when UCODEC_ENABLE_FFENGINE is off).
+add_executable(uc-test-crossval test_crossval_nv.cpp)
+target_link_libraries(uc-test-crossval PRIVATE
+    ucodec GTest::gtest GTest::gtest_main)
+target_include_directories(uc-test-crossval PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(uc-test-crossval PRIVATE -Wno-unused-parameter)
+
 foreach(t uc-test-probe uc-test-api uc-test-encoder-ram uc-test-decoder-ram
          uc-test-nvenc uc-test-dmabuf uc-test-pkts uc-fallback-runner
          uc-test-perf)
@@ -60,6 +70,7 @@ add_test(NAME fallback_hw_ok COMMAND uc-fallback-runner ok)
 add_test(NAME fallback_no_hw COMMAND uc-fallback-runner nohw)
 add_test(NAME fallback_hw_fail COMMAND uc-fallback-runner hwfail)
 add_test(NAME fallback_dmabuf_no_hw COMMAND uc-fallback-runner dmabuf-nohw)
+add_test(NAME nvenc_crossval COMMAND uc-test-crossval)
 add_test(NAME perf_encode_1080p COMMAND uc-test-perf)
 
 set_tests_properties(
@@ -69,6 +80,7 @@ set_tests_properties(
     PROPERTIES LABELS "unit")
 set_tests_properties(perf_encode_1080p PROPERTIES LABELS "unit;perf")
 set_tests_properties(nvenc_roundtrip PROPERTIES LABELS "unit;nvenc")
+set_tests_properties(nvenc_crossval PROPERTIES LABELS "unit;nvenc")
 set_tests_properties(dmabuf_output PROPERTIES LABELS "unit;dmabuf")
 set_tests_properties(enc_dmabuf_input PROPERTIES LABELS "unit;dmabuf")
 if(TARGET uc-test-egl)
@@ -86,8 +98,8 @@ if(UCODEC_ENABLE_ASAN)
     set(_lsan_env
         "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/../lsan-suppressions.txt")
     foreach(t IN ITEMS probe api_boundary encoder_ram decoder_ram
-                     nvenc_roundtrip dmabuf_output enc_dmabuf_input
-                     packet_formats fallback_hw_ok
+                     nvenc_roundtrip nvenc_crossval dmabuf_output
+                     enc_dmabuf_input packet_formats fallback_hw_ok
                      fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw)
         set_tests_properties(${t} PROPERTIES ENVIRONMENT "${_lsan_env}")
     endforeach()
