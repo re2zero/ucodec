@@ -151,7 +151,7 @@ private:
         if (cfg_.output == UCODEC_OUTPUT_DMABUF) {
             if (!cb.dmabuf) return; /* no sink attached yet: drop */
             ucodec_dmabuf_frame out{};
-            ff::FramePtr hold;
+            ff::DmabufHoldPtr hold;
             std::string err;
             if (!export_dmabuf_frame(frame_.get(), &out, &hold, &err)) {
                 ULOG_WARN("vaapi-dec: dmabuf export failed, frame dropped: %s",

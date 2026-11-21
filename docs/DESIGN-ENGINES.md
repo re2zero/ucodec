@@ -132,7 +132,7 @@ E1/E2/E4/E5 原位换底层、id 与链不动。
 | **E0** | 契约 + 注册表 + 表驱动链；8 impl 挂契约**底下仍调 libav**；帧/包类型占位 | ~1k | 纯重构：26/26 ×3，行为零变化（reason 字符串逐字面保真） |
 | **E1** | NVENC/NVDEC 直调 + `nv_dl` dlopen 桩 | ~2.4k | **nvenc_crossval 达成**：LL/录制（bf=3）码流**逐位一致**、cuvid 解码**逐像素一致**+pts 序列一致（同机同驱动，对照=ff-nvenc/ff-cuvid）；26+1skip/27+1skip 三树 + r600 27/27 |
 | **E2** | SW 直链：x264/x265/vpx/dav1d | ~1k | 同上逐位；deb Depends 换链入批 |
-| **E3** | `parse/`（annexb+extradata）+ `va_drmio`：bsf 中继与 dmabuf 出入脱离 libavutil | ~1.5k | B2 错误语义单测逐条继承（DESIGN §3.13） |
+| **E3** | `parse/`（annexb+extradata）+ `va_drmio`：bsf 中继与 dmabuf 出入脱离 libavutil | ~2k | **PktsBsfx 双 codec 码流逐位一致**（vs libavcodec bsf 同输入）；B2 语义单测原样绿；r600 真机 dmabuf 全腿（导出/EGL 采样/导入编码回路）28/28 |
 | **E4** | VAAPI 编码直调：SPS/PPS 头写入器 + 参数缓冲 + RC；iHD bf=0（§3.10）平移为引擎参数 | ~3k | 逐位对比 + r600/iHD 双机矩阵 |
 | **E5** | VAAPI 解码直调（VLD host 层：解析/DPB/slice 参） | ~6-8k | conformance 向量集先行独立门禁 |
 | **E6** | 跨平台缝：per-OS 帧形态扩展头（仿 `ucodec_egl.h` 模式）+ d3d11/mft/vt 引擎行 | +4-7k | 各 OS 硬件矩阵；`parse/` 复用是 Windows 腿便宜的前提 |
@@ -215,6 +215,31 @@ b_quant_factor/refs/keyint_min 实测打印）——wrapper 内的全部条件
   时链槽透明回退 wrapper（SW 是诚实基线，永不 stub）。
 - **交叉验证基础设施**：crossval_util.h 共享（E1/E2 两测试文件）；
   decode_with 按 codec 分喂入模式（Annex-B 切分 vs 整流传入）。
+
+## 5.7 E3 实证记录（2026-11-21）
+
+- **bsf 复刻的字节级细节**：count_or_copy 的起始码三态（包内首个
+  NAL 4 字节、参数集 4 字节、其余 **3 字节 = 00000001 的后三字节**）
+  ——首版取了前三字节（000000）被 PktsBsfx 当场抓获；hevc 侧每 NAL
+  恒 4 字节 + `nalu_size < 2` 拒收；h264 跨包状态机（new_idr/
+  sps_seen/pps_seen）+ flush 复位；avcC 悬空（SPS 空表）时 junk
+  avcC → length_size=1 → 误帧 → 转换期拒绝（INVALID_ARG）= B2 语义
+  的机制链。
+- **avctx 字段哨兵惯例的又一例**：libx264.c 顺带发现 wrapper 会话
+  qmin=-1 等（§5.6）——所有条件解析都依赖哨兵判定。
+- **va_drmio**：libva 2.22 **无公共 vaCreateSurfaces2 符号**——
+  vaCreateSurfaces 即全功能 8 参变体；PRIME_2 导入的属性指针必须
+  传 **VADRMPRIMESurfaceDescriptor**（逐对象 modifier 在里面；
+  VASurfaceAttribExternalBuffers 无 modifier 字段，r600 按错误布局
+  读 → 内容错，真机字节回路抓获）；属性必须带
+  VA_SURFACE_ATTRIB_SETTABLE；外部缓冲经
+  VASurfaceAttribExternalBufferDescriptor 的指针属性传递（union
+  双层 value.value.p）；prime2 拒绝时 legacy-PRIME 回退（libavutil
+  双路形态）。**导出交付显示尺寸**（非对齐 surface 尺寸）——
+  e2e expect-h 360 抓获。
+- **旧驱动形态**：r600 导出 = 2 层 R8+GR88 单 object 线性
+  （mod=0），vaExportSurfaceHandle 与 libavutil map_to_drm 的
+  descriptor 逐字段一致（§3.7 记录的形状）。
 
 ## 6. 风险与验证要点
 

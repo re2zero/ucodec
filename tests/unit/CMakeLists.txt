@@ -33,6 +33,13 @@ foreach(t uc-test-probe uc-test-api uc-test-encoder-ram uc-test-decoder-ram
     target_compile_options(${t} PRIVATE -Wno-unused-parameter)
 endforeach()
 
+# Packet-format tests (B2) carry the E3 bsf crossval: the direct MP4 ->
+# Annex-B converter must match the libavcodec bsf byte-for-byte, so
+# this binary also links the bsf side and reads the src/ headers.
+target_link_libraries(uc-test-pkts PRIVATE
+    PkgConfig::FFMPEG_avcodec PkgConfig::FFMPEG_avutil)
+target_include_directories(uc-test-pkts PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 # Encoder dmabuf-input test drives the internal importer directly
 # (VAAPI machines without VCE cannot produce a hw encoder session).
 add_executable(uc-test-encdmabuf test_enc_dmabuf.cpp)

@@ -12,6 +12,7 @@
 #include "../common/probe.h"
 #include "../common/uc_log.h"
 #include "../engine/engine_registry.h"
+#include "../parse/extradata.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -32,10 +33,11 @@ struct ucodec_decoder {
     uint32_t err_window = 0;
     int window_calls = 0;
     bool switched_to_sw = false;
-    /* B2 length-prefixed relay: the codec row's bsf (h264/hevc only);
-     * null for pass-through rows or the default mode. */
-    ucodec::ff::BsfPtr bsf;
-    ucodec::ff::PacketPtr bsf_out = ucodec::ff::make_packet();
+    /* B2 length-prefixed relay (E3): the codec row's direct MP4 ->
+     * Annex-B converter (h264/hevc rows; pass-through rows and the
+     * default mode carry no converter). */
+    ucodec::parse::Mp4ToAnnexb lpc;
+    bool lpc_active = false;
 };
 
 namespace ucodec {
@@ -106,40 +108,29 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
     if (!dec) return UCODEC_ERR_INTERNAL;
     dec->cfg = cfg;
 
-    /* B2: length-prefixed sessions own their conversion filter up
-     * front - a bogus extradata is a config error, reported before
-     * any path work happens. */
+    /* B2 (E3): length-prefixed h264/hevc sessions own their direct
+     * MP4 -> Annex-B converter up front - a malformed extradata blob
+     * is a config error, reported before any path work happens.
+     * vp9/av1 rows (no mp4_bsf tag) pass through: both modes are
+     * already the elementary form. */
     if (cfg.length_prefixed) {
         const ucodec::CodecDesc* d = ucodec::find_codec(cfg.codec);
         if (d && d->mp4_bsf) {
-            const AVBitStreamFilter* bsf = av_bsf_get_by_name(d->mp4_bsf);
-            AVBSFContext* raw = nullptr;
-            if (!bsf || av_bsf_alloc(bsf, &raw) < 0 || !raw) {
-                ULOG_WARN("decoder: bsf %s missing from libavcodec build",
-                          d->mp4_bsf);
-                delete dec;
-                return UCODEC_ERR_INTERNAL;
-            }
-            dec->bsf.reset(raw);
-            auto* par = dec->bsf->par_in;
-            par->codec_id = d->av_codec_id;
-            par->extradata = static_cast<uint8_t*>(
-                av_memdup(cfg.extradata.data(), cfg.extradata.size()));
-            if (!par->extradata) {
-                delete dec;
-                return UCODEC_ERR_INTERNAL;
-            }
-            par->extradata_size = static_cast<int>(cfg.extradata.size());
-            if (av_bsf_init(dec->bsf.get()) < 0) {
-                why = std::string("length-prefixed extradata rejected by ") +
-                      d->mp4_bsf;
+            const ucodec::parse::Mp4ToAnnexb::Family fam =
+                std::strcmp(d->mp4_bsf, "hevc_mp4toannexb") == 0
+                    ? ucodec::parse::Mp4ToAnnexb::Family::Hevc
+                    : ucodec::parse::Mp4ToAnnexb::Family::H264;
+            if (!dec->lpc.init(
+                    fam, cfg.extradata.data(),
+                    static_cast<int>(cfg.extradata.size()))) {
+                why = "length-prefixed extradata rejected by the direct "
+                      "mp4toannexb converter";
                 ULOG_WARN("decoder: %s", why.c_str());
                 delete dec;
                 return UCODEC_ERR_INVALID_ARG;
             }
+            dec->lpc_active = true;
         }
-        /* Rows without mp4_bsf (vp9/av1) pass through: both modes are
-         * already the elementary form, no filter to build. */
     }
 
     const ucodec::ProbeDetail& probe = ucodec::probe_cached();
@@ -318,46 +309,32 @@ static bool maybe_fallback_after_errors(ucodec_decoder* dec) {
     return true;
 }
 
-/* Length-prefixed sessions (B2): one caller sample becomes one or more
- * elementary packets through the codec row's bitstream filter; flush
- * first drains the filter so no converted AU is lost. One decode_common
- * call is one outcome for the error-density window, whatever the number
- * of packets the relay produced. */
-static ucodec_status relay_through_bsf(ucodec_decoder* dec,
+/* Length-prefixed sessions (B2/E3): one caller sample converts to one
+ * elementary packet through the codec row's direct MP4 -> Annex-B
+ * converter (1:1, the bsf's shape); flush resets the h264 state
+ * machine so the next stream starts fresh. One decode_common call is
+ * one outcome for the error-density window. */
+static ucodec_status relay_through_lpc(ucodec_decoder* dec,
                                        const uint8_t* data, int size,
                                        int64_t pts, bool flush_only) {
-    if (!flush_only) {
-        ff::PacketPtr in(ff::make_packet());
-        if (av_new_packet(in.get(), size) < 0) return UCODEC_ERR_INTERNAL;
-        std::memcpy(in->data, data, static_cast<size_t>(size));
-        in->pts = pts;
-        if (av_bsf_send_packet(dec->bsf.get(), in.get()) < 0)
-            return UCODEC_ERR_INTERNAL;
-    } else {
-        av_bsf_send_packet(dec->bsf.get(), nullptr); /* EOF: drain */
+    if (flush_only) {
+        dec->lpc.reset();
+        return dec->impl->flush(dec->cb);
     }
-
-    ucodec_status st = UCODEC_OK;
-    while (true) {
-        int err = av_bsf_receive_packet(dec->bsf.get(), dec->bsf_out.get());
-        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
-        if (err < 0) {
-            /* Conversion refused: the declared framing cannot apply to
-             * this data - a deferred config error, not decode health, so
-             * it bypasses the error machine (no fallback escalation from
-             * bad input). The bsf accepted the extradata at init with a
-             * warning and only fails per-packet (caught live: a garbage
-             * avcC has no parameter sets to inject). */
-            return UCODEC_ERR_INVALID_ARG;
-        }
-        st = dec->impl->decode(dec->bsf_out->data, dec->bsf_out->size,
-                               dec->bsf_out->pts, dec->cb);
-        av_packet_unref(dec->bsf_out.get());
-        if (st != UCODEC_OK) break; /* surfaces to the error machine; the
-                                       next call re-relays from the caller */
+    std::vector<uint8_t> converted;
+    if (!dec->lpc.convert(data, size, &converted)) {
+        /* Conversion refused: the declared framing cannot apply to
+         * this data - a deferred config error, not decode health, so
+         * it bypasses the error machine (no fallback escalation from
+         * bad input). The converter accepted the extradata at create
+         * and only fails per-packet (caught live: a garbage avcC has
+         * no parameter sets to inject). */
+        return UCODEC_ERR_INVALID_ARG;
     }
-    if (flush_only && st == UCODEC_OK) st = dec->impl->flush(dec->cb);
-    return st;
+    const ucodec_status st =
+        dec->impl->decode(converted.data(),
+                          static_cast<int>(converted.size()), pts, dec->cb);
+    return st; /* surfaces to the error machine */
 }
 
 static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
@@ -382,11 +359,11 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
         return UCODEC_ERR_HW_FAILED;
     }
 
-    ucodec_status st = dec->bsf
-                           ? relay_through_bsf(dec, data, size, pts, flush_only)
-                           : (flush_only ? dec->impl->flush(dec->cb)
-                                         : dec->impl->decode(data, size, pts,
-                                                             dec->cb));
+    ucodec_status st =
+        dec->lpc_active ? relay_through_lpc(dec, data, size, pts, flush_only)
+                        : (flush_only ? dec->impl->flush(dec->cb)
+                                      : dec->impl->decode(data, size, pts,
+                                                          dec->cb));
     if (st == UCODEC_OK) {
         dec->consecutive_errors = 0;
         if (!flush_only) record_outcome(true);

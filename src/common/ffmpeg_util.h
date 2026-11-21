@@ -41,6 +41,13 @@ struct AvBsfDeleter {
     void operator()(AVBSFContext* p) const { if (p) av_bsf_free(&p); }
 };
 
+/* E3 va_drmio hold: the exported dma-buf fds live exactly as long as
+ * the decoder's callback scope (the concrete type carries the fds). */
+struct DmabufHold {
+    virtual ~DmabufHold() = default;
+};
+using DmabufHoldPtr = std::unique_ptr<DmabufHold>;
+
 using CodecCtxPtr = std::unique_ptr<AVCodecContext, AvCodecContextDeleter>;
 using FramePtr = std::unique_ptr<AVFrame, AvFrameDeleter>;
 using PacketPtr = std::unique_ptr<AVPacket, AvPacketDeleter>;
@@ -87,7 +94,7 @@ inline int hw_transfer(AVFrame* dst, const AVFrame* src, int flags) {
  * of `out` - hold it (RAII) until the callback returns, then drop it to
  * close the fd. */
 bool export_dmabuf_frame(const AVFrame* hw, ucodec_dmabuf_frame* out,
-                         ff::FramePtr* hold, std::string* err);
+                         ff::DmabufHoldPtr* hold, std::string* err);
 
 /* Import a ucodec_dmabuf_frame (encoder input, S4) into a VAAPI frames
  * context zero-copy: a crafted single-object NV12 DRM_PRIME source frame

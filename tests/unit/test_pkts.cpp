@@ -321,3 +321,154 @@ TEST(Pkts, ConfigRejections) {
     }
     ucodec_decoder_destroy(d);
 }
+
+/* ---------------- E3 bsf crossval ----------------
+ * The direct MP4 -> Annex-B converter must produce byte-identical
+ * output to the libavcodec h264/hevc_mp4toannexb filters for the same
+ * extradata + samples (DESIGN-ENGINES decision: bit-exact gates). */
+#include "parse/extradata.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
+}
+
+namespace {
+
+struct BsfXval {
+    AVBSFContext* ctx = nullptr;
+    bool ok = false;
+    bool init(const char* name, const std::vector<uint8_t>& xd) {
+        const AVBitStreamFilter* f = av_bsf_get_by_name(name);
+        if (!f) return false;
+        if (av_bsf_alloc(f, &ctx) < 0 || !ctx) return false;
+        AVCodecParameters* par = ctx->par_in;
+        par->codec_id = std::strcmp(name, "hevc_mp4toannexb") == 0
+                            ? AV_CODEC_ID_HEVC
+                            : AV_CODEC_ID_H264;
+        par->extradata =
+            static_cast<uint8_t*>(av_memdup(xd.data(), xd.size()));
+        par->extradata_size = static_cast<int>(xd.size());
+        ok = av_bsf_init(ctx) >= 0;
+        return ok;
+    }
+    bool convert(const std::vector<uint8_t>& sample,
+                 std::vector<uint8_t>* out) {
+        AVPacket* in = av_packet_alloc();
+        av_new_packet(in, static_cast<int>(sample.size()));
+        memcpy(in->data, sample.data(), sample.size());
+        in->pts = 0;
+        if (av_bsf_send_packet(ctx, in) < 0) {
+            av_packet_free(&in);
+            return false;
+        }
+        av_packet_free(&in);
+        AVPacket* op = av_packet_alloc();
+        const int err = av_bsf_receive_packet(ctx, op);
+        if (err < 0) {
+            av_packet_free(&op);
+            return false;
+        }
+        out->assign(op->data, op->data + op->size);
+        av_packet_free(&op);
+        return true;
+    }
+    ~BsfXval() {
+        if (ctx) av_bsf_free(&ctx);
+    }
+};
+
+std::vector<uint8_t> direct_convert(const char* codec,
+                                    const std::vector<uint8_t>& xd,
+                                    const std::vector<uint8_t>& sample,
+                                    bool* failed) {
+    ucodec::parse::Mp4ToAnnexb lpc;
+    const ucodec::parse::Mp4ToAnnexb::Family fam =
+        std::strcmp(codec, "hevc") == 0
+            ? ucodec::parse::Mp4ToAnnexb::Family::Hevc
+            : ucodec::parse::Mp4ToAnnexb::Family::H264;
+    EXPECT_TRUE(lpc.init(fam, xd.data(), static_cast<int>(xd.size())));
+    std::vector<uint8_t> out;
+    *failed = !lpc.convert(sample.data(), static_cast<int>(sample.size()),
+                           &out);
+    return out;
+}
+
+} // namespace
+
+TEST(PktsBsfx, H264MatchesBsfByteExact) {
+    auto packets = encode_samples("h264", 5);
+    ASSERT_EQ(5u, packets.size());
+    const auto nals0 =
+        split_nals(packets[0].bytes.data(), packets[0].bytes.size(), false);
+    auto xd = make_avcc(param_sets(nals0, false));
+    ASSERT_FALSE(xd.empty());
+
+    BsfXval bsf;
+    ASSERT_TRUE(bsf.init("h264_mp4toannexb", xd));
+    for (size_t i = 0; i < packets.size(); ++i) {
+        const auto nals_p =
+            split_nals(packets[i].bytes.data(), packets[i].bytes.size(),
+                       false);
+        auto sample = mp4_sample(nals_p, false);
+        ASSERT_FALSE(sample.empty());
+        std::vector<uint8_t> bsf_out, direct_out;
+        const bool bsf_ok = bsf.convert(sample, &bsf_out);
+        bool direct_failed = false;
+        direct_out = direct_convert("h264", xd, sample, &direct_failed);
+        ASSERT_EQ(bsf_ok, !direct_failed) << "packet " << i;
+        ASSERT_TRUE(bsf_ok) << "packet " << i;
+        ASSERT_EQ(bsf_out.size(), direct_out.size())
+            << "packet " << i << ": size differs (bsf=" << bsf_out.size()
+            << " direct=" << direct_out.size() << ")";
+        if (i == 0) {
+            { FILE* fp = fopen("/tmp/bsfx_bsf.bin", "wb");
+              fwrite(bsf_out.data(), 1, bsf_out.size(), fp); fclose(fp); }
+            { FILE* fp = fopen("/tmp/bsfx_direct.bin", "wb");
+              fwrite(direct_out.data(), 1, direct_out.size(), fp); fclose(fp); }
+        }
+        ASSERT_EQ(0,
+                  memcmp(bsf_out.data(), direct_out.data(), bsf_out.size()))
+            << "packet " << i << ": bytes differ"
+            << " (first diff at "
+            << [&] {
+                   for (size_t k = 0;
+                        k < std::min(bsf_out.size(), direct_out.size());
+                        ++k)
+                       if (bsf_out[k] != direct_out[k]) return k;
+                   return std::min(bsf_out.size(), direct_out.size());
+               }()
+            << ")";
+    }
+}
+
+TEST(PktsBsfx, HevcMatchesBsfByteExact) {
+    auto packets = encode_samples("hevc", 5);
+    ASSERT_EQ(5u, packets.size());
+    const auto nals0 =
+        split_nals(packets[0].bytes.data(), packets[0].bytes.size(), true);
+    auto xd = make_hvcc(param_sets(nals0, true));
+    ASSERT_FALSE(xd.empty());
+
+    BsfXval bsf;
+    ASSERT_TRUE(bsf.init("hevc_mp4toannexb", xd));
+    for (size_t i = 0; i < packets.size(); ++i) {
+        const auto nals_p =
+            split_nals(packets[i].bytes.data(), packets[i].bytes.size(),
+                       true);
+        auto sample = mp4_sample(nals_p, true);
+        ASSERT_FALSE(sample.empty());
+        std::vector<uint8_t> bsf_out, direct_out;
+        const bool bsf_ok = bsf.convert(sample, &bsf_out);
+        bool direct_failed = false;
+        direct_out = direct_convert("hevc", xd, sample, &direct_failed);
+        ASSERT_EQ(bsf_ok, !direct_failed) << "packet " << i;
+        ASSERT_TRUE(bsf_ok) << "packet " << i;
+        ASSERT_EQ(bsf_out.size(), direct_out.size())
+            << "packet " << i << ": size differs (bsf=" << bsf_out.size()
+            << " direct=" << direct_out.size() << ")";
+        ASSERT_EQ(0,
+                  memcmp(bsf_out.data(), direct_out.data(), bsf_out.size()))
+            << "packet " << i << ": bytes differ";
+    }
+}

@@ -1,3 +1,29 @@
+ucodec (0.1.8) unstable; urgency=medium
+
+  * Engine batch E3 (docs/DESIGN-ENGINES.md): the libavcodec bsf relay
+    and the libavutil dmabuf mapping are replaced by direct
+    implementations. src/parse/extradata carries a byte-exact mirror of
+    the h264/hevc_mp4toannexb filters (state machine, start-code
+    shapes, parameter-set insertion rules) gated byte-exact against
+    the libavcodec bsf by the PktsBsfx tests; the B2 error semantics
+    carry over verbatim (create-time refusal for malformed blobs,
+    deferred config error on per-packet refusal, state reset at
+    flush). src/common/format.cpp runs the dmabuf export/import
+    directly on libva (vaExportSurfaceHandle / vaCreateSurfaces with
+    prime2-descriptor-first and legacy-PRIME fallback), replacing the
+    av_hwframe_map pair.
+  * The export delivers display dimensions (not alignment-padded
+    surface dims) and the flatten carries the S3 shape rules (r600
+    two-layer R8+GR88, iHD one-layer NV12). Validated on r600: the
+    real export/import legs (test_dmabuf, enc_dmabuf_input byte
+    identity, e2e_decode_dmabuf_egl EGL sampling, soak_ra) run green
+    through the direct paths.
+  * libavutil is now down to the VAAPI session/probe glue (E4/E5
+    targets); libx264/libx265/libvpx/libdav1d direct links from 0.7.0
+    continue.
+
+ -- ucodec maintainers <ucodec@localhost>  Sat, 21 Nov 2026 18:20:00 +0800
+
 ucodec (0.1.7) unstable; urgency=medium
 
   * Engine batch E2 (docs/DESIGN-ENGINES.md): the SW chain slots run

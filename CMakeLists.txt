@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.7
+    VERSION 0.1.8
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -60,6 +60,7 @@ add_library(ucodec SHARED
     src/common/probe_cuda.cpp
     src/common/test_vectors.cpp
     src/engine/engine_registry.cpp
+    src/parse/extradata.cpp
     src/encode/encoder.cpp
     src/encode/sw_encoder.cpp
     src/encode/vaapi_encoder.cpp
