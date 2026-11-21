@@ -1,3 +1,27 @@
+ucodec (0.1.7) unstable; urgency=medium
+
+  * Engine batch E2 (docs/DESIGN-ENGINES.md): the SW chain slots run
+    direct upstream engines (src/sw/) - x264 and x265 encoders, libvpx
+    VP9 encoder/decoder, dav1d AV1 decoder - replacing the libavcodec
+    wrappers when the dev libraries are present (UCODEC_ENABLE_SWDIRECT,
+    UCODEC_SW_DEPS_PREFIX offers a dpkg-extracted fallback). Without
+    them the slots transparently keep the wrapper: SW is the honesty
+    baseline, never stubs. The wrappers stay as the ff-x264/ff-x265/
+    ff-vp9/ff-av1 comparison engines (decision 1.2) and the new
+    sw_crossval ctest gates them bit-exact (x264/x265, both session
+    shapes) and pixel-exact (dav1d, vpx-vs-native-vp9 decode).
+  * Wrapper-config replication findings are recorded in
+    DESIGN-ENGINES section 5.6 (zerolatency/medium preset shapes,
+    avctx quantizer sentinels all -1 so conditional parses skip,
+    x265 VUI/GOP force fields, frame-threads resolution, x264
+    closed-GOP-with-B, pic pts, NAL-type key detection).
+  * Deb Depends re-chain: the direct engines link libx264/libx265/
+    libvpx/libdav1d - dpkg-shlibdeps picks the direct upstream
+    dependencies; the GPL-inheritance chain through the distro
+    libavcodec build becomes explicit per-engine.
+
+ -- ucodec maintainers <ucodec@localhost>  Sat, 21 Nov 2026 15:30:00 +0800
+
 ucodec (0.1.6) unstable; urgency=medium
 
   * Engine batch E1 (docs/DESIGN-ENGINES.md): the "nvenc"/"cuvid" chain

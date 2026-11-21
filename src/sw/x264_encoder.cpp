@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Direct x264 engine (E2, DESIGN-ENGINES.md section 5): the h264 SW
+ * encoder bound to upstream x264 instead of the libavcodec wrapper.
+ * Fills the "x264" chain slot; the wrapper stays as the ff-x264
+ * comparison engine (decision 1.2), cross-validated bit-exact by the
+ * sw_crossval tests.
+ *
+ * Mapping = the wrapper's effective shape (n6.1 libx264.c): param
+ * default + preset/tune from the codec row (veryfast+zerolatency /
+ * medium), ABR rc with kbps bitrate, vbv buffer = rc_buffer_size/1000
+ * (kbits), keyint = session GOP, bframes 0/3, threads =
+ * UCODEC_ENC_THREADS or auto, open GOP, fps 1/fps. b_annexb stays at
+ * the x264 default (1) - the NAL payloads are already Annex-B and are
+ * delivered verbatim, pts/dts straight from pic_out. */
+#include "../encode/encoder_impl.h"
+
+#include "../common/codec_table.h"
+#include "../common/uc_log.h"
+
+#include <x264.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace ucodec {
+
+namespace {
+
+class X264Encoder final : public IEncoderImpl {
+public:
+    explicit X264Encoder(const EncConfig& cfg) : cfg_(cfg) {}
+
+    ucodec_status init(std::string* reason) {
+        desc_ = find_codec(cfg_.codec);
+        if (cfg_.codec != "h264" || !desc_->sw_encoder) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "x264 engine serves h264 only");
+        }
+        x264_param_default(&params_);
+        /* Row options: {preset, value, tune, value, nullptr} - the same
+         * strings the wrapper feeds through av_opt. */
+        const char* preset = nullptr;
+        const char* tune = nullptr;
+        const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
+                                                : desc_->sw_rec_opts;
+        for (; o && *o; o += 2) {
+            if (std::strcmp(o[0], "preset") == 0) preset = o[1];
+            if (std::strcmp(o[0], "tune") == 0) tune = o[1];
+        }
+        if ((preset || tune) &&
+            x264_param_default_preset(&params_, preset, tune) < 0) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        "x264_param_default_preset failed");
+        }
+        params_.rc.i_bitrate =
+            static_cast<int>(cfg_.bitrate / 1000); /* kbps */
+        params_.rc.i_rc_method = X264_RC_ABR;
+        /* No vbv: the SW wrapper never sets rc_buffer_size (that is a
+         * VAAPI/NVENC session field) - x264 runs pure ABR here. */
+        params_.i_width = cfg_.width;
+        params_.i_height = cfg_.height;
+        params_.i_keyint_max =
+            cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10;
+        params_.i_bframe = cfg_.low_latency ? 0 : 3;
+        params_.i_threads = env_threads();
+        /* Wrapper-effective shape (option string, E2 evidence): bf=0
+         * sessions run open GOP, bf>0 sessions closed GOP. */
+        params_.b_open_gop = cfg_.low_latency ? 1 : 0;
+        params_.i_fps_num = cfg_.fps;
+        params_.i_fps_den = 1;
+        params_.i_log_level = X264_LOG_WARNING;
+        /* The encoder opens lazily at the first frame: i_csp follows
+         * the input format (I420/NV12), the wrapper's lazy shape. */
+        return UCODEC_OK;
+    }
+
+    ~X264Encoder() override {
+        if (encoder_) x264_encoder_close(encoder_);
+    }
+
+    bool accepts_format(int fmt) const override {
+        return fmt == UCODEC_FMT_YUV420P || fmt == UCODEC_FMT_NV12;
+    }
+
+    ucodec_status encode_ram(const ucodec_frame* frame, PacketCb cb,
+                             void* user) override {
+        if (!frame || !frame->data[0]) return UCODEC_ERR_INVALID_ARG;
+        if (frame->width != cfg_.width || frame->height != cfg_.height) {
+            err_ = "frame size does not match encoder config";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (!accepts_format(frame->format)) {
+            err_ = "x264 engine does not accept input format";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (!opened_) {
+            params_.i_csp = frame->format == UCODEC_FMT_NV12
+                                ? X264_CSP_NV12
+                                : X264_CSP_I420;
+            encoder_ = x264_encoder_open(&params_);
+            if (!encoder_) {
+                return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                            "x264_encoder_open failed");
+            }
+            opened_ = true;
+        }
+
+        x264_picture_t pic{};
+        pic.img.i_csp = frame->format == UCODEC_FMT_NV12 ? X264_CSP_NV12
+                                                         : X264_CSP_I420;
+        pic.img.i_plane =
+            frame->format == UCODEC_FMT_NV12 ? 2 : 3;
+        for (int i = 0; i < pic.img.i_plane; ++i) {
+            pic.img.plane[i] = frame->data[i];
+            pic.img.i_stride[i] = frame->linesize[i];
+        }
+        pic.i_pts = frame->pts;
+
+        x264_nal_t* nal = nullptr;
+        int nnal = 0;
+        x264_picture_t pic_out{};
+        if (x264_encoder_encode(encoder_, &nal, &nnal, &pic, &pic_out) < 0) {
+            err_ = "x264_encoder_encode failed";
+            ULOG_DEBUG("x264-direct: %s", err_.c_str());
+            return UCODEC_ERR_SW_FAILED;
+        }
+        /* b_annexb stays 1: NAL payloads carry Annex-B start codes and
+         * are delivered verbatim (wrapper's encode_nals shape). */
+        if (nnal > 0) {
+            size_t total = 0;
+            for (int i = 0; i < nnal; ++i) total += nal[i].i_payload;
+            out_.resize(total);
+            size_t off = 0;
+            for (int i = 0; i < nnal; ++i) {
+                std::memcpy(out_.data() + off, nal[i].p_payload,
+                            nal[i].i_payload);
+                off += static_cast<size_t>(nal[i].i_payload);
+            }
+            if (cb)
+                cb(out_.data(), static_cast<int>(total), pic_out.i_pts,
+                   pic_out.i_dts, pic_out.b_keyframe ? 1 : 0, user);
+        }
+        return UCODEC_OK;
+    }
+
+    ucodec_status flush(PacketCb cb, void* user) override {
+        if (!opened_) return UCODEC_OK;
+        /* Drain delayed frames (wrapper's flush loop shape: keep
+         * calling until the encoder reports none delayed - lookahead
+         * buffers hold frames with no NALs on the first flush calls). */
+        do {
+            x264_nal_t* nal = nullptr;
+            int nnal = 0;
+            x264_picture_t pic_out{};
+            if (x264_encoder_encode(encoder_, &nal, &nnal, nullptr,
+                                    &pic_out) < 0) {
+                err_ = "x264_encoder_encode(flush) failed";
+                return UCODEC_ERR_SW_FAILED;
+            }
+            if (nnal > 0) {
+                size_t total = 0;
+                for (int i = 0; i < nnal; ++i) total += nal[i].i_payload;
+                out_.resize(total);
+                size_t off = 0;
+                for (int i = 0; i < nnal; ++i) {
+                    std::memcpy(out_.data() + off, nal[i].p_payload,
+                                nal[i].i_payload);
+                    off += static_cast<size_t>(nal[i].i_payload);
+                }
+                if (cb)
+                    cb(out_.data(), static_cast<int>(total), pic_out.i_pts,
+                       pic_out.i_dts, pic_out.b_keyframe ? 1 : 0, user);
+            }
+        } while (x264_encoder_delayed_frames(encoder_) > 0);
+        return UCODEC_OK;
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "x264"; }
+    const std::string& last_error() const override { return err_; }
+
+private:
+    int env_threads() {
+        if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
+            return std::atoi(t); /* <=0 -> x264 auto, wrapper shape */
+        return 0;
+    }
+
+    ucodec_status fail(std::string* reason, ucodec_status st,
+                       const std::string& msg) {
+        err_ = msg;
+        if (reason) *reason = msg;
+        ULOG_WARN("x264-direct: %s", msg.c_str());
+        return st;
+    }
+
+    EncConfig cfg_;
+    const CodecDesc* desc_ = nullptr;
+    x264_param_t params_{};
+    x264_t* encoder_ = nullptr;
+    bool opened_ = false;
+    std::vector<uint8_t> out_;
+    std::string err_;
+};
+
+} // namespace
+
+std::unique_ptr<IEncoderImpl> create_x264_encoder(const EncConfig& cfg,
+                                                  std::string* reason) {
+    auto enc = std::make_unique<X264Encoder>(cfg);
+    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    return enc;
+}
+
+} // namespace ucodec

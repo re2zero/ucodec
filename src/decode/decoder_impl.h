@@ -59,6 +59,14 @@ std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
 /* E1 comparison engine (libavcodec wrapper here): cross-validation only. */
 std::unique_ptr<IDecoderImpl> create_ffcuvid_decoder(const DecConfig& cfg,
                                                      std::string* reason);
+/* E2 direct engine (src/sw/vpx_vp9.cpp): the "vpx-vp9" chain slot. */
+std::unique_ptr<IDecoderImpl> create_vpxvp9_decoder(const DecConfig& cfg,
+                                                    std::string* reason);
+/* E2 direct engine (src/sw/dav1d_decoder.cpp): the "dav1d" chain slot.
+ * Defined only when UCODEC_WITH_SWDIRECT; the chain slot otherwise
+ * transparently keeps the wrapper below. */
+std::unique_ptr<IDecoderImpl> create_dav1d_decoder(const DecConfig& cfg,
+                                                   std::string* reason);
 std::unique_ptr<IDecoderImpl> create_vaapi_decoder(const DecConfig& cfg,
                                                    const char* render_node,
                                                    std::string* reason);

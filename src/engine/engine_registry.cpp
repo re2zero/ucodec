@@ -130,6 +130,50 @@ std::unique_ptr<IDecoderImpl> sw_dec_create(const char* id,
     return create_sw_decoder(id, cfg, reason);
 }
 
+#if defined(UCODEC_WITH_SWDIRECT)
+/* Direct upstream SW engines (E2). Fixed identity: the impl IS the
+ * chain slot, so the injected id is unused. */
+std::unique_ptr<IEncoderImpl> x264_enc_create(const char* id,
+                                              const EncConfig& cfg,
+                                              const ProbeDetail&,
+                                              std::string* reason) {
+    (void)id;
+    return create_x264_encoder(cfg, reason);
+}
+
+std::unique_ptr<IEncoderImpl> x265_enc_create(const char* id,
+                                              const EncConfig& cfg,
+                                              const ProbeDetail&,
+                                              std::string* reason) {
+    (void)id;
+    return create_x265_encoder(cfg, reason);
+}
+
+std::unique_ptr<IEncoderImpl> vpx_enc_create(const char* id,
+                                             const EncConfig& cfg,
+                                             const ProbeDetail&,
+                                             std::string* reason) {
+    (void)id;
+    return create_vpxvp9_encoder(cfg, reason);
+}
+
+std::unique_ptr<IDecoderImpl> vpx_dec_create(const char* id,
+                                             const DecConfig& cfg,
+                                             const ProbeDetail&,
+                                             std::string* reason) {
+    (void)id;
+    return create_vpxvp9_decoder(cfg, reason);
+}
+
+std::unique_ptr<IDecoderImpl> dav1d_dec_create(const char* id,
+                                               const DecConfig& cfg,
+                                               const ProbeDetail&,
+                                               std::string* reason) {
+    (void)id;
+    return create_dav1d_decoder(cfg, reason);
+}
+#endif
+
 /* ---- registry ------------------------------------------------------ */
 
 const EngineDesc kEngines[] = {
@@ -148,23 +192,42 @@ const EngineDesc kEngines[] = {
      nullptr, gate_cuvid_dec, nullptr, cuvid_dec_create,
      nullptr, "nvdec session create failed"},
 
-    /* Software slots, one id per codec row tail. E0 backing is the
-     * libavcodec wrapper (create_sw_*); E2 swaps x264/x265/vpx/dav1d
-     * to direct upstream bindings in place. ff-h264/ff-hevc keep their
-     * libav backing by decision (DESIGN-ENGINES.md section 1.1). */
+    /* Software slots, one id per codec row tail. E2 backings: direct
+     * upstream engines (src/sw/) as their adapters land, otherwise the
+     * libavcodec wrapper transparently keeps the slot (SW is the
+     * honesty baseline - never stubs). svt-av1 stays wrapper-backed
+     * (no direct counterpart yet); ff-h264/ff-hevc keep their libav
+     * backing by decision (DESIGN-ENGINES.md section 1.1). */
+#if defined(UCODEC_WITH_SWDIRECT)
+    {"x264", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, x264_enc_create, nullptr, nullptr, nullptr},
+#else
     {"x264", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, sw_enc_create, nullptr, nullptr, nullptr},
+#endif
+#if defined(UCODEC_WITH_SWDIRECT)
+    {"x265", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, x265_enc_create, nullptr, nullptr, nullptr},
+#else
     {"x265", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, sw_enc_create, nullptr, nullptr, nullptr},
+#endif
     {"vpx-vp9", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, sw_enc_create, sw_dec_create, nullptr, nullptr},
+#if defined(UCODEC_WITH_SWDIRECT)
+    {"vpx-vp9", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, vpx_enc_create, vpx_dec_create, nullptr, nullptr},
+    {"dav1d", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, nullptr, dav1d_dec_create, nullptr, nullptr},
+#else
+    {"dav1d", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, nullptr, sw_dec_create, nullptr, nullptr},
+#endif
     {"svt-av1", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, sw_enc_create, nullptr, nullptr, nullptr},
     {"ff-h264", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, nullptr, sw_dec_create, nullptr, nullptr},
     {"ff-hevc", EngineKind::Software, UCODEC_PATH_SW,
-     nullptr, nullptr, nullptr, sw_dec_create, nullptr, nullptr},
-    {"dav1d", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, nullptr, sw_dec_create, nullptr, nullptr},
 
 #if defined(UCODEC_WITH_NVENC) && defined(UCODEC_WITH_FFENGINE)
@@ -178,6 +241,19 @@ const EngineDesc kEngines[] = {
     {"ff-cuvid", EngineKind::VendorHw, UCODEC_PATH_NVDEC,
      nullptr, gate_cuvid_dec, nullptr, ff_cuvid_dec_create,
      nullptr, "ff-cuvid session create failed"},
+#endif
+
+#if defined(UCODEC_WITH_SWDIRECT) && defined(UCODEC_WITH_FFENGINE)
+    /* SW comparison engines: the wrapper side of the sw_crossval tests
+     * (bit-exact encode / pixel-exact decode). Not chain slots. */
+    {"ff-x264", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, sw_enc_create, nullptr, nullptr, nullptr},
+    {"ff-x265", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, sw_enc_create, nullptr, nullptr, nullptr},
+    {"ff-vp9", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, sw_enc_create, sw_dec_create, nullptr, nullptr},
+    {"ff-av1", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, nullptr, sw_dec_create, nullptr, nullptr},
 #endif
 };
 

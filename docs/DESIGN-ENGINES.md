@@ -177,6 +177,45 @@ ASan）+ 双节点 probe 矩阵 + 直调/FFmpeg 双路径并存交叉验证—�
   半平面帧的第三面遍历会读越界（交叉验证测试的堆损坏即此暴露，
   此前靠 libavcodec 帧的数据布局侥幸存活）。修为 2。
 
+## 5.6 E2 实证记录（2026-11-21，x264 0.160 / x265 3.5 / vpx 1.12 / dav1d 1.2.1）
+
+SW 直调 = wrapper 有效形态复刻；本轮最重的发现是 **avctx 量化字段
+全为 -1 哨兵**（qmin/qmax/max_qdiff/qcompress/i_quant_factor/
+b_quant_factor/refs/keyint_min 实测打印）——wrapper 内的全部条件
+解析跳过，有效参数 = preset + bitrate/keyint/bframes 三个直传项。
+据此：
+
+- **x264**：param_default + default_preset(veryfast+zerolatency /
+  medium) + ABR kbps + keyint/bframes + b_open_gop（**实证：bf>0
+  会话 wrapper 有效形态为 closed GOP**，选项串 open_gop=0）+
+  fps；**无 vbv**（rc_buffer_size 是 VAAPI/NVENC 会话字段，SW
+  wrapper 从不设）；b_annexb 保持 x264 默认 1（NAL 即 Annex-B，逐
+  字交付）；flush 循环条件 = **x264_encoder_delayed_frames**（首包
+  空判会在 lookahead 缓冲期提前退出）；**open 一次**——双重 open
+  （init 急切 + encode 惰性）曾致 6MB/会话泄漏（soak 抓获）。
+- **x265**：param_default_preset + ABR kbps + keyint/bframes（经
+  param_parse）+ internalCsp=I420 + **VUI/GOP 强制项**（
+  bEnableVideoSignalTypePresentFlag=1 无条件、bOpenGOP=1、
+  bEnablePsnr=0——**VUI 位在 SPS 里，缺了头就不一致**）+
+  frameNumThreads=**1**（通用编码层把未设 thread_count 解析为 1，
+  SEI 串实证）+ **logLevel=INFO（日志级别会写进 info SEI 改变码
+  流）** + key 判定用输出 NAL 类型集合（含 CRA/BLA，wrapper
+  is_keyframe 形态）+ pts/dts 直取 pic_out。
+- **dav1d**：settings 全默认（all_layers=0 为 wrapper 选项默认）；
+  惰性无 EOS 包——flush = get_picture 排干；包数据自带拷贝 + 释放
+  回调（dav1d 可能跨调用持有）。
+- **vpx**：enc = config_default + timebase/kbps/kf_max_dist/threads +
+  VP8E_SET_CPUUSED(8/4) + deadline realtime/good；dec = threads +
+  NULL-decode 排干；img 填充 = wrapper 形态（img_wrap 哑指针 +
+  手动 planes/stride）。vp9 编码对照在本发行版 libavcodec 缺席
+  （B1 记录）→ crossval 诚实 skip。
+- **构建接线**：UCODEC_ENABLE_SWDIRECT + UCODEC_SW_DEPS_PREFIX
+  （无 root 的 dpkg-deb -x 抽取树，**dev 包 + 运行时包都要抽**——
+  dev 包里的 .so 符号链接悬空，find_library 会落到静态库）；缺依赖
+  时链槽透明回退 wrapper（SW 是诚实基线，永不 stub）。
+- **交叉验证基础设施**：crossval_util.h 共享（E1/E2 两测试文件）；
+  decode_with 按 codec 分喂入模式（Annex-B 切分 vs 整流传入）。
+
 ## 6. 风险与验证要点
 
 - **E5 是风险大头**：H.264/HEVC 的 SPS/PPS 解析 + DPB/参考帧管理

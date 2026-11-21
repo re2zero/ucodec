@@ -6,6 +6,11 @@
 # (long-standing upstream behavior; deepin 25 ships libx265.so.199).
 leak:x265
 
+# x264 retains ~88 bytes per session behind encoder_close when the
+# frame-thread pool runs on auto (E2 direct engine, deepin 25 ships
+# libx264.so.160; bounded, env UCODEC_ENC_THREADS=1 runs clean).
+leak:libx264
+
 # libdbus caches shared connections for the process lifetime (used by the
 # NVIDIA/Mesa EGL stack); they outlive eglTerminate by design.
 leak:libdbus-1

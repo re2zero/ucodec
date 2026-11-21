@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.6
+    VERSION 0.1.7
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -93,6 +93,53 @@ endif()
 
 if(UCODEC_ENABLE_FFENGINE)
     target_compile_definitions(ucodec PRIVATE UCODEC_WITH_FFENGINE=1)
+endif()
+
+# E2: direct upstream SW engines (x264/x265 encode, vpx/dav1d decode).
+# Dev files come from system packages or from an extracted dpkg tree
+# (UCODEC_SW_DEPS_PREFIX, the no-root path: apt-get download +
+# dpkg-deb -x). All-or-nothing; without them the codec table's SW chain
+# slots transparently keep the libavcodec wrapper (never stubs - SW is
+# the honesty baseline).
+option(UCODEC_ENABLE_SWDIRECT "Direct upstream SW engines (x264/x265/vpx/dav1d)" ON)
+set(UCODEC_SW_DEPS_PREFIX "" CACHE PATH
+    "Extracted dev tree fallback (dpkg-deb -x), e.g. ~/work/sw-deps")
+set(_sw_prefix_inc "")
+set(_sw_prefix_lib "")
+if(UCODEC_SW_DEPS_PREFIX)
+    list(APPEND _sw_prefix_inc ${UCODEC_SW_DEPS_PREFIX}/usr/include)
+    list(APPEND _sw_prefix_lib ${UCODEC_SW_DEPS_PREFIX}/usr/lib/x86_64-linux-gnu)
+endif()
+find_path(X264_INCLUDE_DIR x264.h HINTS ${_sw_prefix_inc})
+find_library(X264_LIBRARY x264 HINTS ${_sw_prefix_lib})
+find_path(X265_INCLUDE_DIR x265.h HINTS ${_sw_prefix_inc})
+find_library(X265_LIBRARY x265 HINTS ${_sw_prefix_lib})
+find_path(VPX_INCLUDE_DIR vpx/vpx_encoder.h HINTS ${_sw_prefix_inc})
+find_library(VPX_LIBRARY vpx HINTS ${_sw_prefix_lib})
+find_path(DAV1D_INCLUDE_DIR dav1d/dav1d.h HINTS ${_sw_prefix_inc})
+find_library(DAV1D_LIBRARY dav1d HINTS ${_sw_prefix_lib})
+if(UCODEC_ENABLE_SWDIRECT AND X264_INCLUDE_DIR AND X264_LIBRARY AND
+   X265_INCLUDE_DIR AND X265_LIBRARY AND VPX_INCLUDE_DIR AND VPX_LIBRARY
+   AND DAV1D_INCLUDE_DIR AND DAV1D_LIBRARY)
+    target_compile_definitions(ucodec PRIVATE UCODEC_WITH_SWDIRECT=1)
+    target_include_directories(ucodec PRIVATE
+        ${X264_INCLUDE_DIR} ${X265_INCLUDE_DIR} ${VPX_INCLUDE_DIR}
+        ${DAV1D_INCLUDE_DIR})
+    target_link_libraries(ucodec PRIVATE
+        ${X264_LIBRARY} ${X265_LIBRARY} ${VPX_LIBRARY} ${DAV1D_LIBRARY})
+    target_sources(ucodec PRIVATE
+        src/sw/x264_encoder.cpp
+        src/sw/x265_encoder.cpp
+        src/sw/vpx_vp9.cpp
+        src/sw/dav1d_decoder.cpp
+    )
+    message(STATUS "ucodec: direct SW engines compiled in "
+                   "(x264=${X264_LIBRARY} x265=${X265_LIBRARY} "
+                   "vpx=${VPX_LIBRARY} dav1d=${DAV1D_LIBRARY})")
+else()
+    message(STATUS "ucodec: direct SW engines off "
+                   "(install libx264-dev libx265-dev libvpx-dev "
+                   "libdav1d-dev, or set UCODEC_SW_DEPS_PREFIX)")
 endif()
 
 set_target_properties(ucodec PROPERTIES

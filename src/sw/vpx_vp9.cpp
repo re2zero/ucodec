@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Direct libvpx VP9 engine (E2, DESIGN-ENGINES.md section 5): encoder
+ * + decoder bound to upstream libvpx instead of the libavcodec wrapper.
+ * Fills the "vpx-vp9" chain slot; the wrapper stays as the ff-vp9
+ * comparison engine (decision 1.2) - note the wrapper's encoder is not
+ * in every libavcodec build (B1: absent from this distro), so the
+ * encoder crossval self-skips there while the decode crossval (native
+ * FFmpeg vp9 decoder vs libvpx) gates pixel-exact everywhere.
+ *
+ * Encoder config = vpx defaults + the wrapper's effective shape
+ * (n6.1 libvpxenc.c): timebase 1/fps, target bitrate kbps, kf_max_dist
+ * = the session GOP, threads = UCODEC_ENC_THREADS or cpu count,
+ * VP8E_SET_CPUUSED = 8 (low latency) / 4 (recording), deadline
+ * realtime/good per the codec row's option lists. Decoder = vpx
+ * defaults + threads, NULL-decode drains (libvpxdec.c shape). */
+#include "../encode/encoder_impl.h"
+#include "../decode/decoder_impl.h"
+
+#include "../common/codec_table.h"
+#include "../common/uc_log.h"
+
+#include <vpx/vpx_encoder.h>
+#include <vpx/vpx_decoder.h>
+#include <vpx/vp8cx.h>
+#include <vpx/vp8dx.h>
+
+#include <cstdlib>
+#include <unistd.h>
+#include <cstring>
+#include <string>
+
+namespace ucodec {
+
+namespace {
+
+/* The wrapper's thread resolution (libvpxenc.c/libvpxdec.c):
+ * UCODEC_ENC_THREADS wins, else cpu count, capped like the wrapper. */
+int vpx_threads() {
+    int n = 0;
+    if (const char* t = ::getenv("UCODEC_ENC_THREADS")) n = ::atoi(t);
+    if (n > 0) return n;
+    long cpus = ::sysconf(_SC_NPROCESSORS_ONLN);
+    return cpus > 0 ? static_cast<int>(cpus) : 1;
+}
+
+/* ---------------- encoder ---------------- */
+
+class VpxVp9Encoder final : public IEncoderImpl {
+public:
+    explicit VpxVp9Encoder(const EncConfig& cfg) : cfg_(cfg) {}
+
+    ucodec_status init(std::string* reason) {
+        desc_ = find_codec(cfg_.codec);
+        if (cfg_.codec != "vp9" || !desc_->sw_encoder) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "vpx engine serves vp9 only");
+        }
+        vpx_codec_err_t err = vpx_codec_enc_config_default(
+            vpx_codec_vp9_cx(), &enccfg_, 0);
+        if (err != VPX_CODEC_OK) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        std::string("enc_config_default: ") +
+                            vpx_codec_err_to_string(err));
+        }
+        enccfg_.g_w = static_cast<unsigned int>(cfg_.width);
+        enccfg_.g_h = static_cast<unsigned int>(cfg_.height);
+        enccfg_.g_timebase.num = 1;
+        enccfg_.g_timebase.den = static_cast<unsigned int>(cfg_.fps);
+        enccfg_.g_threads = vpx_threads();
+        enccfg_.rc_target_bitrate =
+            static_cast<unsigned int>(cfg_.bitrate / 1000); /* kbps */
+        enccfg_.kf_max_dist = static_cast<unsigned int>(
+            cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10);
+        deadline_ = cfg_.low_latency ? VPX_DL_REALTIME : VPX_DL_GOOD_QUALITY;
+        cpu_used_ = cfg_.low_latency ? 8 : 4;
+
+        if (vpx_codec_enc_init(&encoder_, vpx_codec_vp9_cx(), &enccfg_,
+                               0) != VPX_CODEC_OK) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        std::string("vpx_codec_enc_init: ") +
+                            vpx_codec_error_detail(&encoder_));
+        }
+        vpx_codec_control(&encoder_, VP8E_SET_CPUUSED, cpu_used_);
+        return UCODEC_OK;
+    }
+
+    ~VpxVp9Encoder() override { vpx_codec_destroy(&encoder_); }
+
+    bool accepts_format(int fmt) const override {
+        return fmt == UCODEC_FMT_YUV420P; /* libvpx I420 input */
+    }
+
+    ucodec_status encode_ram(const ucodec_frame* frame, PacketCb cb,
+                             void* user) override {
+        if (!frame || !frame->data[0]) return UCODEC_ERR_INVALID_ARG;
+        if (frame->width != cfg_.width || frame->height != cfg_.height) {
+            err_ = "frame size does not match encoder config";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (!accepts_format(frame->format)) {
+            err_ = "vpx encoder does not accept input format";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (cfg_.width % 2 || cfg_.height % 2) {
+            err_ = "vpx encoder requires even dimensions (i420)";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+
+        vpx_image_t img{};
+        if (!vpx_img_wrap(&img, VPX_IMG_FMT_I420, cfg_.width, cfg_.height, 1,
+                          reinterpret_cast<unsigned char*>(1))) {
+            err_ = "vpx_img_wrap failed";
+            return UCODEC_ERR_SW_FAILED;
+        }
+        img.planes[VPX_PLANE_Y] = frame->data[0];
+        img.planes[VPX_PLANE_U] = frame->data[1];
+        img.planes[VPX_PLANE_V] = frame->data[2];
+        img.stride[VPX_PLANE_Y] = frame->linesize[0];
+        img.stride[VPX_PLANE_U] = frame->linesize[1];
+        img.stride[VPX_PLANE_V] = frame->linesize[2];
+        if (vpx_codec_encode(&encoder_, &img, static_cast<int64_t>(frame->pts),
+                             1, 0, deadline_) != VPX_CODEC_OK) {
+            err_ = std::string("vpx_codec_encode: ") +
+                   vpx_codec_error_detail(&encoder_);
+            ULOG_DEBUG("vpx-direct: %s", err_.c_str());
+            return UCODEC_ERR_SW_FAILED;
+        }
+        return drain(cb, user);
+    }
+
+    ucodec_status flush(PacketCb cb, void* user) override {
+        if (vpx_codec_encode(&encoder_, nullptr, 0, 1, 0, deadline_) !=
+            VPX_CODEC_OK) {
+            err_ = "vpx_codec_encode(EOF) failed";
+            return UCODEC_ERR_SW_FAILED;
+        }
+        return drain(cb, user);
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "vpx-vp9"; }
+    const std::string& last_error() const override { return err_; }
+
+private:
+    ucodec_status fail(std::string* reason, ucodec_status st,
+                       const std::string& msg) {
+        err_ = msg;
+        if (reason) *reason = msg;
+        ULOG_WARN("vpx-direct: %s", msg.c_str());
+        return st;
+    }
+
+    ucodec_status drain(PacketCb cb, void* user) {
+        vpx_codec_iter_t iter = nullptr;
+        while (const vpx_codec_cx_pkt_t* pkt =
+                   vpx_codec_get_cx_data(&encoder_, &iter)) {
+            if (pkt->kind != VPX_CODEC_CX_FRAME_PKT) continue;
+            if (!pkt->data.frame.sz) continue;
+            const int64_t pts = static_cast<int64_t>(pkt->data.frame.pts);
+            const bool key = (pkt->data.frame.flags & VPX_FRAME_IS_KEY) != 0;
+            if (cb)
+                cb(static_cast<const uint8_t*>(pkt->data.frame.buf),
+                   static_cast<int>(pkt->data.frame.sz), pts, pts,
+                   key ? 1 : 0, user);
+        }
+        return UCODEC_OK;
+    }
+
+    EncConfig cfg_;
+    const CodecDesc* desc_ = nullptr;
+    vpx_codec_ctx_t encoder_{};
+    vpx_codec_enc_cfg_t enccfg_{};
+    unsigned long deadline_ = 0; /* VPX_DL_* */
+    int cpu_used_ = 4;
+    std::string err_;
+};
+
+/* ---------------- decoder ---------------- */
+
+class VpxVp9Decoder final : public IDecoderImpl {
+public:
+    explicit VpxVp9Decoder(const DecConfig& cfg) : cfg_(cfg) {}
+
+    ucodec_status init(std::string* reason) {
+        if (cfg_.codec != "vp9") {
+            err_ = "vpx engine serves vp9 only";
+            if (reason) *reason = err_;
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        vpx_codec_dec_cfg_t deccfg{};
+        deccfg.threads = static_cast<unsigned int>(vpx_threads());
+        if (vpx_codec_dec_init(&decoder_, vpx_codec_vp9_dx(), &deccfg, 0) !=
+            VPX_CODEC_OK) {
+            err_ = "vpx_codec_dec_init failed";
+            if (reason) *reason = err_;
+            return UCODEC_ERR_SW_FAILED;
+        }
+        return UCODEC_OK;
+    }
+
+    ~VpxVp9Decoder() override { vpx_codec_destroy(&decoder_); }
+
+    ucodec_status decode(const uint8_t* data, int size, int64_t pts,
+                         const FrameCb& cb) override {
+        if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
+        if (!cb.ram) return UCODEC_OK;
+        return feed_and_drain(data, static_cast<unsigned int>(size), pts, cb);
+    }
+
+    ucodec_status flush(const FrameCb& cb) override {
+        if (!cb.ram) return UCODEC_OK;
+        /* NULL decode = EOS marker: buffered frames drain below. */
+        return feed_and_drain(nullptr, 0, 0, cb);
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "vpx-vp9"; }
+    const std::string& last_error() const override { return err_; }
+
+private:
+    ucodec_status feed_and_drain(const uint8_t* data, unsigned int size,
+                                 int64_t pts, const FrameCb& cb) {
+        if (vpx_codec_decode(&decoder_, data, size, nullptr, 0) !=
+            VPX_CODEC_OK) {
+            err_ = std::string("vpx_codec_decode: ") +
+                   vpx_codec_error_detail(&decoder_);
+            ULOG_DEBUG("vpx-direct: %s", err_.c_str());
+            return UCODEC_ERR_SW_FAILED;
+        }
+        vpx_codec_iter_t iter = nullptr;
+        while (const vpx_image_t* img =
+                   vpx_codec_get_frame(&decoder_, &iter)) {
+            deliver(img, pts, cb);
+        }
+        return UCODEC_OK;
+    }
+
+    void deliver(const vpx_image_t* img, int64_t pts, const FrameCb& cb) {
+        if (img->fmt != VPX_IMG_FMT_I420) {
+            err_ = "vpx direct: I420 output only (honest refusal)";
+            ULOG_WARN("vpx-direct: %s", err_.c_str());
+            return;
+        }
+        ucodec_frame out{};
+        out.data[0] = img->planes[VPX_PLANE_Y];
+        out.linesize[0] = static_cast<int>(img->stride[VPX_PLANE_Y]);
+        out.data[1] = img->planes[VPX_PLANE_U];
+        out.linesize[1] = static_cast<int>(img->stride[VPX_PLANE_U]);
+        out.data[2] = img->planes[VPX_PLANE_V];
+        out.linesize[2] = static_cast<int>(img->stride[VPX_PLANE_V]);
+        out.format = UCODEC_FMT_YUV420P;
+        out.width = static_cast<int>(img->d_w);
+        out.height = static_cast<int>(img->d_h);
+        out.pts = pts;
+        cb.ram(&out, cb.user);
+    }
+
+    DecConfig cfg_;
+    vpx_codec_ctx_t decoder_{};
+    std::string err_;
+};
+
+} // namespace
+
+std::unique_ptr<IEncoderImpl> create_vpxvp9_encoder(const EncConfig& cfg,
+                                                    std::string* reason) {
+    auto enc = std::make_unique<VpxVp9Encoder>(cfg);
+    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    return enc;
+}
+
+std::unique_ptr<IDecoderImpl> create_vpxvp9_decoder(const DecConfig& cfg,
+                                                    std::string* reason) {
+    auto dec = std::make_unique<VpxVp9Decoder>(cfg);
+    if (dec->init(reason) != UCODEC_OK) return nullptr;
+    return dec;
+}
+
+} // namespace ucodec
