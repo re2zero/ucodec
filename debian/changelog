@@ -1,3 +1,30 @@
+ucodec (0.1.9) unstable; urgency=medium
+
+  * Engine batch E4 lands (docs/DESIGN-ENGINES.md section 5.9): the va
+    chain slot dispatches h264 encode to the direct VAAPI encoder
+    (src/hw/va/va_enc_h264.cpp) - vaCreateConfig/Context, NV12 sysmem
+    upload via vaCreateImage/vaPutImage, CAVLC bit-writer for
+    SPS/PPS/slice headers, packed-header + sequence/picture/slice
+    parameter buffer submission, coded-buffer read-back; hevc keeps the
+    wrapper until its direct encoder lands. Decode-lossless gate green
+    on iHD 24.2.2 (both session shapes + 1080p, ffmpeg CLI independent
+    decoder).
+  * Root cause of the E4 blocker was twofold: zeroed pic_fields (the
+    driver configures its entropy engine / transform / frame-type bits
+    from the picture params, not from the packed headers) and a PPS
+    field-order bug (second_chroma_qp_index_offset written before the
+    deblocking block instead of after transform_8x8/scaling, shifting
+    every following field in the decoder's reading).
+  * Collateral fixes: frame-rate misc convention (den<<16)|num,
+    explicit INVALID on all 16 reference picture entries, SETTABLE
+    flags on surface attrs, context render targets nrt=0, POC type-2
+    normalization (2x frame_num).
+  * Version pacing: engine batches grow by patch releases
+    (DESIGN section 3.10); minor/1.0.0 reserved for milestone
+    decisions.
+
+ -- re2zero <yangwu@uniontech.com>  Sun, 22 Nov 2026 10:00:32 +0800
+
 ucodec (0.1.8) unstable; urgency=medium
 
   * Engine batch E3 (docs/DESIGN-ENGINES.md): the libavcodec bsf relay

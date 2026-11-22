@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.8
+    VERSION 0.1.9
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -53,6 +53,7 @@ endif()
 # encoder.cpp / decoder.cpp stay identical across build configurations.
 add_library(ucodec SHARED
     src/common/codec_table.cpp
+    src/hw/va/va_enc_h264.cpp
     src/common/format.cpp
     src/common/log.cpp
     src/common/handle_registry.cpp

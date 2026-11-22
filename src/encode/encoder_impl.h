@@ -70,6 +70,11 @@ std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig& cfg,
  * never a chain slot (DESIGN-ENGINES.md decision 1.2). */
 std::unique_ptr<IEncoderImpl> create_ffnvenc_encoder(const EncConfig& cfg,
                                                      std::string* reason);
+/* E4 direct engine (src/hw/va/va_enc_h264.cpp): the "va" slot for
+ * h264 (hevc keeps the wrapper until E4b; the adapter dispatches). */
+std::unique_ptr<IEncoderImpl> create_vah264_encoder(const EncConfig& cfg,
+                                                    const char* render_node,
+                                                    std::string* reason);
 /* E2 direct engines (src/sw/): the "x264"/"x265"/"vpx-vp9" chain
  * slots. Defined only when UCODEC_WITH_SWDIRECT; the chain slots
  * otherwise transparently keep the wrapper below. */

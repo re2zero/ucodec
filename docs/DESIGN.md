@@ -326,6 +326,11 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   package config；SOVERSION 随主版本）。**S9 开源收口定版 0.1.0**
   （debhelper 标准打包路径新增；SONAME/包名随主版本变为
   libucodec.so.0 / libucodec0——0.x 段 API 未稳，包名跟 SONAME 走）。
+- **版本增长节拍（会话 13 起，用户拍板）**：批次推进一律走**修订号
+  （patch）增长**（0.1.1 → 0.1.2 → …），次版本（minor）只在里程碑
+  收口时递增；**1.0.0 是刻意决策保留位**（SONAME libucodec.so.1 /
+  包名 libucodec1 随主版本翻转——0.x 期间 API 未稳声明不变，见
+  §3.10 定版记录），不得被批次惯性带上去。
 
 ## 3.11 描述符表与 probe 矩阵化（多格式兼容第一步，已定）
 

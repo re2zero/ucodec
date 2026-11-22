@@ -6,6 +6,8 @@
  * slots, ids, gates and reason strings stay. */
 #include "engine_registry.h"
 
+#include "../common/uc_log.h"
+
 #include <cstring>
 
 namespace ucodec {
@@ -62,14 +64,25 @@ EngineVerdict gate_cuvid_dec(const ProbeDetail& p,
     return {EngineGate::Skip, ""};
 }
 
-/* ---- create adapters (E1: direct nv engines own the chain slots; the
- * va row still rides the libav wrapper until E4/E5) ------------------ */
+/* ---- create adapters (E1: direct nv engines own the chain slots;
+ * E4: the va row rides the direct h264 encoder, hevc keeps the
+ * wrapper) ----------------------------------------------------------- */
 
 std::unique_ptr<IEncoderImpl> va_enc_create(const char* id,
                                             const EncConfig& cfg,
                                             const ProbeDetail& probe,
                                             std::string* reason) {
     (void)id; /* the impl is the va engine: fixed identity */
+    /* E4 landed (DESIGN-ENGINES section 5.9): h264 rides the direct
+     * va encoder; the hevc leg keeps the wrapper until its direct
+     * encoder lands. A failed direct init falls through to the
+     * wrapper before the chain moves past the va slot. */
+    if (cfg.codec == "h264") {
+        if (auto direct = create_vah264_encoder(cfg, probe.pub.render_node,
+                                                reason))
+            return direct;
+        *reason += "; va-direct init failed, wrapper retried";
+    }
     return create_vaapi_encoder(cfg, probe.pub.render_node, reason);
 }
 

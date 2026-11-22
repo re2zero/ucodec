@@ -133,13 +133,17 @@ E1/E2/E4/E5 原位换底层、id 与链不动。
 | **E1** | NVENC/NVDEC 直调 + `nv_dl` dlopen 桩 | ~2.4k | **nvenc_crossval 达成**：LL/录制（bf=3）码流**逐位一致**、cuvid 解码**逐像素一致**+pts 序列一致（同机同驱动，对照=ff-nvenc/ff-cuvid）；26+1skip/27+1skip 三树 + r600 27/27 |
 | **E2** | SW 直链：x264/x265/vpx/dav1d | ~1k | 同上逐位；deb Depends 换链入批 |
 | **E3** | `parse/`（annexb+extradata）+ `va_drmio`：bsf 中继与 dmabuf 出入脱离 libavutil | ~2k | **PktsBsfx 双 codec 码流逐位一致**（vs libavcodec bsf 同输入）；B2 语义单测原样绿；r600 真机 dmabuf 全腿（导出/EGL 采样/导入编码回路）28/28 |
-| **E4** | VAAPI 编码直调：SPS/PPS 头写入器 + 参数缓冲 + RC；iHD bf=0（§3.10）平移为引擎参数 | ~3k | 逐位对比 + r600/iHD 双机矩阵 |
+| **E4** | VAAPI 编码直调：SPS/PPS 头写入器 + 参数缓冲 + RC；iHD bf=0（§3.10）平移为引擎参数 | ~3k | **已落地（§5.9，会话 13）**：解码回环无损 + probe 双向 + r600/iHD 双机矩阵 |
 | **E5** | VAAPI 解码直调（VLD host 层：解析/DPB/slice 参） | ~6-8k | conformance 向量集先行独立门禁 |
 | **E6** | 跨平台缝：per-OS 帧形态扩展头（仿 `ucodec_egl.h` 模式）+ d3d11/mft/vt 引擎行 | +4-7k | 各 OS 硬件矩阵；`parse/` 复用是 Windows 腿便宜的前提 |
 
 E0-E5 合计 ~14.5-17.5k 行。每批：三构建门禁（默认 / NVENC+Werror /
 ASan）+ 双节点 probe 矩阵 + 直调/FFmpeg 双路径并存交叉验证——
 **码流级可逐位对比是双路径并存的红利**，验证强度高于单路径。
+
+**版本节拍（会话 13 起，DESIGN §3.10）**：E4b/E5/E6 起批次一律
+patch 增长（0.9.x），次版本号与 1.0.0 只在里程碑收口的刻意决策时
+递增（1.0.0 = SONAME/包名翻转保留位）。
 
 ## 5.5 E1 实证记录（2026-11-21，P600 + 580.173.02 + SDK 12.1 头）
 
@@ -240,6 +244,99 @@ b_quant_factor/refs/keyint_min 实测打印）——wrapper 内的全部条件
 - **旧驱动形态**：r600 导出 = 2 层 R8+GR88 单 object 线性
   （mod=0），vaExportSurfaceHandle 与 libavutil map_to_drm 的
   descriptor 逐字段一致（§3.7 记录的形状）。
+
+## 5.8 E4 部分完成记录（2026-11-22，iHD 24.2.2 + r600 矩阵）
+
+**已落地并验证**：
+- `src/hw/va/va_enc_h264.cpp` + `bitwriter.h`：完整会话生命周期
+  （vaGetDisplayDRM → vaCreateConfig（**RC 查询回填的是支持掩码，
+  config 须选单一模式**，组合掩码被 iHD 拒）→ surface 双池 →
+  vaCreateContext）→ NV12 上传（**libva 2.22 无 vaMapImage，经
+  image.buf 走通用 vaMapBuffer + vaPutImage**）→ 每帧提交（**缓冲序
+  = seq → misc → picture → packed 头 → slice param（FFmpeg 形态；
+  picture 参数先行建立编码上下文**））→ vaSyncBuffer（coded buffer
+  完成语义，优于 vaSyncSurface(input)）→ VACodedBufferSegment 链
+  读回（**`next` 是 void\* 需逐段转型**）。
+- **CAVLC bit writer**（u/ue/se/rbsp_trailing/EP 插入）：SPS/PPS/
+  slice header 语法经 FFmpeg trace_headers（CBS）逐位验证**全部
+  正确**。
+- **已排除的陷阱清单**（全部实证）：①`nvEncUnlockBitstream` 类比
+  ——VA 侧 Unlock 系列参数各异；②preset 取用必须 Ex 变体；③RC
+  掩码回填；④**NAL 头位宽 = 1+2+5**（ref_idc 2 位不是 3 位——
+  首版按 3/3/2 切分被 BAD_BITSTREAM 拒）；⑤**se(0) 映射**：spec
+  9.1 v=0 → 0（首版 `2|v|-1` 在 v=0 时 uint 下溢写超长码）；
+  ⑥**High profile PPS 必有 second_chroma_qp_index_offset**
+  （缺位 = CBS 解析失败 → pic_init_qp 垃圾 → 全流 QP 错）；
+  ⑦packed header 数据含起始码 + EP 字节（has_emulation_bytes=1）；
+  ⑧**缓冲渲染序** = seq → misc → picture → packed（picture 先行）。
+
+**卡点**：驱动产出的 CABAC slice data 与 packed slice header 的
+**数据约定**——头语法（CBS 验证）与 vslice 参数（与 wrapper trace
+逐字段对齐）均正确，slice data 解码仍错位（非法 intra 模式）。
+已做形态矩阵：POC2/POC0、pic_fields 设/不设、deblock 1/0、
+direct_spatial、reference_pic_flag 1/2——均未消解。**需要驱动侧
+证据**（media-driver 的 slice data 布局要求）或抓取驱动 trace 对比
+成功会话的逐字节差异。
+
+**E4b 入口**：flip 一行 dispatch（engine_registry 的 va_enc_create）
++ 上表形态矩阵续查。全部基础设施就绪。（→ 会话 13 攻坚落地，见 §5.9）
+
+## 5.9 E4b 攻坚记录（2026-11-22，E4 落地：iHD 24.2.2/CML 解码回环无损）
+
+会话 12 的"数据约定错位"在会话 13 攻破。**根因 = 两个 bug 叠加**，
+单修任何一个都不解除症状（这正是上一会话形态矩阵无法消解的原因）：
+
+- **bug ①（驱动状态位，会话 13 前半修）**：`vpic.pic_fields` 整体
+  留零。libva 头注释与 DDI 实源（media_ddi_encode_avc.cpp
+  ParsePicParams）证实 iHD 从 pic_fields.bits 配置**熵引擎
+  （entropy_coding_mode_flag）、残差变换（transform_8x8）、帧型
+  （idr_pic_flag/reference_pic_flag）与 frame_num**——不解析
+  packed 头。修复 = 从 packed PPS 语义逐位拷贝（wrapper
+  init_sequence_params 同形）+ 每帧 idr/reference/frame_num。实证：
+  输出从 86KB/30 帧（CAVLC/4x4 体量）变 229KB（CABAC/8x8 体量），
+  解码错误串从 "intra4x4 mode"（CAVLC 路径）变 "intra mode"（CABAC
+  路径）——驱动确实消费了这些位。
+- **bug ②（根因，PPS 字段序）**：`second_chroma_qp_index_offset`
+  写在了 deblocking/constrained/redundant **之前**；spec 7.3.2.2 的
+  位置在 more_rbsp 段末尾（transform_8x8、scaling 之后）。错位使
+  解码器把我们的 PPS 尾部读成 `transform_8x8=0、scaling_matrix=1`，
+  而驱动按 pic_fields 8x8=1 编码 **I_8x8 mb_type**——解码器视其为
+  非法 → "illegal intra mode" 于首 MB。**splice 实验定案**：我们的
+  slice data 在 wrapper 的 SPS/PPS/头下完美解码（0 错），wrapper 的
+  数据在我们的头下失败——数据合法、声明错位。§5.8 的"CBS 语法验证
+  通过"是**假阴性**：错位后每个字段恰好落在合法值域（deblock 读到
+  second_chroma 的 se(0)、scaling 读到 8x8 位等）。
+- **连锁修复（同批，全部实源/实证驱动）**：misc FrameRate 约定 =
+  `(den<<16)|num`（iHD DDI 按 low16×100/high12 解算帧率；原
+  `fps*1000` 被解读为 30000fps）；ReferenceFrames 全 16 项显式
+  INVALID（零初始化的 picture_id=0 是活 surface，会注册成幽灵
+  DPB 引用）；surface attrs 补 `VA_SURFACE_ATTRIB_SETTABLE`（E3
+  §5.7 同坑复发，flags=0 时驱动忽略 PixFmt/UsageHint）；context
+  渲染目标 nrt=0（wrapper 形态，recon 经 picture params 注册）；
+  POC 归范 = 2×frame_num（type-2 规范推导，wrapper 同形）；
+  vslice.pic_order_cnt_lsb 同步（POC type 2 下无语法意义，取
+  wrapper 等效值）。
+
+**黑盒排除矩阵**（全部实测不影响错误形态，下会话勿重做）：
+wrapper 形态提交（misc/seq/SPS+PPS 每会话一次）；RC 三态（VBR/
+AVBR——wrapper 实际创建的是 AVBR 0x800/CQP）；HRD 有无；上传后
+vaSyncSurface；probe 污染（绕过 discovery 的最小进程仍错）；内容
+（ffmpeg testsrc 原始 YUV 喂直调仍错）；MP4 复用（annexb 直解仍
+错）；slice data 移位 0-4 字节扫描；熵模式对照（PPS+pic_fields 同
+切 CAVLC）。另：发行版 libva 2.22 **trace 设施编译被禁**
+（LIBVA_TRACE 无文件产出），取证走自建 LD_PRELOAD interposer。
+
+**取证工具（一次性，不入库）**：LD_PRELOAD 版
+`vaRenderPicture` interposer（缓冲原文 + 会话/上传/同步调用 +
+coded segment size/status dump）、按 `va_enc_h264.h` 布局的逐字段
+解码器、NAL/slice header 解析器、绕过 probe 的最小直调进程、
+头/数据交换与移位判决脚本。复现结论已固化在本文档，脚本随会话
+清理。
+
+**门禁结果（2026-11-22，iHD 24.2.2/CML）**：公共 API 双形状
+（LL 320p30、录制 1080p30@110fps）ffmpeg CLI 独立解码 **0 错误**；
+五腿矩阵与三构建门禁见会话验证记录。hevc 编码腿保持 wrapper
+（§5.8 已注）。
 
 ## 6. 风险与验证要点
 

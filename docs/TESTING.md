@@ -88,8 +88,8 @@ NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 
 ```bash
 cd build && cpack
-dpkg-deb -c libucodec0_*.deb     # so.0.1.8 + so.0 + ucodec-probe
-dpkg-deb -c libucodec-egl0_*.deb # libucodec-egl.so.0.1.8 + so.0
+dpkg-deb -c libucodec0_*.deb     # so.0.1.9 + so.0 + ucodec-probe
+dpkg-deb -c libucodec-egl0_*.deb # libucodec-egl.so.0.1.9 + so.0
 dpkg-deb -c libucodec-dev_*.deb  # ucodec.h + ucodec_egl.h + so 链接
                                    # + lib/cmake/ucodec/ 三件套（S7）
 dpkg -i libucodec0_*.deb libucodec-egl0_*.deb libucodec-dev_*.deb  # 需 root
@@ -102,5 +102,5 @@ staged install + `find_package(ucodec)` 消费者全闭环（含 ASan 树）。
 
 NVENC 构建出包：`cd build-nvenc && cpack`——依赖同默认构建
 （nvenc/cuvid 由 libavcodec dlopen 驱动库，无额外 NEEDED）。S7 起版本
-带 `+nvenc` 后缀（如 `0.1.8+nvenc`）：默认与 NVENC 两套 deb 可同目录
-共存不混淆，dpkg 升级序 `0.1.5 < 0.1.8+nvenc`（DESIGN §3.10）。
+带 `+nvenc` 后缀（如 `0.1.9+nvenc`）：默认与 NVENC 两套 deb 可同目录
+共存不混淆，dpkg 升级序 `0.1.5 < 0.1.9+nvenc`（DESIGN §3.10）。
