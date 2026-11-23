@@ -47,7 +47,7 @@ NVENC/NVDEC 试探与 VAAPI 链独立探测（NVIDIA 机器常无 VAAPI 驱动
 试探位由直调引擎的真实试编/试解产生（无 libavcodec get_format
 中间层），生产 VAAPI 会话与试探走同一条直调路径；无直调引擎的
 形状（VAAPI VP9/AV1 编码、VAAPI AV1 解码）如实报 0，链自动落到
-NVENC / 软件。
+NVENC / 软件。缺口与解锁硬件条件见 `TECH-DEBT.md`。
 
 命令行等价物：`ucodec-probe`（JSON 输出，`"codecs"` 数组即矩阵）。
 

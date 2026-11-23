@@ -508,7 +508,8 @@ stub 短路）；`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`（S3 门禁）、
   H.264 编码修正（IDR frame_num=0、参考表重建、CABAC 对齐的 packed
   slice header）、VP9/AV1 软编、H.264/HEVC 软解。
 - **能力诚实收缩**：VAAPI VP9/AV1 编码与 VAAPI AV1 解码无直调引擎，
-  能力位如实 0，链落 NVENC/软件；不保留任何 libav 兜底。
+  能力位如实 0，链落 NVENC/软件；不保留任何 libav 兜底。三条形状
+  作为硬件门槛技术债登记在 `TECH-DEBT.md`（TD-01/02/03）。
 - **已知第三方限制**：libde265 1.0.16 在部分 B 帧时域 MVP 路径读取
   未初始化堆；进程内初始化过 libva 后可能让个别非参考 B 帧重建漂移
   （独立进程正确；直调 VAAPI 不受影响）。交叉验证的软件参考路径用

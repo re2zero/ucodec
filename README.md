@@ -51,7 +51,8 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
 - Capabilities are claimed only where a direct engine exists. VA-API VP9 /
   AV1 encode and VA-API AV1 decode are not offered (no direct engine); the
   chain falls through to NVENC / software and the probe reports the
-  capability as 0.
+  capability as 0. Missing shapes and their hardware unlock conditions are
+  tracked in [docs/TECH-DEBT.md](docs/TECH-DEBT.md).
 - libva / libdrm / EGL / GLESv2: runtime dynamic linking; nothing leaks
   into the public headers
 - NVENC/NVDEC: optional build (`-DUCODEC_ENABLE_NVENC=ON`), drivers
@@ -111,5 +112,6 @@ rename at a SONAME bump (`control`, `*.install`, changelog).
 
 - [DESIGN](docs/DESIGN.md) — settled design decisions
 - [DESIGN-ENGINES](docs/DESIGN-ENGINES.md) — direct engine contract
+- [TECH-DEBT](docs/TECH-DEBT.md) — hardware-gated capability debt
 - [API](docs/API.md) — public API semantics
 - [TESTING](docs/TESTING.md) — test matrix & gates

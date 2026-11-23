@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct NVENC engine (E1, DESIGN-ENGINES.md section 5): nvEncodeAPI
  * called through the driver-shipped libnvidia-encode, CUDA context
- * dlopen'd from libcuda. Fills the "nvenc" chain slot; the libavcodec
- * wrapper remains as the ff-nvenc comparison engine (decision 1.2),
- * cross-validated bit-exact against this file's output by the
- * nvenc_crossval tests.
+ * dlopen'd from libcuda. Fills the "nvenc" chain slot; validated by the
+ * NVENC -> NVDEC round-trip and pts-order tests in test_nvenc.cpp. The
+ * libavcodec wrapper (and its bit-exact comparison) was removed in
+ * 0.3.0.
  *
  * Pipeline model = the libavcodec wrapper's proven sync-mode shape
  * (source-verified against FFmpeg n6.1 nvenc.c): EncodePicture submits

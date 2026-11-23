@@ -13,8 +13,8 @@
  * its content undefined. We alias the missing picture's surface to the
  * previous reference instead: visually a repeat of the last decoded
  * frame, zero GPU work, and the lossy-link frame counts stay aligned.
- * Deviation from the wrapper documented in DESIGN-ENGINES section
- * 5.10. */
+ * Deviation from the historical wrapper documented in DESIGN-ENGINES
+ * section 5.10. */
 #ifndef UCODEC_SRC_PARSE_H264_DPB_H
 #define UCODEC_SRC_PARSE_H264_DPB_H
 

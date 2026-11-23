@@ -163,8 +163,8 @@ struct Vp9Subframe {
  * subframes; anything else is ONE frame spanning the whole buffer -
  * VP9 frames are not self-delimiting in-band (the last tile's size is
  * never signaled, it runs to the buffer end), which is exactly why
- * the superframe index and the container framing exist. The wrapper
- * decodes one frame per packet the same way; trailing bytes of a raw
+ * the superframe index and the container framing exist. The historical
+ * wrapper decoded one frame per packet the same way; trailing bytes of a raw
  * concatenation are simply never consumed by the tile decoder.
  * Returns the number of frames (always >= 1 for non-empty input,
  * 0 only for the malformed-index case the bsf rejects with EINVAL). */

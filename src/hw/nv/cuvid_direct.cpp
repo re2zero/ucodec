@@ -6,9 +6,9 @@
  * reference handling - the host only plumbs callbacks, exactly the
  * "RAM 统一底座" contract: mapped frames are downloaded to system
  * memory and delivered as views valid until the next decode call.
- * Fills the "cuvid" chain slot; the libavcodec wrapper stays as the
- * ff-cuvid comparison engine (decision 1.2), cross-validated
- * pixel-exact against this file by the cuvid_crossval tests.
+ * Fills the "cuvid" chain slot; cross-validated pixel-exact against the
+ * direct software references (de265 / vpx-vp9) by the nvenc_crossval
+ * tests. The libavcodec wrapper was removed in 0.3.0.
  *
  * Output formats (E5d completion): 8-bit NV12 and 10-bit P010 (the
  * driver's P016 surface carries the same 10-bit-in-high-bits layout as

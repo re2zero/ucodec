@@ -48,6 +48,7 @@ Linux 硬件优先、软件自动回退的 **H.264/HEVC/VP9/AV1 编解码公共�
   库直接链接上述编解码库；仅 libva / libdrm / EGL / GLESv2 不进公共头。
 - 能力位只声明有直调引擎的形状：VA-API VP9 / AV1 编码与 VA-API AV1
   解码不提供（无直调引擎），链自动落到 NVENC / 软件，probe 如实报 0。
+  缺口与解锁硬件条件登记在 [docs/TECH-DEBT.md](docs/TECH-DEBT.md)。
 - libva / libdrm / EGL / GLESv2：运行时动态链接，公共头零泄漏
 - NVENC/NVDEC：可选构建（`-DUCODEC_ENABLE_NVENC=ON`），驱动
   运行时 dlopen——deb 无硬依赖，无驱动机器诚实拒绝回退
@@ -103,5 +104,6 @@ binary 包名跟 SONAME 主版本走——`libucodec0` 里的 `0` 就是库主�
 
 - [DESIGN](docs/DESIGN.md) — 已定设计决策
 - [DESIGN-ENGINES](docs/DESIGN-ENGINES.md) — 直调引擎契约
+- [TECH-DEBT](docs/TECH-DEBT.md) — 硬件门槛能力债
 - [API](docs/API.md) — 公共 API 语义
 - [TESTING](docs/TESTING.md) — 测试矩阵与门禁

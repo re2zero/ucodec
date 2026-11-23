@@ -4,8 +4,8 @@
  * depth and the surface -> RAM download used by the direct decoders.
  * The 8-bit face is NV12 (1 byte/sample, interleaved UV); the 10-bit
  * face is P010 (2 bytes/sample, 10 bits in the high bits, interleaved
- * UV) - the two shapes FFmpeg's hwcontext delivers, so the wrapper and
- * the direct engines report identical layouts.
+ * UV) - the two shapes the removed FFmpeg hwcontext delivered, kept so
+ * the public frames match the historical wrapper's layouts.
  *
  * Surface attributes: the driver picks the exact tiling from the
  * (rt_format, fourcc) pair; VA_RT_FORMAT_YUV420_10 + VA_FOURCC_P010 is

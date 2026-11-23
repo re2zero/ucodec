@@ -17,7 +17,8 @@ add_executable(uc-test-perf test_perf_encode.cpp)
 
 # E5a: the VLD host layer gate (machine-independent parse/DPB tests +
 # x264 corpus + staged conformance vectors) and the direct va decoder
-# crossval (va slot vs ff-h264 software decode, pixel-exact).
+# crossval (va slot vs openh264 / de265 / vpx-vp9 software decode,
+# pixel-exact).
 set(UCODEC_TEST_CORPUS_INCLUDES
     ${X264_INCLUDE_DIR} ${X265_INCLUDE_DIR} ${VPX_INCLUDE_DIR})
 set(UCODEC_TEST_CORPUS_LIBS

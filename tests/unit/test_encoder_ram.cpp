@@ -116,9 +116,9 @@ TEST(EncoderRam, HevcRoundTrip) {
     ucodec_encoder_destroy(e);
 }
 
-/* VP9/AV1 rows ship SW encoders that not every libavcodec build carries
- * (libvpx / SVT-AV1 are external libraries). Where the encoder is
- * absent, create fails honestly with SW_FAILED - SKIP, never pretend. */
+/* VP9/AV1 rows bind libvpx / SVT-AV1 directly (no libavcodec). If create
+ * fails at runtime (e.g. the shared library is unavailable), the test
+ * SKIPs on SW_FAILED - never pretend the row works. */
 static void ModernSwRoundTrip(const char* codec, int frames) {
     ucodec_enc_config c{};
     c.codec = codec;

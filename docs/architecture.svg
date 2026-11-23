@@ -7,7 +7,7 @@
 
   <rect x="0" y="0" width="980" height="880" fill="#ffffff"/>
   <text x="24" y="30" font-size="16" font-weight="600" fill="#1f2328">ucodec — architecture</text>
-  <text x="24" y="50" font-size="12" fill="#57606a">hardware-first H.264/HEVC codec library · fallback chain VA-API → NVENC → SW, every hop recorded</text>
+  <text x="24" y="50" font-size="12" fill="#57606a">hardware-first H.264/HEVC/VP9/AV1 codec library · direct engines, fallback chain VA-API → NVENC → SW, every hop recorded</text>
 
   <!-- band 1: applications -->
   <rect x="20" y="66" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
@@ -28,7 +28,7 @@
   </g>
 
   <line x1="490" y1="158" x2="490" y2="186" stroke="#6e7781" stroke-width="1.4" marker-end="url(#arr)"/>
-  <text x="504" y="176" font-size="11" fill="#57606a">link the C API — self-contained headers, zero FFmpeg header exposure</text>
+  <text x="504" y="176" font-size="11" fill="#57606a">link the C API — self-contained headers, zero codec-library header exposure</text>
 
   <!-- band 2: public C API -->
   <rect x="20" y="188" width="940" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
@@ -75,10 +75,10 @@
   <g>
     <rect x="32" y="460" width="222" height="48" rx="7" fill="#f3e8ff" stroke="#a371f7"/>
     <text x="44" y="480" font-size="12" font-weight="500" fill="#1f2328">SW path</text>
-    <text x="44" y="498" font-size="11" fill="#57606a">x264 / x265 / native decode</text>
+    <text x="44" y="498" font-size="11" fill="#57606a">upstream codecs, linked directly</text>
     <rect x="266" y="460" width="222" height="48" rx="7" fill="#f3e8ff" stroke="#a371f7"/>
     <text x="278" y="480" font-size="12" font-weight="500" fill="#1f2328">VAAPI path</text>
-    <text x="278" y="498" font-size="11" fill="#57606a">hwupload/download · DRM_PRIME map</text>
+    <text x="278" y="498" font-size="11" fill="#57606a">vaCreateImage upload · DRM_PRIME map</text>
     <rect x="500" y="460" width="222" height="48" rx="7" fill="#f3e8ff" stroke="#a371f7"/>
     <text x="512" y="480" font-size="12" font-weight="500" fill="#1f2328">NVENC / NVDEC path</text>
     <text x="512" y="498" font-size="11" fill="#57606a">optional build · runtime dlopen</text>
@@ -95,8 +95,8 @@
   <text x="32" y="574" font-size="10.5" letter-spacing="0.6" fill="#57606a">EXTERNAL LIBRARIES (unpinned)</text>
   <g>
     <rect x="32" y="582" width="222" height="48" rx="7" fill="#fff1e5" stroke="#fb8c28"/>
-    <text x="44" y="602" font-size="12" font-weight="500" fill="#1f2328">libavcodec · libavutil</text>
-    <text x="44" y="620" font-size="11" fill="#57606a">FFmpeg (version-unpinned)</text>
+    <text x="44" y="602" font-size="12" font-weight="500" fill="#1f2328">libx264/x265 · libvpx · dav1d</text>
+    <text x="44" y="620" font-size="11" fill="#57606a">openh264 · de265 · SVT-AV1</text>
     <rect x="266" y="582" width="222" height="48" rx="7" fill="#fff1e5" stroke="#fb8c28"/>
     <text x="278" y="602" font-size="12" font-weight="500" fill="#1f2328">libva · libva-drm</text>
     <text x="278" y="620" font-size="11" fill="#57606a">VA-API access</text>
