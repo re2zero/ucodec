@@ -966,9 +966,8 @@ libavformat 从构建、NEEDED、公共头、测试、示例、脚本中删除�
   `runtime`，删除独立 copyright/文档目录；CPack 组件只剩
   `runtime;dev`；debhelper 删除 `libucodec-egl0.install`，
   `libucodec0.install` 收编 EGL 的 `.so.0*`；`libucodec-dev` 只依赖
-  `libucodec0`。升级路径：`libucodec0` 声明
-  `Replaces/Breaks: libucodec-egl0 (<< 0.3.1)`，从 0.3.0 升级时接管
-  文件并淘汰旧包。
+  `libucodec0`。0.3.0 尚未发布，不保留 `libucodec-egl0` 的
+  Replaces/Breaks 过渡元数据。
 - **不变**：SONAME、ABI、公共头、`find_package` 导入目标
   （`ucodec::ucodec` / `ucodec::ucodec-egl`）与库间链接关系。
 - **门禁**：CPack 默认/`+nvenc` 各出两包；runtime 包内容含两个

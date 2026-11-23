@@ -7,9 +7,7 @@ ucodec (0.3.1) unstable; urgency=medium
     The EGL helper remains a separate .so so the core library does not
     link EGL/GLESv2; installing libucodec0 does now pull those runtime
     dependencies. CPack and the debhelper recipe produce two debs
-    (runtime + dev) from the same payload. libucodec0 declares
-    Replaces/Breaks on libucodec-egl0 (<< 0.3.1) so upgrades from
-    0.3.0 take over the EGL files and retire the old package cleanly.
+    (runtime + dev) from the same payload.
 
  -- ucodec maintainers <ucodec@localhost>  Mon, 24 Nov 2026 08:30:00 +0800
 

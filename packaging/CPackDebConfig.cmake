@@ -34,10 +34,6 @@ set(CPACK_COMPONENTS_ALL runtime dev)
 set(CPACK_DEBIAN_RUNTIME_PACKAGE_NAME "libucodec${_soname_major}")
 set(CPACK_DEBIAN_RUNTIME_PACKAGE_SECTION "libs")
 set(CPACK_DEBIAN_RUNTIME_PACKAGE_PRIORITY "optional")
-# 0.3.0 shipped the EGL helper as libucodec-egl0; the merged runtime
-# package takes over its files and retires the old package on upgrade.
-set(CPACK_DEBIAN_RUNTIME_PACKAGE_REPLACES "libucodec-egl${_soname_major} (<< 0.3.1)")
-set(CPACK_DEBIAN_RUNTIME_PACKAGE_BREAKS "libucodec-egl${_soname_major} (<< 0.3.1)")
 # dpkg-shlibdeps computes Depends: libva2, libdrm2, libx264*, libx265*,
 # libvpx*, libdav1d*, libde265*, libopenh264*, libSvtAv1Enc*, libegl1,
 # libgles2, libc6 ... (the EGL helper .so rides in this package too).
