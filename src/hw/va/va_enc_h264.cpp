@@ -31,6 +31,7 @@
 
 #include <va/va.h>
 #include <va/va_drm.h>
+#include <va/va_drmcommon.h>
 #include <va/va_enc_h264.h>
 
 #include <cstring>
@@ -368,6 +369,106 @@ public:
         if (upload_frame(frame, input) != UCODEC_OK)
             return UCODEC_ERR_HW_FAILED;
         return submit_and_collect(frame->pts, input, cb, user);
+    }
+
+    /* S4 zero-copy input (E5a parity with the wrapper): the dmabuf is
+     * imported as a VA surface through the E3 prime2/legacy shapes and
+     * fed into the pipeline directly - no upload, no download. */
+    ucodec_status encode_dmabuf(const ucodec_dmabuf_frame* in, PacketCb cb,
+                                void* user) override {
+        if (!in) return UCODEC_ERR_INVALID_ARG;
+        /* S4 contract: single-object NV12 2-plane only; structurally
+         * wrong descriptors refuse before any driver call. */
+        if (in->drm_format != 0x3231564e /* DRM_FORMAT_NV12 */ ||
+            in->plane_count != 2)
+            return UCODEC_ERR_UNSUPPORTED;
+        if (in->fd[0] < 0 || in->fd[1] < 0)
+            return UCODEC_ERR_INVALID_ARG;
+        if (in->fd[0] != in->fd[1])
+            return UCODEC_ERR_UNSUPPORTED;
+        if (in->stride[0] == 0 || in->stride[1] == 0 || in->width <= 0 ||
+            in->height <= 0 || in->width % 2 || in->height % 2)
+            return UCODEC_ERR_INVALID_ARG;
+        if (in->width != cfg_.width || in->height != cfg_.height) {
+            err_ = "frame size does not match encoder config";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (cfg_.width % 2 || cfg_.height % 2) {
+            err_ = "va encoder requires even dimensions (nv12)";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+
+        /* Import: prime2 first (per-object modifiers live in the
+         * VADRMPRIMESurfaceDescriptor form), legacy linear fallback -
+         * the E3 va_drmio shapes (SETTABLE attrs are load-bearing). */
+        VASurfaceAttrib attrs[3]{};
+        for (int i = 0; i < 3; ++i) attrs[i].flags = VA_SURFACE_ATTRIB_SETTABLE;
+        attrs[0].type = VASurfaceAttribPixelFormat;
+        attrs[0].value.type = VAGenericValueTypeInteger;
+        attrs[0].value.value.i = VA_FOURCC_NV12;
+        attrs[1].type = VASurfaceAttribMemoryType;
+        attrs[1].value.type = VAGenericValueTypeInteger;
+        attrs[2].type = VASurfaceAttribExternalBufferDescriptor;
+        attrs[2].value.type = VAGenericValueTypePointer;
+
+        VASurfaceID surface = VA_INVALID_SURFACE;
+        VAStatus st = VA_STATUS_SUCCESS;
+        if (in->modifier != 0) { /* DRM_FORMAT_MOD_INVALID = (1ULL<<56)-1
+                                    handled by the legacy path below */
+            VADRMPRIMESurfaceDescriptor prime{};
+            prime.fourcc = VA_FOURCC_NV12;
+            prime.width = static_cast<uint32_t>(in->width);
+            prime.height = static_cast<uint32_t>(in->height);
+            prime.num_objects = 1;
+            prime.objects[0].fd = in->fd[0];
+            prime.objects[0].size = static_cast<uint32_t>(
+                in->offset[1] + in->stride[1] * (in->height / 2));
+            prime.objects[0].drm_format_modifier = in->modifier;
+            prime.num_layers = 1;
+            prime.layers[0].drm_format = 0x3231564e;
+            prime.layers[0].num_planes = 2;
+            prime.layers[0].object_index[0] = 0;
+            prime.layers[0].object_index[1] = 0;
+            prime.layers[0].offset[0] = in->offset[0];
+            prime.layers[0].offset[1] = in->offset[1];
+            prime.layers[0].pitch[0] = in->stride[0];
+            prime.layers[0].pitch[1] = in->stride[1];
+            attrs[1].value.value.i = static_cast<int>(
+                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2);
+            attrs[2].value.value.p = &prime;
+            st = vaCreateSurfaces(dpy_, VA_RT_FORMAT_YUV420, in->width,
+                                  in->height, &surface, 1, attrs, 3);
+        }
+        if (st != VA_STATUS_SUCCESS) {
+            const uintptr_t fd_up = static_cast<uintptr_t>(in->fd[0]);
+            VASurfaceAttribExternalBuffers ext{};
+            ext.pixel_format = VA_FOURCC_NV12;
+            ext.width = static_cast<uint32_t>(in->width);
+            ext.height = static_cast<uint32_t>(in->height);
+            ext.num_planes = 2;
+            ext.pitches[0] = in->stride[0];
+            ext.pitches[1] = in->stride[1];
+            ext.offsets[0] = in->offset[0];
+            ext.offsets[1] = in->offset[1];
+            ext.buffers = const_cast<uintptr_t*>(&fd_up);
+            ext.num_buffers = 1;
+            ext.data_size = static_cast<uint32_t>(
+                in->offset[1] + in->stride[1] * (in->height / 2));
+            attrs[1].value.value.i = static_cast<int>(
+                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME);
+            attrs[2].value.value.p = &ext;
+            st = vaCreateSurfaces(dpy_, VA_RT_FORMAT_YUV420, in->width,
+                                  in->height, &surface, 1, attrs, 3);
+            if (st != VA_STATUS_SUCCESS) {
+                err_ = std::string("dmabuf import: ") + vaErrorStr(st);
+                ULOG_WARN("va-direct: %s", err_.c_str());
+                return UCODEC_ERR_DMABUF;
+            }
+        }
+        const ucodec_status status =
+            submit_and_collect(in->pts, surface, cb, user);
+        vaDestroySurfaces(dpy_, &surface, 1);
+        return status;
     }
 
     ucodec_status flush(PacketCb cb, void* user) override {

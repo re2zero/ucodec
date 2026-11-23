@@ -26,6 +26,14 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
+        if (!desc_) {
+            /* engine-level API misuse guard: an unknown codec name
+             * (e.g. an empty DecConfig) must fail with a reason, not
+             * dereference the null descriptor row */
+            err_ = "unknown codec name '" + cfg_.codec + "'";
+            if (reason) *reason = err_;
+            return UCODEC_ERR_UNSUPPORTED;
+        }
         /* VAAPI decode rides the generic hwaccel path: the *software*
          * decoder + hw_device_ctx makes libavcodec decode on VA surfaces
          * (libavcodec has no h264_vaapi named decoder - unlike cuvid).

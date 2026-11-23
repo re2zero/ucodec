@@ -12,3 +12,5 @@ target_include_directories(ucodec-ra-harness PRIVATE
     ${EGL_INCLUDE_DIRS}
     ${GLES2_INCLUDE_DIRS}
 )
+target_link_directories(ucodec-ra-harness PRIVATE
+    ${EGL_LIBRARY_DIRS} ${GLES2_LIBRARY_DIRS})

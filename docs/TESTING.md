@@ -22,7 +22,7 @@ DMA-BUF/E2E 强制；第三方 teardown 泄漏由 `tests/lsan-suppressions.txt`
 压制，库自身分配必须干净）。
 NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 
-## 2. 单元测试（14 个 ctest 项）
+## 2. 单元测试（16 个 ctest 项）
 
 | 项 | 覆盖 | 关键边界 |
 |---|---|---|
@@ -37,9 +37,17 @@ NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 | dmabuf_output | 链尽语义（NO_DEVICE/HW_FAILED，绝不静默 SW）；NVDEC 拒绝留痕（NVENC 构建真跑）；VAAPI 机真导出：fd 回调内活/回调后死、NV12 描述符（planes/fourcc/stride）、fd 计数不漂移、ram 回调不触发、错误注入不切 SW | 驱动导出形态差异（r600 双 layer 展平） |
 | enc_dmabuf_input | 全机会话形状：SW/NVENC 会话 encode_dmabuf → UNSUPPORTED 且会话仍可用于 RAM；VCE 机会话内坏输入三态（INVALID_ARG/UNSUPPORTED）；VAAPI 机内部导入函数输入校验（负 fd/零 stride/尺寸不符 INVALID_ARG，多 object/非 NV12 UNSUPPORTED）+ **decode-export → 导入 → 下载逐字节回路**（导入发生在导出回调内；导出方 fd 关闭后 VA surface 仍有效；fd 计数不漂移） | 导入需 VAAPI 但无需 VCE（r600 可跑）；喂入粒度：整流一包恒 1 帧（libavcodec 无 parser 时一包一 AU，根因定案见 DESIGN §3.7） |
 | packet_formats | **0.1.4**：LP 模式回环（SW 编码产物合成 avcC/hvcC + 逐帧 MP4 样本 → 帧数与 Annex-B 等价）；vp9/av1 双模式恒等直通；非法 packet_format/LP 缺 extradata → INVALID_ARG；畸形 extradata → bsf init 只警告（创建通过）、转换期拒绝 → INVALID_ARG + 0 帧 | 机器无关纯 SW 合成 |
-| egl_import | 全非法参数不崩溃；GBM NV12 真导入（fd/texture/image 无泄漏、可重复）；无 EGL/GBM 自动 SKIP | 无头机器 |
+| egl_import | 全非法参数不崩溃；GBM NV12 真导入（fd/texture/image 无泄漏、可重复）；**会话 19：解码 dmabuf → 同 GPU EGL 真门禁**（公共 API DMABUF 直调解码 vp9 8-bit 与 Profile2 10-bit 灰度 → EGL 设备平台 `EGL_PLATFORM_DEVICE_EXT`+`EGL_DRM_RENDER_NODE_FILE_EXT` 匹配 `UCODEC_RENDER_NODE` → `ucodec_egl` 导入 → samplerExternalOES 渲染采样：NV12 对照 RGBA≈128、P010 12/12 导入且 RGBA≈127/128/127、modifier 非零）；无 EGL/GBM/VAAPI/Profile2 全链自动 SKIP | 无头机器；`UCODEC_RENDER_NODE` 指向 decode 节点（设备平台绕开 X 主 GPU 的跨设备导入） |
+| va_h264_host（E5a） | **机器无关 VLD host 门禁**：位读/SPS/PPS 回环（E4 writer 形状 + 裁剪尺寸）；POC type 2 推导 + 滑动窗口；frame_num gap → filler 进 short-ref 且不出队；**x264 语料矩阵**（default/no_b/cavlc/ref4_b3/slices4/crop_h 等九形态：全切片头解析、参考列表构建、48 帧计数、POC 分段单调、pts 排列性）；**JCT-VC/FATE conformance 139 向量**（UCODEC_H264_CONFORMANCE_DIR 暂存，缺席诚实 SKIP）：passed/contract-excluded（场型 PAFF/MBAFF）/pool-limited（32 项 DPB 上限→回退链）三分账，host 层失败恒 0 | 全部无 GPU 可跑；语料经 ffmpeg CLI 现场生成（缺席 SKIP） |
+| va_direct_crossval（E5a） | **VAAPI 机真门禁**：直调 va 槽 vs ff-h264 软解**逐像素+pts 序列一致**（x264 九形态 + 内嵌试探流）；公共 API 回环（编码→直调解码，40 帧计数/pts/NV12）；DMABUF 输出腿（32 帧 fd/plane/尺寸）；h264/hevc dec probe 位来自直调 trial（production 即直调路径，E5b 起 hevc 同形）；**E5b hevc 三腿**：直调 va 槽 vs ff-hevc 软解逐像素（x265 六形态）、公共 API 回环（x265/x265-via-va 编码→直调解码）、DMABUF 输出腿 | 无 VAAPI 机诚实 SKIP（同其他 crossval 形状） |
+| va_hevc_host（E5b + 0.2.0 放开） | **机器无关 hevc VLD host 门禁**：合成 VPS/SPS/PPS/切片 writer 回环（Main 8-bit 4:2:0）；IP 流/POC 重排窗/缺帧 RPS 别名/IDR 重置/CRA join RASL 跳帧/EOS sequence 语义/SPS 换链/PPS 扩展载荷解析（multilayer/3d/scc 位级镜像 + 截断保留形状 + SPS SCC curr_pic_ref 位形回归）；**x265 语料六形态**（default/no_b/b4_ref4/sao_off/wpp_off/crop_h：全零切片失败、帧数精确、pts 排列性）；**FATE hevc conformance**（UCODEC_HEVC_CONFORMANCE_DIR 暂存，缺席诚实 SKIP）：passed/excluded/failed 三分账（**186 通过 / 排除 2**（EXT_A×2 + TSUNEQBD = FFmpeg 同拒）——PS_A_VIDYO_3 与 MVHEVCS×4 自排除面翻转，DESIGN-ENGINES §5.13） | 全部无 GPU 可跑；语料经 ffmpeg CLI 现场生成（缺席 SKIP） |
+| va_direct_crossval（0.2.0 翻转向量） | **VAAPI 机真门禁（ConformanceFlipVectors）**：14 个翻转向量三分账——直调 vs ff-hevc **逐像素+pts 全绿 13 个**（BUMPING 49 / NUT×2 34 / RPS_C×2 40 / RPS_D×2 68 / SLPPLP×2 33 / TSCL×2 73 / VPSID×2 33 帧；NUT×2 严格次序已在 0.2.0 关闭 §5.13 开口项）；**会话闸路由 wrapper 1 个**（PS_A 的实载荷 PPS 闸）如实报告不计败。0.2.0 记录修正：SLPPLP/TSCL/VPSID 此前路由根因是 PTL 渐进标志（Main10 集 unspecified），非 SPS 扩展标记 | 无 VAAPI/向量缺席诚实 SKIP；UCODEC_HEVC_CONFORMANCE_DIR 挂接 |
+| va_direct_crossval（0.2.0 10-bit） | **VAAPI 机真 10-bit 门禁**：hevc **ConformanceMain10Vectors**（按 SPS 位级发现 profile_idc=2 全集，15 个：11×10-bit + 4×8-bit 声明）直调 vs 软解**逐像素**（P010↔yuv420p10le 跨格式分支 / 8-bit 走 NV12↔YUV420P）；hevc Main10 语料四形态 + DMABUF 腿（`DRM_FORMAT_P010`、2 plane）；vp9 **Profile2** 三形态逐像素 + DMABUF 腿 + `vp92-2-20-10bit-yuv420` conformance 向量 | 无 VAAPI 或驱动无 Main10/P2 profile 诚实 SKIP/UNSUPPORTED 下传；r600（无 10-bit 单元）全腿 SKIP |
+| va_direct_crossval（越界边界，会话 19） | **诚实拒绝门禁**：vp9 12-bit（libvpx `yuv420p12le`）与 hevc 4:2:2-10 / 4:4:4-8（x265）走公共 API hw-first + 禁 SW，期望 `UNSUPPORTED` 且 0 帧（Intel 实测 profile 4 depth 10/8 两条契约拒）；`api_boundary` 增补 P010/YUV420P10 输入到 8-bit 编码器 → `INVALID_ARG`（不截断） | 无 VAAPI 或 ffmpeg/x265/libvpx 缺席诚实 SKIP；显式 SW 路径对越界深度交付 `FMT_NONE`（无公共面，记录于 DESIGN-ENGINES §5.15） |
+| va_vp9_host（E5c + 0.2.0） | **机器无关 vp9 host 门禁（无参数集家族）**：合成头 writer 回环（Profile0 8-bit 4:2:0）；inter found_ref/lf_delta 携带/show_existing/缺 ref 拒绝/seg 推导（qlookup 值对表）/超帧切分（marker+回显+尺寸场）/坏索引拒绝/整包一帧契约；**10-bit qmul 行**（SegDerivationTenBitQmulRow：dc[1][100]=369 / ac[1][100]=441，8-bit 行不变）；**libvpx 语料六形态**（default/altref/tiles2/lossless/er/odd_size：altref 实证 invisible 帧经 show_existing 交付，交付数=编码帧数）；**FATE vp9-test-vectors conformance**（UCODEC_VP9_CONFORMANCE_DIR 暂存 .ivf，缺席诚实 SKIP）：passed=226/failed=0 形状 | 全部无 GPU 可跑；语料经 ffmpeg CLI 现场生成（缺席 SKIP） |
 | perf_encode_1080p | 1080p 静态 200 帧，x264 单线程（ctest 注入 UCODEC_ENC_THREADS=1） | ≥60 FPS（UCODEC_PERF_MIN_FPS 可调） |
 | nvenc_roundtrip | probe 位与 reason（per-codec 矩阵行）；NVENC h264 编码→NVDEC 解码往返（帧数/尺寸/NV12）；HEVC NVENC 编码→软解验证（试探未过则跳且 reason 留痕 trial/create-fail 两形；0.1.2 起 hevc_cuvid 试探位把过，P600 四试探全 ok 实证）；denied-SW 仍走 NVENC；pts 严格递增 | 无 NVENC 机器/构建自动 SKIP；混合机（VAAPI+NVIDIA）VAAPI 优先断言 |
+| nvenc_crossval（会话 19：NVDEC 10-bit） | **P600 真机 10-bit 门禁**：直调 cuvid vs 软解逐像素——`Hevc10DecodePixelExact`（x265 Main10 10 帧）与 `Vp9Profile2DecodePixelExact`（libvpx P2 10 帧），期望 `UCODEC_FMT_P010`（驱动 P016 高位对齐面）+ pts 一致；语料 `bframes=0`（cuvid 显示回调按显示序、时间戳按解码序标注，FFmpeg `ff-cuvid` 同形，见 §5.15） | 无 NVENC/NVDEC 构建或驱动无 10-bit 会话诚实 SKIP；DMABUF 输出仍不支持（E1 follow-up） |
 
 ## 3. E2E（tests/e2e/*.sh，ctest 注册）
 
@@ -88,8 +96,8 @@ NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 
 ```bash
 cd build && cpack
-dpkg-deb -c libucodec0_*.deb     # so.0.1.9 + so.0 + ucodec-probe
-dpkg-deb -c libucodec-egl0_*.deb # libucodec-egl.so.0.1.9 + so.0
+dpkg-deb -c libucodec0_*.deb     # so.0.2.0 + so.0 + ucodec-probe
+dpkg-deb -c libucodec-egl0_*.deb # libucodec-egl.so.0.2.0 + so.0
 dpkg-deb -c libucodec-dev_*.deb  # ucodec.h + ucodec_egl.h + so 链接
                                    # + lib/cmake/ucodec/ 三件套（S7）
 dpkg -i libucodec0_*.deb libucodec-egl0_*.deb libucodec-dev_*.deb  # 需 root
@@ -102,5 +110,5 @@ staged install + `find_package(ucodec)` 消费者全闭环（含 ASan 树）。
 
 NVENC 构建出包：`cd build-nvenc && cpack`——依赖同默认构建
 （nvenc/cuvid 由 libavcodec dlopen 驱动库，无额外 NEEDED）。S7 起版本
-带 `+nvenc` 后缀（如 `0.1.9+nvenc`）：默认与 NVENC 两套 deb 可同目录
-共存不混淆，dpkg 升级序 `0.1.5 < 0.1.9+nvenc`（DESIGN §3.10）。
+带 `+nvenc` 后缀（如 `0.2.0+nvenc`）：默认与 NVENC 两套 deb 可同目录
+共存不混淆，dpkg 升级序 `0.1.5 < 0.2.0+nvenc`（DESIGN §3.10）。

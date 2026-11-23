@@ -37,17 +37,30 @@ int avpixfmt_from_ucodec_fmt(int ucodec_fmt) {
         case UCODEC_FMT_YUV422P: return AV_PIX_FMT_YUV422P;
         case UCODEC_FMT_NV16:    return AV_PIX_FMT_NV16;
         case UCODEC_FMT_BGRA:    return AV_PIX_FMT_BGRA;
+        case UCODEC_FMT_P010:    return AV_PIX_FMT_P010;
+        case UCODEC_FMT_YUV420P10: return AV_PIX_FMT_YUV420P10;
         default: return AV_PIX_FMT_NONE;
     }
 }
 
-int ucodec_fmt_from_avpixfmt(int avpix_fmt) {
-    switch (static_cast<AVPixelFormat>(avpix_fmt)) {
+int ucodec_fmt_from_avpixfmt(int av_pix_fmt) {
+    switch (static_cast<AVPixelFormat>(av_pix_fmt)) {
         case AV_PIX_FMT_YUV420P: return UCODEC_FMT_YUV420P;
         case AV_PIX_FMT_NV12:    return UCODEC_FMT_NV12;
         case AV_PIX_FMT_YUV422P: return UCODEC_FMT_YUV422P;
         case AV_PIX_FMT_NV16:    return UCODEC_FMT_NV16;
         case AV_PIX_FMT_BGRA:    return UCODEC_FMT_BGRA;
+        case AV_PIX_FMT_P010:    return UCODEC_FMT_P010;
+        case AV_PIX_FMT_YUV420P10: return UCODEC_FMT_YUV420P10;
+        /* YUVJ* are FFmpeg's full-range aliases of the planar formats:
+         * identical plane layouts, only the sample range differs. The
+         * native h264 decoder still emits YUVJ420P for full-range
+         * streams (MP4 yuvj420p screen recordings), so dropping these
+         * to NONE made such frames undeliverable (black picture). The
+         * range itself travels with the caller's own container/metadata
+         * knowledge; the format id is the layout contract. */
+        case AV_PIX_FMT_YUVJ420P: return UCODEC_FMT_YUV420P;
+        case AV_PIX_FMT_YUVJ422P: return UCODEC_FMT_YUV422P;
         default: return UCODEC_FMT_NONE;
     }
 }
@@ -132,6 +145,12 @@ bool flatten_layers(const VADRMPRIMESurfaceDescriptor& desc, int out_width,
     } else if (desc.num_layers == 2 && layer_fmts[0] == DRM_FORMAT_R8 &&
                layer_fmts[1] == DRM_FORMAT_GR88) {
         combined = DRM_FORMAT_NV12;
+    } else if (desc.num_layers == 2 && layer_fmts[0] == DRM_FORMAT_R16 &&
+               layer_fmts[1] == DRM_FORMAT_GR1616) {
+        /* iHD's separate-layer P010 export (E5d): 16-bit Y plus
+         * 16-bit interleaved UV. Mesa exports 10-bit 420 as one
+         * P010 layer (the num_layers == 1 arm above). */
+        combined = DRM_FORMAT_P010;
     } else if (desc.num_layers == 3 && layer_fmts[0] == DRM_FORMAT_R8 &&
                layer_fmts[1] == DRM_FORMAT_R8 &&
                layer_fmts[2] == DRM_FORMAT_R8) {
@@ -157,19 +176,16 @@ bool flatten_layers(const VADRMPRIMESurfaceDescriptor& desc, int out_width,
 
 } // namespace
 
-bool export_dmabuf_frame(const AVFrame* hw, ucodec_dmabuf_frame* out,
-                         ff::DmabufHoldPtr* hold, std::string* err) {
-    if (!hw || !out || !hold) {
+/* Surface-level export (E5): the direct decoder hands its own display
+ * + surface here; the AVFrame wrapper below resolves the same pair and
+ * delegates. */
+bool export_dmabuf_surface(VADisplay dpy, VASurfaceID surface, int width,
+                           int height, ucodec_dmabuf_frame* out,
+                           ff::DmabufHoldPtr* hold, std::string* err) {
+    if (!dpy || surface == VA_INVALID_SURFACE || !out || !hold) {
         if (err) *err = "null argument";
         return false;
     }
-    VADisplay dpy = display_of(hw);
-    if (!dpy) {
-        if (err) *err = "no VADisplay on the session frame";
-        return false;
-    }
-    const VASurfaceID surface =
-        static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(hw->data[3]));
     VADRMPRIMESurfaceDescriptor desc{};
     /* Read-only composed-or-separated: the S3 flatten accepts both
      * driver shapes (r600 two-layer, iHD one-layer). */
@@ -213,7 +229,7 @@ bool export_dmabuf_frame(const AVFrame* hw, ucodec_dmabuf_frame* out,
     }
     for (uint32_t i = 0; i < desc.num_objects; ++i)
         hold_d->fds.push_back(desc.objects[i].fd);
-    if (!flatten_layers(desc, hw->width, hw->height, out, err)) {
+    if (!flatten_layers(desc, width, height, out, err)) {
         delete hold_d;
         return false;
     }
@@ -221,6 +237,23 @@ bool export_dmabuf_frame(const AVFrame* hw, ucodec_dmabuf_frame* out,
      * the decoder's callback scope). */
     hold->reset(hold_d);
     return true;
+}
+
+bool export_dmabuf_frame(const AVFrame* hw, ucodec_dmabuf_frame* out,
+                         ff::DmabufHoldPtr* hold, std::string* err) {
+    if (!hw || !out || !hold) {
+        if (err) *err = "null argument";
+        return false;
+    }
+    VADisplay dpy = display_of(hw);
+    if (!dpy) {
+        if (err) *err = "no VADisplay on the session frame";
+        return false;
+    }
+    const VASurfaceID surface =
+        static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(hw->data[3]));
+    return export_dmabuf_surface(dpy, surface, hw->width, hw->height, out,
+                                 hold, err);
 }
 
 ucodec_status import_dmabuf_frame(const ff::BufferRefPtr& frames,
@@ -372,8 +405,10 @@ extern "C" int ucodec_format_plane_count(int ucodec_fmt) {
     switch (ucodec_fmt) {
         case UCODEC_FMT_YUV420P: return 3; /* planar Y, U, V            */
         case UCODEC_FMT_NV12:
-        case UCODEC_FMT_NV16:    return 2; /* semi-planar: Y + interl. */
-        case UCODEC_FMT_YUV422P: return 3; /* planar Y, U, V            */
+        case UCODEC_FMT_NV16:
+        case UCODEC_FMT_P010:    return 2; /* semi-planar: Y + interl.  */
+        case UCODEC_FMT_YUV422P:
+        case UCODEC_FMT_YUV420P10: return 3; /* planar Y, U, V          */
         case UCODEC_FMT_BGRA:    return 1; /* packed                    */
         default:                 return 0;
     }

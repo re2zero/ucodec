@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · English
 
-A hardware-first, software-fallback **H.264/HEVC codec library for Linux**.
+A hardware-first, software-fallback **H.264/HEVC/VP9/AV1 codec library for Linux**.
 Pure C++17 with a C11 public API, CMake build, deb packaging.
 
 ## License
@@ -41,7 +41,8 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
   libavcodec/libavutil hwframe/hwcontext API surface (VA-API hwaccel,
   DRM_PRIME frame mapping, trial encode/decode) — fully validated on 6.1,
   stable since 4.x. Portable to any FFmpeg build providing that surface.
-  SW fallback goes through libavcodec (x264 / x265 / native decoders).
+  The direct engines bind x264 / x265 / libvpx / dav1d and NVENC/NVDEC
+  without an FFmpeg version dependency.
 - libva / libdrm / EGL / GLESv2: runtime dynamic linking; nothing leaks
   into the public headers
 - NVENC/NVDEC: optional build (`-DUCODEC_ENABLE_NVENC=ON`), drivers
@@ -61,10 +62,10 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # unit + E2E (25 tests)
+cd build && ctest        # unit + E2E (33 tests)
 ```
 
-Gates: default / NVENC+Werror / ASan builds 25/25; soak long-run stability
+Gates: default / NVENC+Werror / ASan builds 33/33; soak long-run stability
 (fd/RSS drift, double-gated); perf gate 1080p ≥ 60 FPS.
 
 ## Packaging (debs)

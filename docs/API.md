@@ -150,15 +150,25 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
   不参与；连续错误在线切换在此模式禁用（SW 接不住 DMABUF），错误
   持续上报。NVDEC 侧拒绝原因留痕见 DESIGN §3.6。
 - RAM 回调帧格式：软解 YUV420P（典型）；VAAPI RAM 模式为显式
-  hwdownload 后的 NV12/YUV420P；NVDEC（cuvid 无 hw_device_ctx 模式）
-  直接输出 NV12。`pts` 透传输入包的 pts。
+  hwdownload 后的 NV12/YUV420P；NVDEC（直调 cuvid 与 wrapper 同形）
+  8-bit 直接输出 NV12、10-bit 输出 P010。**10-bit（0.2.0，E5d；
+  NVDEC 面会话 19 补齐）**：VAAPI 直调与 NVDEC 均交付 P010
+  （`UCODEC_FMT_P010`，10 bit 在 16-bit 字的高位），软解面为
+  `UCODEC_FMT_YUV420P10`（10 bit 在低位、planar）——两者是同一画面
+  的不同布局，比较/转换按位移处理。越界深度/色度（12-bit、
+  4:2:2/4:4:4）在 hw-first 路径诚实返回 `UNSUPPORTED`；显式强制 SW
+  时软解器能解但无公共面，帧格式为 `UCODEC_FMT_NONE`。
+  `pts` 透传输入包的 pts。
 - 帧缓冲仅回调内有效；给 DMABUF 会话设 ram 回调（或反之）不报错
   但记 warn，回调永不触发。
 
 ## frame 描述与格式
 
 `ucodec_frame.format` 取 `UCODEC_FMT_*`（库内定义，非 FFmpeg 数值）；
-`ucodec_format_plane_count(fmt)` 返回平面数（未知 0）。
+`ucodec_format_plane_count(fmt)` 返回平面数（未知 0）。0.2.0 增补
+10-bit 两面（加性 ABI）：`UCODEC_FMT_P010`（2 平面，Y + 交织 UV，
+MSB 对齐——VAAPI 交付）与 `UCODEC_FMT_YUV420P10`（3 平面，LSB 对齐
+——软解输出与 conformance 参考 yuv）。
 
 `ucodec_dmabuf_frame`（S3 定形）：`fd[4]` 为 per-plane dma-buf fd
 （多数导出共享同一 fd，多 object 形态则各持），`plane_count` +
@@ -184,6 +194,12 @@ YUV→RGB。要求 dpy 上有当前 GLES2 上下文。显示端无 modifier 扩�
 且帧非线性（tiled）时返回 0（不假装线性导入）；不做 shader detile。
 失败一律返回 0 不崩溃；destroy 幂等。
 
+**10-bit（P010）**：导入路径按 `ucodec_dmabuf_frame.drm_format` 透传
+fourcc，不做格式白名单——`DRM_FORMAT_P010`（VAAPI/NVDEC 直调 10-bit
+导出面）与 NV12 同为两平面描述符。会话 19 真机门禁（Intel iHD/Mesa：
+12/12 导入 + samplerExternalOES 采样灰度）见 DESIGN-ENGINES §5.15；
+无 modifier 通道且非线性时仍诚实返回 0。
+
 ## 安装与 find_package（S7）
 
 dev 包（libucodec-dev）携带 CMake package config：
@@ -195,14 +211,14 @@ target_link_libraries(app PRIVATE ucodec::ucodec)          # 核心
 target_link_libraries(app PRIVATE ucodec::ucodec-egl)      # dmabuf 渲染（可选）
 ```
 
-- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.1.9。
+- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.2.0。
 - **零 find_dependency**（设计立场）：公共头是自包含 C，真实依赖
   （FFmpeg/libva/EGL/GLESv2）全部由已装 .so 的 NEEDED 项承载——与
   deb 的 dpkg-shlibdeps 同一立场，消费者无需在 config 时刻复找任何
   传递依赖（E2E `e2e_dev_config` 全闭环把关）。
-- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.1.9+nvenc`）：SONAME
+- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.2.0+nvenc`）：SONAME
   与默认构建相同（`libucodec.so.0`），但分发物不可混淆；dpkg 版本序
-  `0.1.5 < 0.1.9+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
+  `0.1.5 < 0.2.0+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
   `libucodec0 (= <含后缀版本>)`。
 
 ## 日志

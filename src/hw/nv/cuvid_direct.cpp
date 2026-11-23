@@ -4,16 +4,16 @@
  * + decoder through the driver-shipped libnvcuvid/libcuda (dlopen'd,
  * ffnvcodec dynlink tables). The parser owns NAL parsing, DPB and
  * reference handling - the host only plumbs callbacks, exactly the
- * "RAM 统一底座" contract: mapped NV12 frames are downloaded to system
+ * "RAM 统一底座" contract: mapped frames are downloaded to system
  * memory and delivered as views valid until the next decode call.
  * Fills the "cuvid" chain slot; the libavcodec wrapper stays as the
  * ff-cuvid comparison engine (decision 1.2), cross-validated
  * pixel-exact against this file by the cuvid_crossval tests.
  *
- * 8-bit NV12 output only (cudaVideoSurfaceFormat_NV12): 10-bit content
- * is honestly refused at the sequence callback until a P010 output
- * format lands (the fleet's test vectors and current consumers are
- * 8-bit; UCODEC_FMT has no 10-bit entry yet). */
+ * Output formats (E5d completion): 8-bit NV12 and 10-bit P010 (the
+ * driver's P016 surface carries the same 10-bit-in-high-bits layout as
+ * VAAPI's P010, so the public face is UCODEC_FMT_P010). Shapes outside
+ * 4:2:0 8/10-bit are honestly refused at the sequence callback. */
 #include "../../decode/decoder_impl.h"
 
 #include "../../common/codec_table.h"
@@ -111,6 +111,7 @@ public:
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         nv::CtxGuard guard(*api_, ctx_);
         err_pending_ = false;
+        seq_rejected_ = false;
         active_cb_ = &cb;
 
         CUVIDSOURCEDATAPACKET pkt{};
@@ -123,6 +124,13 @@ public:
             ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
+        if (seq_rejected_) {
+            /* The sequence callback refused the stream shape; the
+             * parser still reports CUDA_SUCCESS, so surface the
+             * contract verdict instead of silently dropping packets. */
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_UNSUPPORTED;
+        }
         if (err_pending_) {
             err_ = "cuvidDecodePicture failed on this stream";
             ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
@@ -134,6 +142,7 @@ public:
     ucodec_status flush(const FrameCb& cb) override {
         nv::CtxGuard guard(*api_, ctx_);
         err_pending_ = false;
+        seq_rejected_ = false;
         active_cb_ = &cb;
         CUVIDSOURCEDATAPACKET pkt{};
         pkt.flags = CUVID_PKT_ENDOFSTREAM;
@@ -142,6 +151,7 @@ public:
             ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
+        if (seq_rejected_) return UCODEC_ERR_UNSUPPORTED;
         return UCODEC_OK;
     }
 
@@ -174,12 +184,21 @@ private:
     int on_sequence(const CUVIDEOFORMAT* fmt) {
         if (decoder_) return 1; /* already sized; format changes are
                                    beyond the fleet's shapes */
-        if (fmt->bit_depth_luma_minus8 != 0) {
-            err_ = "cuvid direct: 10-bit content needs P010 output (honest "
-                   "refusal)";
-            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+        /* E5d completion: 4:2:0 at 8 or 10 bits. P016 is the driver's
+         * 16-bit semi-planar output (10-bit samples in the high bits -
+         * the same layout VAAPI exports as P010); 12-bit and non-420
+         * chroma stay outside the public face. */
+        const int bpp = 8 + fmt->bit_depth_luma_minus8;
+        if (fmt->chroma_format != cudaVideoChromaFormat_420 ||
+            (bpp != 8 && bpp != 10)) {
+            err_ = "cuvid direct: only 4:2:0 8/10-bit is in the output "
+                   "contract (honest refusal)";
+            ULOG_WARN("cuvid-direct: %s (chroma %d, depth %d)",
+                      err_.c_str(), (int)fmt->chroma_format, bpp);
+            seq_rejected_ = true;
             return 0;
         }
+        bpp_ = bpp;
         /* Creation recipe = the libavcodec wrapper's proven shape
          * (cuviddec.c n6.1): dedicated video engines, surfaces =
          * minimum + 3, explicit display/target rects. */
@@ -195,7 +214,8 @@ private:
         di.display_area.top = fmt->display_area.top;
         di.display_area.right = fmt->display_area.right;
         di.display_area.bottom = fmt->display_area.bottom;
-        di.OutputFormat = cudaVideoSurfaceFormat_NV12;
+        di.OutputFormat = bpp_ > 8 ? cudaVideoSurfaceFormat_P016
+                                   : cudaVideoSurfaceFormat_NV12;
         di.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
         di.ulTargetWidth = (fmt->coded_width + 1) & ~1;
         di.ulTargetHeight = (fmt->coded_height + 1) & ~1;
@@ -208,6 +228,7 @@ private:
         if (api_->cuvid->cuvidCreateDecoder(&decoder_, &di) != CUDA_SUCCESS) {
             err_ = "cuvidCreateDecoder failed";
             ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            seq_rejected_ = true;
             return 0;
         }
         coded_w_ = static_cast<int>(di.ulTargetWidth);
@@ -271,7 +292,7 @@ private:
         out.linesize[0] = static_cast<int>(pitch);
         out.data[1] = staging_.data() + static_cast<size_t>(pitch) * coded_h_;
         out.linesize[1] = static_cast<int>(pitch);
-        out.format = UCODEC_FMT_NV12;
+        out.format = bpp_ > 8 ? UCODEC_FMT_P010 : UCODEC_FMT_NV12;
         out.width = disp_w_;
         out.height = disp_h_;
         out.pts = static_cast<int64_t>(disp->timestamp);
@@ -292,8 +313,10 @@ private:
     const FrameCb* active_cb_ = nullptr;
     int coded_w_ = 0, coded_h_ = 0;
     int disp_w_ = 0, disp_h_ = 0;
+    int bpp_ = 8; /* sequence depth: 8 (NV12) or 10 (P016 -> P010 face) */
     std::vector<uint8_t> staging_;
     bool err_pending_ = false;
+    bool seq_rejected_ = false; /* sequence callback refused the shape */
     std::string err_;
 };
 

@@ -220,7 +220,9 @@ TEST(EncDmabuf, DecodeExportImportRoundtrip) {
         static void cb(const ucodec_dmabuf_frame* f, void* user) {
             auto* s = static_cast<Sink*>(user);
             ++s->exported;
-            if (s->last_pts != -1 && f->pts <= s->last_pts)
+            /* strictly-decreasing is the violation; equality is legal
+             * when one packet carries several pictures */
+            if (s->last_pts != -1 && f->pts < s->last_pts)
                 s->pts_monotonic = false;
             s->last_pts = f->pts;
             Imported im;
@@ -245,6 +247,8 @@ TEST(EncDmabuf, DecodeExportImportRoundtrip) {
     dc.allow_sw_fallback = 1;
     dc.max_consecutive_errors = 8;
     dc.output = UCODEC_OUTPUT_DMABUF;
+    const int fds_before = open_fd_count(); /* session window: both
+                                               decoders create..destroy */
     ucodec_decoder* dec = nullptr;
     ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &dec));
     ASSERT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(dec));
@@ -252,7 +256,6 @@ TEST(EncDmabuf, DecodeExportImportRoundtrip) {
     sink.pool = &pool;
     ucodec_decoder_set_dmabuf_cb(dec, Sink::cb, &sink);
 
-    const int fds_before = open_fd_count();
     ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(dec, testvec::h264_annexb,
                                                testvec::h264_annexb_len, 42));
     ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(dec));
@@ -309,9 +312,10 @@ TEST(EncDmabuf, DecodeExportImportRoundtrip) {
      * import) - proven by the successful download above. */
     EXPECT_EQ(-1, ::fcntl(first.exported_fd, F_GETFD))
         << "exporter fd must die with the callback";
-    /* no fd leak across the whole roundtrip */
-    EXPECT_EQ(fds_before, open_fd_count());
-
     ucodec_decoder_destroy(dec);
     ucodec_decoder_destroy(ref);
+    /* no fd leak across the whole roundtrip: create->destroy window
+     * (lazy driver teardowns inside the process may close fds this
+     * session never opened) */
+    EXPECT_EQ(fds_before, open_fd_count());
 }

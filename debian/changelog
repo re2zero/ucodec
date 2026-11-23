@@ -1,3 +1,62 @@
+ucodec (0.2.0) unstable; urgency=medium
+
+  * Milestone: the direct VAAPI decode family is complete. H.264, HEVC
+    and VP9 decoders run through the direct engine (VLD host layer in
+    src/parse/, va_dec_* adapters, probe decode trials on the
+    production path); the FFmpeg wrapper remains only as the ff-*
+    comparison engine. h264 host gate: 139-vector conformance; HEVC:
+    186 passed / 2 excluded (FFmpeg-refused shapes); VP9: 226 FATE
+    vectors.
+  * HEVC contract relaxation: temporal sub-layers (max_sub_layers > 1)
+    ride the same VA params, PPS multilayer/3d/scc extensions parse
+    through (FFmpeg n6.1 mirrors, PPS tail overread kept like the
+    wrapper), and the PPS-extension payload gate routes only unproven
+    shapes to the wrapper. Conformance flips 181 -> 186 passed
+    (PS_A_VIDYO_3 and MVHEVCS x4 leave the exclusion list); the SPS
+    SCC extension bit shape (missing curr_pic_ref bit) is fixed.
+  * 10-bit decode face (additive ABI in the 0.x window):
+    UCODEC_FMT_P010 (VAAPI delivery, 2 planes, 10 bits in the high
+    bits) and UCODEC_FMT_YUV420P10 (software decode, planar, low
+    bits); plane_count and the FFmpeg pix_fmt mapping follow. HEVC
+    Main10 opens a second contract leg (profile_idc 2, 8/10 bit) with
+    NV12/P010 surfaces keyed on bit depth and the DRM_FORMAT_P010
+    dmabuf shape; VP9 Profile2 adds the 10-bit quantizer lookup rows.
+    All 15 Main10-profile conformance vectors decode pixel-exactly
+    (11 x 10-bit + 4 x 8-bit declarations); the vp92 Profile2 vector
+    crosses P010 against yuv420p10le. The 5.13 DPB EOF drain bug
+    (global POC sort instead of sequence-first) is fixed; NUT_A x2 now
+    match pixel-and-order exactly.
+  * NVDEC 10-bit (E1 follow-up): direct cuvid decodes 4:2:0 8/10-bit;
+    10-bit rides the driver's P016 surface and surfaces as
+    UCODEC_FMT_P010. 12-bit and non-420 chroma are refused at the
+    sequence callback, and a refusal now surfaces as
+    UCODEC_ERR_UNSUPPORTED instead of OK with zero frames. The 8-bit
+    path also stopped delivering 4:2:2/4:4:4 as mislabeled NV12. P600:
+    HEVC Main10 and VP9 Profile2 synthetic corpus decode
+    pixel-exactly against the software references.
+  * EGL: P010 dma-buf import is validated on the decoding GPU. The
+    egl_import leg drives the public decoder with output=DMABUF, binds
+    an EGL device-platform display to the decoder's render node,
+    imports every exported frame through ucodec_egl and samples a gray
+    frame via samplerExternalOES (Intel iHD/Mesa: P010 12/12, NV12
+    control). The helper was already fourcc-transparent; the GBM test
+    could not allocate NV12/P010 on the fleet, so this path had never
+    run.
+  * Boundary gates: vp9 12-bit and hevc 4:2:2/4:4:4 streams return
+    UCODEC_ERR_UNSUPPORTED with zero frames from the hw-first public
+    API (direct VA on Intel; direct cuvid on P600); the 8-bit encoders
+    reject P010/YUV420P10 input with UCODEC_ERR_INVALID_ARG instead of
+    truncating. VP9 odd dimensions are unreachable (libvpx rounds
+    them; the conformance set is even).
+  * Format fix: full-range YUVJ420P/YUVJ422P aliases map onto the
+    planar formats instead of UCODEC_FMT_NONE (the native h264 decoder
+    emits them for full-range streams; consumers dropped every frame),
+    with the format_map regression test.
+  * Gates: local default/NVENC+Werror/ASan 33/33; remote Intel 30/33
+    (3 known S8 cross-device EGL topology reds), r600 33/33.
+
+ -- re2zero <yangwu@uniontech.com>  Sun, 23 Nov 2026 20:44:11 +0800
+
 ucodec (0.1.9) unstable; urgency=medium
 
   * Engine batch E4 lands (docs/DESIGN-ENGINES.md section 5.9): the va

@@ -91,6 +91,27 @@ std::unique_ptr<IDecoderImpl> va_dec_create(const char* id,
                                             const ProbeDetail& probe,
                                             std::string* reason) {
     (void)id;
+    /* E5/E5b/E5c landed (DESIGN-ENGINES.md sections 5.10-5.12): h264,
+     * hevc and vp9 ride the direct decoders; av1 keeps the wrapper
+     * until its evaluation lands. A failed direct init (unsupported
+     * stream contract, broken device) falls through to the wrapper
+     * before the chain moves past the va slot. */
+    if (cfg.codec == "h264") {
+        if (auto direct = create_vah264_decoder(cfg, probe.pub.render_node,
+                                                reason))
+            return direct;
+        *reason += "; va-direct init failed, wrapper retried";
+    } else if (cfg.codec == "hevc") {
+        if (auto direct = create_vahevc_decoder(cfg, probe.pub.render_node,
+                                                reason))
+            return direct;
+        *reason += "; va-direct init failed, wrapper retried";
+    } else if (cfg.codec == "vp9") {
+        if (auto direct = create_vavp9_decoder(cfg, probe.pub.render_node,
+                                               reason))
+            return direct;
+        *reason += "; va-direct init failed, wrapper retried";
+    }
     return create_vaapi_decoder(cfg, probe.pub.render_node, reason);
 }
 

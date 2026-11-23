@@ -186,6 +186,27 @@ TEST(ApiBoundary, EncoderEncodeBadArgs) {
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
 
+    /* E5d 10-bit input is decode-only: every encoder row advertises its
+     * accepted RAM formats, and the 8-bit encoders (x264/x265/vpx/svt)
+     * must reject P010 / YUV420P10 at the boundary, not truncate. */
+    std::vector<uint8_t> ten_bit(320 * 240 * 3);
+    f = yuv.frame;
+    f.data[0] = ten_bit.data();
+    f.data[1] = ten_bit.data() + 320 * 240;
+    f.data[2] = nullptr;
+    f.linesize[0] = 320 * 2;
+    f.linesize[1] = 320 * 2;
+    f.linesize[2] = 0;
+    f.format = UCODEC_FMT_P010;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
+    f.format = UCODEC_FMT_YUV420P10;
+    f.data[2] = ten_bit.data() + 320 * 240 + 160 * 120 * 2;
+    f.linesize[1] = 320;
+    f.linesize[2] = 320;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
+
     /* dmabuf: S4 stub */
     ucodec_dmabuf_frame df{};
     EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
@@ -217,6 +238,10 @@ TEST(ApiBoundary, FormatPlaneCount) {
      * past the real planes of a semi-planar frame. */
     EXPECT_EQ(2, ucodec_format_plane_count(UCODEC_FMT_NV12));
     EXPECT_EQ(1, ucodec_format_plane_count(UCODEC_FMT_BGRA));
+    /* E5d 10-bit faces: P010 is semi-planar (Y + interleaved UV, the
+     * VAAPI delivery), YUV420P10 planar (the software decoder output) */
+    EXPECT_EQ(2, ucodec_format_plane_count(UCODEC_FMT_P010));
+    EXPECT_EQ(3, ucodec_format_plane_count(UCODEC_FMT_YUV420P10));
     EXPECT_EQ(0, ucodec_format_plane_count(UCODEC_FMT_NONE));
     EXPECT_EQ(0, ucodec_format_plane_count(987654));
 }

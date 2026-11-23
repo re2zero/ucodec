@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Linux 硬件优先、软件自动回退的 **H.264/HEVC 编解码公共库**。
+Linux 硬件优先、软件自动回退的 **H.264/HEVC/VP9/AV1 编解码公共库**。
 纯 C++17 库体 + C11 公共 API，CMake 构建，deb 出包。
 
 ## 许可证
@@ -40,8 +40,8 @@ Linux 硬件优先、软件自动回退的 **H.264/HEVC 编解码公共库**。
 - **FFmpeg 不绑定版本**：库仅使用 libavcodec/libavutil 的
   hwframe/hwcontext API 面（VA-API hwaccel、DRM_PRIME 帧映射、
   试编解码）——6.1 全量验证、API 自 4.x 稳定，可迁移到任何提供
-  该 API 面的 FFmpeg 构建。SW 回退经 libavcodec
-  （x264 / x265 / 原生解码）。
+  该 API 面的 FFmpeg 构建。直调引擎直接绑定
+  x264 / x265 / libvpx / dav1d 与 NVENC/NVDEC，不依赖 FFmpeg 版本。
 - libva / libdrm / EGL / GLESv2：运行时动态链接，公共头零泄漏
 - NVENC/NVDEC：可选构建（`-DUCODEC_ENABLE_NVENC=ON`），驱动
   运行时 dlopen——deb 无硬依赖，无驱动机器诚实拒绝回退
@@ -59,10 +59,10 @@ Linux 硬件优先、软件自动回退的 **H.264/HEVC 编解码公共库**。
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # 单元 + E2E（25 项）
+cd build && ctest        # 单元 + E2E（33 项）
 ```
 
-门禁：默认 / NVENC+Werror / ASan 三构建 25/25；soak 长稳
+门禁：默认 / NVENC+Werror / ASan 三构建 33/33；soak 长稳
 （fd/RSS 漂移双门禁）；性能门禁 1080p ≥ 60 FPS。
 
 ## 打包（deb）

@@ -13,6 +13,7 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/opt.h>
+#include <va/va.h>
 }
 
 #include <cassert>
@@ -95,6 +96,12 @@ inline int hw_transfer(AVFrame* dst, const AVFrame* src, int flags) {
  * close the fd. */
 bool export_dmabuf_frame(const AVFrame* hw, ucodec_dmabuf_frame* out,
                          ff::DmabufHoldPtr* hold, std::string* err);
+
+/* E5 va_drmio at the VA-surface level: the direct decoder's own
+ * display/surface pair, same flatten + hold semantics. */
+bool export_dmabuf_surface(VADisplay dpy, VASurfaceID surface, int width,
+                           int height, ucodec_dmabuf_frame* out,
+                           ff::DmabufHoldPtr* hold, std::string* err);
 
 /* Import a ucodec_dmabuf_frame (encoder input, S4) into a VAAPI frames
  * context zero-copy: a crafted single-object NV12 DRM_PRIME source frame

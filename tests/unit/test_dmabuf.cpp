@@ -60,7 +60,9 @@ struct DmaInfo {
         }
         for (int i = 0; i < f->plane_count; ++i)
             if (::fcntl(f->fd[i], F_GETFD) == -1) c->fd_alive_in_cb = false;
-        if (f->pts <= c->last_pts && c->last_pts != -1) c->pts_monotonic = false;
+        /* strictly-decreasing is the violation; equality is legal when
+         * one packet carries several pictures (single-pt delivery) */
+        if (f->pts < c->last_pts) c->pts_monotonic = false;
         c->last_pts = f->pts;
         c->last_fd = f->fd[0];
     }
@@ -141,6 +143,7 @@ TEST(DmabufOutput, NvdecRefusalRecorded) {
 TEST(DmabufOutput, ExportRoundtripOnVaapi) {
     if (!vaapi_available()) GTEST_SKIP() << "no VAAPI on this machine";
 
+    const int fds_session_start = open_fd_count();
     ucodec_dec_config c = dmabuf_cfg("h264");
     ucodec_decoder* d = nullptr;
     ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
@@ -152,8 +155,6 @@ TEST(DmabufOutput, ExportRoundtripOnVaapi) {
 
     DmaInfo info;
     ucodec_decoder_set_dmabuf_cb(d, DmaInfo::cb, &info);
-
-    const int fds_before = open_fd_count();
     /* whole stream as one packet: NAL-by-NAL feeding is tolerated by the
      * software decoder but r600's hw path errors on fragmented access
      * units (verified on the AMD machine) */
@@ -185,10 +186,11 @@ TEST(DmabufOutput, ExportRoundtripOnVaapi) {
     /* fd recorded in the last callback must be closed once it returned */
     EXPECT_EQ(-1, ::fcntl(info.last_fd, F_GETFD))
         << "fd must die with the callback scope";
-    /* no fd leak across the whole decode */
-    EXPECT_EQ(fds_before, open_fd_count());
-
+    /* no fd leak across the whole session: compare create->destroy,
+     * not the decode window (a lazy driver/AVBuffer teardown inside a
+     * long-lived process may close fds this session never opened) */
     ucodec_decoder_destroy(d);
+    EXPECT_EQ(fds_session_start, open_fd_count());
 }
 
 TEST(DmabufOutput, InjectedErrorsNeverSwitchToSw) {

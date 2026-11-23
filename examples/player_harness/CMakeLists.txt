@@ -15,4 +15,5 @@ target_include_directories(ucodec-player-harness PRIVATE
     ${EGL_INCLUDE_DIRS}
     ${GLES2_INCLUDE_DIRS}
 )
-target_link_directories(ucodec-player-harness PRIVATE ${FFMPEG_LIBRARY_DIRS})
+target_link_directories(ucodec-player-harness PRIVATE
+    ${FFMPEG_LIBRARY_DIRS} ${EGL_LIBRARY_DIRS} ${GLES2_LIBRARY_DIRS})

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.1.9
+    VERSION 0.2.0
     DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
     LANGUAGES C CXX)
 
@@ -54,6 +54,9 @@ endif()
 add_library(ucodec SHARED
     src/common/codec_table.cpp
     src/hw/va/va_enc_h264.cpp
+    src/hw/va/va_dec_h264.cpp
+    src/hw/va/va_dec_hevc.cpp
+    src/hw/va/va_dec_vp9.cpp
     src/common/format.cpp
     src/common/log.cpp
     src/common/handle_registry.cpp
@@ -62,6 +65,13 @@ add_library(ucodec SHARED
     src/common/test_vectors.cpp
     src/engine/engine_registry.cpp
     src/parse/extradata.cpp
+    src/parse/h264_ps.cpp
+    src/parse/h264_slice.cpp
+    src/parse/h264_dpb.cpp
+    src/parse/hevc_ps.cpp
+    src/parse/hevc_slice.cpp
+    src/parse/hevc_dpb.cpp
+    src/parse/vp9_frame.cpp
     src/encode/encoder.cpp
     src/encode/sw_encoder.cpp
     src/encode/vaapi_encoder.cpp
@@ -168,7 +178,8 @@ target_link_libraries(ucodec PRIVATE
     ${FFMPEG_LIBRARIES}
     ${LIBVA_LIBRARIES}
 )
-target_link_directories(ucodec PRIVATE ${FFMPEG_LIBRARY_DIRS})
+target_link_directories(ucodec PRIVATE
+    ${FFMPEG_LIBRARY_DIRS} ${LIBVA_PC_LIBRARY_DIRS} ${LIBDRM_PC_LIBRARY_DIRS})
 
 # ------------------------------------------------- EGL helper (S3, separate so)
 # Renders dmabuf frames zero-copy. Independent of the core lib: links only

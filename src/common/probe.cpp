@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 #include "probe.h"
 
+#include "../decode/decoder_impl.h"
 #include "codec_table.h"
 #include "ffmpeg_util.h"
 #include "probe_cuda.h"
@@ -162,6 +163,34 @@ bool trial_encode(const char* node, const char* encoder_name, int size) {
     return got > 0;
 }
 
+/* E5a/E5b/E5c: the h264/hevc/vp9 decode trials ride the direct
+ * decoders (production va-slot path) - the probe must measure what
+ * will actually run (the B1 lesson: libavcodec's negotiation can fake
+ * a capability). av1 keeps the wrapper trial until its evaluation
+ * lands. */
+bool trial_decode_direct(const char* codec, const char* node,
+                         const unsigned char* annexb, unsigned int len) {
+    DecConfig cfg;
+    cfg.codec = codec;
+    cfg.output = UCODEC_OUTPUT_RAM;
+    std::unique_ptr<IDecoderImpl> dec =
+        std::strcmp(codec, "h264") == 0
+            ? create_vah264_decoder(cfg, node, nullptr)
+        : std::strcmp(codec, "hevc") == 0
+            ? create_vahevc_decoder(cfg, node, nullptr)
+            : create_vavp9_decoder(cfg, node, nullptr);
+    if (!dec) return false;
+    int frames = 0;
+    FrameCb cb;
+    cb.ram = [](const ucodec_frame*, void* user) {
+        ++*static_cast<int*>(user);
+    };
+    cb.user = &frames;
+    dec->decode(annexb, static_cast<int>(len), 0, cb);
+    dec->flush(cb);
+    return frames > 0;
+}
+
 /* VAAPI decode goes through the generic hwaccel path: the *software*
  * decoder + hw_device_ctx (there is no h264_vaapi named decoder in
  * libavcodec - VAAPI is not nvdec/cuvid). Output frames are VA surfaces;
@@ -231,11 +260,22 @@ void run_hw_trials(const char* render_node, ucodec_probe_result* pub,
             *reason += std::string("trial-enc-") + d->name + "=" +
                        (caps->vaapi_enc ? "ok" : "fail") + ";";
 
-        caps->vaapi_dec = (d->trial_stream && d->trial_stream_len > 0 &&
-                          trial_decode(render_node, d->av_codec_id,
-                                       d->trial_stream, d->trial_stream_len))
-                             ? 1
-                             : 0;
+        /* h264/hevc/vp9: the direct decoder trial (production path);
+         * the rest: the wrapper trial until their direct decoders
+         * land. */
+        const bool direct_family =
+            std::strcmp(d->name, "h264") == 0 ||
+            std::strcmp(d->name, "hevc") == 0 ||
+            std::strcmp(d->name, "vp9") == 0;
+        const bool dec_ok =
+            d->trial_stream && d->trial_stream_len > 0 &&
+            (direct_family
+                 ? trial_decode_direct(d->name, render_node,
+                                       d->trial_stream,
+                                       d->trial_stream_len)
+                 : trial_decode(render_node, d->av_codec_id,
+                                d->trial_stream, d->trial_stream_len));
+        caps->vaapi_dec = dec_ok ? 1 : 0;
         ULOG_INFO("probe: trial decode %s/vaapi on %s: %s", d->name,
                   render_node, caps->vaapi_dec ? "ok" : "fail");
         if (reason)

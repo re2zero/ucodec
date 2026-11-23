@@ -19,8 +19,8 @@ extern "C" {
 
 /* Keep in sync with project(ucodec VERSION ...) in CMakeLists.txt. */
 #define UCODEC_VERSION_MAJOR 0
-#define UCODEC_VERSION_MINOR 1
-#define UCODEC_VERSION_PATCH 9
+#define UCODEC_VERSION_MINOR 2
+#define UCODEC_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */
 /* Status codes                                                        */
@@ -70,6 +70,14 @@ enum {
     UCODEC_FMT_NV16    = 4,
     UCODEC_FMT_BGRA    = 5,
     UCODEC_FMT_DRM_PRIME = 6, /* frame lives in a dmabuf, see ucodec_dmabuf_frame */
+    /* 10-bit 4:2:0, 2 planes (Y + interleaved UV), one 16-bit word per
+     * sample with the 10 significant bits in the HIGH bits (VAAPI
+     * P010 form; the direct HEVC Main10 / VP9 Profile2 delivery). */
+    UCODEC_FMT_P010    = 7,
+    /* 10-bit 4:2:0, 3 planar planes, one 16-bit word per sample with
+     * the 10 significant bits in the LOW bits (the software decoder
+     * output - yuv420p10le - and the conformance reference files). */
+    UCODEC_FMT_YUV420P10 = 8,
 };
 
 /* ------------------------------------------------------------------ */
