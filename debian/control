@@ -22,6 +22,8 @@ Standards-Version: 4.6.2
 Package: libucodec0
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
+Replaces: libucodec-egl0 (<< 0.3.1)
+Breaks: libucodec-egl0 (<< 0.3.1)
 Description: Hardware-first video codec library for Linux (runtime)
  ucodec is a Linux codec library that prefers hardware encode/decode
  (VA-API; NVENC/NVDEC when built with the vendor headers) and falls
@@ -31,21 +33,15 @@ Description: Hardware-first video codec library for Linux (runtime)
  fallback chain is explicit and always reported. No libavcodec /
  libavformat / libavutil dependency is used.
  .
- This package provides the runtime library and the ucodec-probe
- capability discovery CLI.
-
-Package: libucodec-egl0
-Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}
-Description: EGL dma-buf import helper for ucodec
- Zero-copy rendering helper: imports decoded dma-buf frames as
- EGLImages (libucodec-egl.so). Consumers that never render stay
- free of the EGL/GLESv2 dependency chain.
+ This package provides the runtime library, the ucodec-probe capability
+ discovery CLI and the zero-copy EGL dma-buf import helper
+ (libucodec-egl.so, a separate .so so the core library does not link
+ EGL/GLESv2).
 
 Package: libucodec-dev
 Section: libdevel
 Architecture: any
-Depends: libucodec0 (= ${binary:Version}), libucodec-egl0 (= ${binary:Version}), ${misc:Depends}
+Depends: libucodec0 (= ${binary:Version}), ${misc:Depends}
 Description: Development files for ucodec
  Self-contained C headers plus the CMake package config with
  imported targets ucodec::ucodec and ucodec::ucodec-egl

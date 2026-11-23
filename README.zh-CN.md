@@ -80,19 +80,20 @@ soak 长稳（fd/RSS 漂移双门禁）；性能门禁 1080p ≥ 60 FPS。
 
    ```bash
    cd build && cpack
-   # -> libucodec0 / libucodec-egl0 / libucodec-dev 三个 deb
+   # -> libucodec0 / libucodec-dev 两个 deb
    ```
 
 2. 标准 — debhelper / dpkg：
 
    ```bash
    dpkg-buildpackage -us -uc -b
-   # -> 三个 deb 生成在源码树旁
+   # -> 两个 deb 生成在源码树旁
    ```
 
-包：`libucodec0`（运行时 + `ucodec-probe` CLI）· `libucodec-egl0`
-（零拷贝 EGL 辅助）· `libucodec-dev`（头文件 + CMake
-`find_package(ucodec)` config 与导入目标）。
+包：`libucodec0`（运行时：`libucodec.so`、零拷贝 `libucodec-egl.so`
+辅助、`ucodec-probe` CLI）· `libucodec-dev`（头文件 + CMake
+`find_package(ucodec)` config 与导入目标）。EGL 辅助仍是独立 `.so`
+（核心库不链 EGL/GLESv2），0.3.1 起随同一运行时包发布。
 
 binary 包名跟 SONAME 主版本走——`libucodec0` 里的 `0` 就是库主版本
 号（Debian 库的通行规则）。CPack 路径从项目版本**自动派生**包名

@@ -9,7 +9,7 @@
 # self-contained C and every real dependency (libva/libdrm, the direct
 # codec libraries, EGL/GLESv2) rides on the installed .so NEEDED
 # entries - the same stance the deb uses with dpkg-shlibdeps. A consumer
-# needs only this config and the two component packages.
+# needs only this config and the libucodec0 runtime package.
 @PACKAGE_INIT@
 
 include("${CMAKE_CURRENT_LIST_DIR}/ucodecTargets.cmake")

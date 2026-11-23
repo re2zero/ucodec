@@ -110,11 +110,12 @@ libde265 在部分 B 帧的时域 MVP 路径读取未初始化堆。新进程里
 
 ```bash
 cd build && cpack
-dpkg-deb -c libucodec0_*.deb     # so.0.3.0 + so.0 + ucodec-probe
-dpkg-deb -c libucodec-egl0_*.deb # libucodec-egl.so.0.3.0 + so.0
-dpkg-deb -c libucodec-dev_*.deb  # ucodec.h + ucodec_egl.h + so 链接
-                                   # + lib/cmake/ucodec/ 三件套（S7）
-dpkg -i libucodec0_*.deb libucodec-egl0_*.deb libucodec-dev_*.deb  # 需 root
+dpkg-deb -c libucodec0_*.deb     # libucodec.so.0.3.1 + so.0
+                                  # + libucodec-egl.so.0.3.1 + so.0
+                                  # + ucodec-probe
+dpkg-deb -c libucodec-dev_*.deb  # ucodec.h + ucodec_egl.h + 两个 so 链接
+                                  # + lib/cmake/ucodec/ 三件套（S7）
+dpkg -i libucodec0_*.deb libucodec-dev_*.deb  # 需 root
 ```
 
 无 root 环境等价验证（S1 会话采用）：`dpkg-deb -x` 抽取两包 → 编译
@@ -124,9 +125,10 @@ staged install + `find_package(ucodec)` 消费者全闭环（含 ASan 树）。
 
 NVENC 构建出包：`cd build-nvenc && cpack`——依赖同默认构建
 （nvenc/cuvid 直调引擎运行时 dlopen 驱动库，无额外 NEEDED）。S7 起版本
-带 `+nvenc` 后缀（如 `0.3.0+nvenc`）：默认与 NVENC 两套 deb 可同目录
-共存不混淆，dpkg 升级序 `0.2.0 < 0.3.0+nvenc`（DESIGN §3.10）。
+带 `+nvenc` 后缀（如 `0.3.1+nvenc`）：默认与 NVENC 两套 deb 可同目录
+共存不混淆，dpkg 升级序 `0.3.0 < 0.3.1+nvenc`（DESIGN §3.10）。
 
-`ldd libucodec.so` 必须只出现 libva/libdrm/EGL/GLESv2 与直调编解码库
+`ldd libucodec.so` 必须只出现 libva/libdrm 与直调编解码库
 （libx264/libx265/libvpx/libdav1d/libde265/libopenh264/libSvtAv1Enc），
-不得出现任何 `libavcodec/libavformat/libavutil`。
+不得出现 EGL/GLESv2 或任何 `libavcodec/libavformat/libavutil`；
+`ldd libucodec-egl.so` 才出现 EGL/GLESv2。

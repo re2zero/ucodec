@@ -194,8 +194,8 @@ int  ucodec_egl_create_texture_from_dmabuf(EGLDisplay,
 void ucodec_egl_destroy(EGLDisplay, GLuint texture, EGLImageKHR image);
 ```
 
-链接 `-lucodec-egl`（deb 包 libucodec-egl0；仅依赖 EGL/GLESv2，与
-核心库解耦）。整帧单 EGLImage 导入（EGL_EXT_image_dma_buf_import，
+链接 `-lucodec-egl`（0.3.1 起随运行时包 libucodec0 发布；仍是独立
+`.so`，仅依赖 EGL/GLESv2，与核心库解耦）。整帧单 EGLImage 导入（EGL_EXT_image_dma_buf_import，
 modifier 走 EGL_EXT_image_dma_buf_import_modifiers），纹理目标为
 **GL_TEXTURE_EXTERNAL_OES**——用 samplerExternalOES 采样，驱动完成
 YUV→RGB。要求 dpy 上有当前 GLES2 上下文。显示端无 modifier 扩展

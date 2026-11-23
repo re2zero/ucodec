@@ -87,19 +87,21 @@ Two paths, same payload:
 
    ```bash
    cd build && cpack
-   # -> libucodec0 / libucodec-egl0 / libucodec-dev .debs
+   # -> libucodec0 / libucodec-dev .debs
    ```
 
 2. Standard — debhelper / dpkg:
 
    ```bash
    dpkg-buildpackage -us -uc -b
-   # -> three .debs written next to the source tree
+   # -> two .debs written next to the source tree
    ```
 
-Packages: `libucodec0` (runtime + `ucodec-probe` CLI) · `libucodec-egl0`
-(zero-copy EGL helper) · `libucodec-dev` (headers + CMake
-`find_package(ucodec)` config with imported targets).
+Packages: `libucodec0` (runtime: `libucodec.so`, the zero-copy
+`libucodec-egl.so` helper and the `ucodec-probe` CLI) · `libucodec-dev`
+(headers + CMake `find_package(ucodec)` config with imported targets).
+The EGL helper stays a separate `.so` — the core library does not link
+EGL/GLESv2 — but since 0.3.1 it ships in the same runtime package.
 
 Binary package names follow the SONAME major — the `0` in `libucodec0`
 tracks the library major version, like every Debian library. The CPack

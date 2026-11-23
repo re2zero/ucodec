@@ -1,3 +1,18 @@
+ucodec (0.3.1) unstable; urgency=medium
+
+  * Packaging: the EGL dma-buf helper now ships in the libucodec0 runtime
+    package instead of a separate libucodec-egl0 package. Both shared
+    libraries (libucodec.so and libucodec-egl.so) are versioned together
+    and upgraded in lockstep; libucodec-dev depends only on libucodec0.
+    The EGL helper remains a separate .so so the core library does not
+    link EGL/GLESv2; installing libucodec0 does now pull those runtime
+    dependencies. CPack and the debhelper recipe produce two debs
+    (runtime + dev) from the same payload. libucodec0 declares
+    Replaces/Breaks on libucodec-egl0 (<< 0.3.1) so upgrades from
+    0.3.0 take over the EGL files and retire the old package cleanly.
+
+ -- ucodec maintainers <ucodec@localhost>  Mon, 24 Nov 2026 08:30:00 +0800
+
 ucodec (0.3.0) unstable; urgency=medium
 
   * Milestone: libavcodec/libavutil/libavformat are gone. The CMake

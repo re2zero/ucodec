@@ -2,4 +2,5 @@
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 usr/bin/ucodec-probe
 usr/lib/*/libucodec.so.0*
+usr/lib/*/libucodec-egl.so.0*
 usr/share/doc/libucodec0/copyright

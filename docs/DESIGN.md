@@ -9,7 +9,7 @@
 
 ucodec 是 Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP9/AV1
 编解码公共库，纯 C++、无 Rust 依赖、CMake 构建、
-CPackDeb 出包（libucodec0 / libucodec-egl0 / libucodec-dev），面向 deepin/UOS（X11 与
+CPackDeb 出包（libucodec0 / libucodec-dev），面向 deepin/UOS（X11 与
 Wayland 采集/会话环境）。
 
 ### 能力边界（谁复用什么）
@@ -136,9 +136,11 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   布局走 modifier 通道（EGL_EXT_image_dma_buf_import_modifiers），
   显示端无 modifier 扩展且帧非线性时返回 0（诚实失败，不假装线性）。
   §5 预告的"shader detile"按此裁剪（vendor tiling 私有性太强）。
-- **EGL 独立成库**：libucodec-egl.so 只链 EGL+GLESv2，编码侧用户
-  无 EGL 依赖；deb 拆 libucodec-egl0 组件。核心库新硬依赖仅 libdrm
-  头文件（fourcc 常量）。
+- **EGL 独立成库**：libucodec-egl.so 只链 EGL+GLESv2，核心库不链
+  EGL，编码侧用户不在链接期引入 EGL 依赖。0.3.1 修订：运行时 deb
+  并入 libucodec0（不再单出 libucodec-egl0），安装期会随包带入
+  EGL/GLESv2 运行库；独立 `.so` 与零链接耦合保持不变。核心库新硬
+  依赖仅 libdrm 头文件（fourcc 常量）。
 - **probe 失败路径必须 vaTerminate**（S3 ASan 门禁抓的真 bug）：
   vaInitialize 失败后 libva 已分配 display/driver context，不
   vaTerminate 每节点漏 880B（libva 2.22 实测；失败路径调用安全）。
@@ -516,5 +518,5 @@ stub 短路）；`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`（S3 门禁）、
   零填充分配恢复"新进程"确定性（TESTING §软件参考确定性），库本身
   不做全局 allocator 干预。
 - **门禁**：Intel 直调机 ctest 31/31（含 VAAPI HEVC 编解码回环、
-  HEVC 逐像素交叉验证、EGL P010 导入、soak 与 e2e）；三包 CPack
-  出包与 ldd 无 libav* 检查见 TESTING §6。
+  HEVC 逐像素交叉验证、EGL P010 导入、soak 与 e2e）；CPack 两包
+  （runtime + dev）出包与 ldd 无 libav* 检查见 TESTING §6。

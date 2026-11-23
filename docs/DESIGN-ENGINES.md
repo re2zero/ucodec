@@ -950,7 +950,31 @@ libavformat 从构建、NEEDED、公共头、测试、示例、脚本中删除�
   e2e 编码/解码/dmabuf/record、soak_encode/soak_ra；nvenc_crossval
   无 NVENC 时诚实 SKIP）；P600 NVENC+Werror 机 31/31（NVDEC 10-bit
   HEVC/VP9 逐像素；4:2:2 拒绝形状在无 4:2:2 的 x265 构建上诚实
-  SKIP）；CPack 三包与 `ldd` 无 `libav*` 检查见 TESTING §6。
+  SKIP）；CPack 三包与 `ldd` 无 `libav*` 检查见 TESTING §6（0.3.1
+  起运行时包并为两包，见 §5.17）。
+
+## 5.17 0.3.1：运行时包合并（2026-11-24）
+
+- **动机**：0.3.0 的 `libucodec0` / `libucodec-egl0` 两个运行时包在
+  消费侧没有独立价值——两库同项目、同版本、同升级节奏，拆包只增加
+  安装与版本对齐成本。改为一个 `libucodec0` 承载全部随包 `.so`
+  （`libucodec.so` + `libucodec-egl.so` + `ucodec-probe`）。
+- **不合并 `.so`**：`libucodec-egl.so` 保持独立，核心库仍不链
+  EGL/GLESv2；合并的只是 deb 边界。代价 = 安装 `libucodec0` 会带入
+  `libegl1`/`libgles2` 的 Depends（不渲染进程不加载该 `.so`）。
+- **配方**：CMake 里 `ucodec-egl` 的 install 组件由 `egl` 改为
+  `runtime`，删除独立 copyright/文档目录；CPack 组件只剩
+  `runtime;dev`；debhelper 删除 `libucodec-egl0.install`，
+  `libucodec0.install` 收编 EGL 的 `.so.0*`；`libucodec-dev` 只依赖
+  `libucodec0`。升级路径：`libucodec0` 声明
+  `Replaces/Breaks: libucodec-egl0 (<< 0.3.1)`，从 0.3.0 升级时接管
+  文件并淘汰旧包。
+- **不变**：SONAME、ABI、公共头、`find_package` 导入目标
+  （`ucodec::ucodec` / `ucodec::ucodec-egl`）与库间链接关系。
+- **门禁**：CPack 默认/`+nvenc` 各出两包；runtime 包内容含两个
+  `.so` 与 probe；`dpkg-deb -I` 的 Depends 同时含编解码库与
+  EGL/GLESv2；`ldd libucodec.so` 仍无 EGL/`libav*`；`e2e_dev_config`
+  走 staged install 全闭环。
 
 ## 6. 风险与验证要点
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.3.0
+    VERSION 0.3.1
     DESCRIPTION "Linux hardware-first codec library (VAAPI/NVENC + direct software engines)"
     LANGUAGES C CXX)
 
@@ -31,8 +31,9 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 find_package(PkgConfig REQUIRED)
 find_package(LibVA REQUIRED COMPONENTS DRM)
 # S3: the EGL helper module makes libdrm headers + EGL + GLESv2 hard
-# requirements of the build (the module always compiles; players that do
-# not render simply do not link libucodec-egl).
+# requirements of the build. It is a separate .so so the core library
+# does not link EGL/GLESv2, but since 0.3.1 it ships in the same runtime
+# package as the core library (players that never render do not load it).
 find_package(LibDRM REQUIRED)
 find_package(EGL REQUIRED)
 find_package(GLES2 REQUIRED)
@@ -275,10 +276,11 @@ install(FILES include/ucodec/ucodec.h include/ucodec/ucodec_egl.h
         COMPONENT dev
 )
 
-# The EGL helper runtime is its own component: consumers that never render
-# stay free of the EGL/GLESv2 dependency chain.
+# The EGL helper runtime rides in the core runtime package (0.3.1): one
+# package carries every shipped .so, while the separate NEEDED set keeps
+# the core library free of EGL/GLESv2 at link time.
 install(TARGETS ucodec-egl EXPORT ucodecTargets
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT egl
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
             NAMELINK_COMPONENT dev
 )
 
@@ -323,10 +325,6 @@ install(FILES
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec${PROJECT_VERSION_MAJOR}
         COMPONENT runtime
-)
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
-        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec-egl${PROJECT_VERSION_MAJOR}
-        COMPONENT egl
 )
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec-dev
