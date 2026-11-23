@@ -4,18 +4,19 @@
 # E2E-2 encoder dmabuf input: two-pass zero-copy loopback driven by
 # encode_harness --dmabuf (pass A RAM encode -> dmabuf decode export ->
 # pass B encode_dmabuf). Machine-adaptive gate:
-#   VAAPI+VCE   -> "ok":        second pass encodes, raw file ffprobe-checked
+#   VAAPI+VCE   -> "ok":        second pass encodes, decoded by player_harness
 #   VAAPI noVCE -> "unsupported":every frame refused UNSUPPORTED, nothing faked
 #   no VAAPI    -> "not-run":    no dmabuf input exists; probe must agree
 # "partial"/"ok-empty"/mixed outcomes fail everywhere - this gate exists
 # to catch fake support, not to require hardware.
 set -euo pipefail
 
-ENC="${1:?usage: run_e2e_dmabuf_encode.sh <encode_harness> <probe_cli>}"
-PRB="${2:?usage: run_e2e_dmabuf_encode.sh <encode_harness> <probe_cli>}"
+ENC="${1:?usage: run_e2e_dmabuf_encode.sh <encode_harness> <probe_cli> <player_harness>}"
+PRB="${2:?usage: run_e2e_dmabuf_encode.sh <encode_harness> <probe_cli> <player_harness>}"
+PLY="${3:?usage: run_e2e_dmabuf_encode.sh <encode_harness> <probe_cli> <player_harness>}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-OUT="$WORK/e2e2.h264"
+OUT="$WORK/e2e2.ivf"
 
 summary="$("$ENC" --dmabuf -o "$OUT" -w 640 -h 360 -n 24 -f 24 -c h264)"
 echo "$summary"
@@ -33,9 +34,9 @@ if [ "$status" = "ok" ]; then
     [ "$frames" -gt 0 ] || { echo "FAIL: ok with zero dmabuf frames"; exit 1; }
     [ "${failures:-0}" -eq 0 ] || { echo "FAIL: import failures on ok path"; exit 1; }
     [ "$packets" -gt 0 ] || { echo "FAIL: no second-pass packets"; exit 1; }
-    ffprobe -v error -select_streams v -show_entries stream=codec_name,width,height \
-        -of csv=p=0 "$OUT" | grep -q "h264,640,360" \
-        || { echo "FAIL: ffprobe cannot validate second-pass stream"; exit 1; }
+    "$PLY" -i "$OUT" --expect-frames 24 --expect-w 640 --expect-h 360 \
+        > /dev/null \
+        || { echo "FAIL: second-pass stream does not decode"; exit 1; }
     echo "E2E-2 (encode_dmabuf zero-copy loop) OK"
 elif [ "$status" = "unsupported" ]; then
     # VCE-less VAAPI machine (e.g. r600): the refusal must be total.

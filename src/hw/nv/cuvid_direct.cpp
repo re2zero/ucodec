@@ -51,7 +51,7 @@ public:
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
         const cudaVideoCodec codec = cuvid_codec_for(cfg_.codec);
-        if (codec == cudaVideoCodec_NumCodecs || !desc_->nvdec_decoder) {
+        if (codec == cudaVideoCodec_NumCodecs) {
             err_ = "no cuvid decoder for " + cfg_.codec;
             if (reason) *reason = err_;
             return UCODEC_ERR_UNSUPPORTED;

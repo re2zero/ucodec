@@ -10,7 +10,7 @@
 set(CPACK_PACKAGE_NAME "ucodec")
 set(CPACK_PACKAGE_VENDOR "ucodec project")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
-    "Hardware-first H.264/HEVC codec library for Linux (VAAPI + software fallback)")
+    "Hardware-first H.264/HEVC/VP9/AV1 codec library for Linux (VAAPI + direct software engines)")
 # NVENC builds carry a "+nvenc" version suffix (S7, DESIGN §3.5 debt):
 # same SONAME, but the distribution artifact is unambiguous - default
 # and NVENC debs can share a directory, and the dev package's
@@ -34,7 +34,26 @@ set(CPACK_COMPONENTS_ALL runtime dev egl)
 set(CPACK_DEBIAN_RUNTIME_PACKAGE_NAME "libucodec${_soname_major}")
 set(CPACK_DEBIAN_RUNTIME_PACKAGE_SECTION "libs")
 set(CPACK_DEBIAN_RUNTIME_PACKAGE_PRIORITY "optional")
-# dpkg-shlibdeps computes Depends: libavcodec60, libva2, libdrm2, libc6 ...
+# dpkg-shlibdeps computes Depends: libva2, libdrm2, libx264*, libx265*,
+# libvpx*, libdav1d*, libde265*, libopenh264*, libSvtAv1Enc*, libc6 ...
+# Prefix-based builds (the no-root dpkg-deb -x path) keep those libraries
+# outside the system search paths; hand the dirs to dpkg-shlibdeps so the
+# NEEDED sonames resolve. Distro builds with dpkg-installed packages need
+# nothing here.
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS_PRIVATE_DIRS "")
+foreach(_dep_prefix IN ITEMS "${UCODEC_SW_DEPS_PREFIX}"
+        "${UCODEC_CODEC_DEPS_PREFIX}")
+    if(_dep_prefix)
+        foreach(_dep_libdir IN ITEMS
+                "${_dep_prefix}/usr/lib/x86_64-linux-gnu"
+                "${_dep_prefix}/usr/lib")
+            if(IS_DIRECTORY "${_dep_libdir}")
+                list(APPEND CPACK_DEBIAN_PACKAGE_SHLIBDEPS_PRIVATE_DIRS
+                     "${_dep_libdir}")
+            endif()
+        endforeach()
+    endif()
+endforeach()
 set(CPACK_DEBIAN_RUNTIME_PACKAGE_SHLIBDEPS ON)
 
 # -- egl: libucodec-egl<N> (S3) ------------------------------------------

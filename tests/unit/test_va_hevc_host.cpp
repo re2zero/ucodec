@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include "corpus_gen.h"
 #include <cstring>
 #include <dirent.h>
 #include <string>
@@ -555,7 +556,7 @@ std::vector<uint8_t> annexb(const std::vector<uint8_t>& nal) {
     return out;
 }
 
-/* x265 corpus shapes (ffmpeg CLI, machine-adaptive). */
+/* x265 corpus shapes (libx265 API via corpus_gen.h, machine-adaptive). */
 struct CorpusShape {
     const char* name;
     const char* x265_params;
@@ -574,12 +575,6 @@ const CorpusShape kCorpus[] = {
 
 const std::string& corpus_dir() {
     static const std::string dir = [] {
-        std::string ffmpeg = "ffmpeg";
-        if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-        if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0) {
-            fprintf(stderr, "[corpus] version check failed\n");
-            return std::string();
-        }
         char tmp[] = "/tmp/uc-e5b-host-XXXXXX";
         if (!::mkdtemp(tmp)) {
             fprintf(stderr, "[corpus] mkdtemp failed\n");
@@ -587,18 +582,15 @@ const std::string& corpus_dir() {
         }
         const std::string d = tmp;
         for (const CorpusShape& shape : kCorpus) {
+            int w = 0, h = 0;
+            if (!ucodec_corpus::parse_size(shape.size, &w, &h)) return std::string();
             const std::string params =
                 shape.x265_params[0]
                     ? std::string("keyint=16:min-keyint=16:") +
                           shape.x265_params
                     : std::string("keyint=16:min-keyint=16");
-            const std::string enc =
-                ffmpeg + " -y -f lavfi -i testsrc2=size=" + shape.size +
-                ":rate=30 -frames:v " + std::to_string(shape.frames) +
-                " -c:v libx265 -preset ultrafast -x265-params " + params +
-                " -f hevc " + d + "/" + shape.name + ".hevc" +
-                " >/dev/null 2>&1";
-            if (::system(enc.c_str()) != 0) {
+            if (!ucodec_corpus::encode_x265(d + "/" + shape.name + ".hevc",
+                                            w, h, shape.frames, params)) {
                 fprintf(stderr, "[corpus] encode failed: %s\n",
                         shape.name);
                 return std::string();
@@ -944,8 +936,8 @@ TEST(HevcHost, PpsExtensionTruncatedPayloadKept) {
      * eats the rbsp trailing bits (FFmpeg does the same - the stop bit
      * becomes curr_pic_ref), keeps the PPS with a tail warning. The
      * prefix fields stay intact so slice parsing stays in sync; the
-     * recorded payload markers then route the session (curr_pic_ref=1
-     * rides the wrapper via the session gate). */
+     * recorded payload markers then gate the session (curr_pic_ref=1 is
+     * declined by the contract gate). */
     const auto vps = annexb(write_vps());
     const auto sps = annexb(write_sps_for(40, 32));
     BitWriter w;
@@ -1002,7 +994,7 @@ TEST(HevcHost, SpsSccExtensionCurrPicRefShape) {
 /* ---- 2. x265 corpus matrix ---------------------------------------- */
 
 TEST(HevcHost, X265CorpusMatrix) {
-    if (corpus_dir().empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (corpus_dir().empty()) GTEST_SKIP() << "x265 encode unavailable";
     for (const CorpusShape& shape : kCorpus) {
         const std::vector<uint8_t> stream =
             read_file(corpus_dir() + "/" + shape.name + ".hevc");
@@ -1058,16 +1050,16 @@ TEST(HevcHost, ConformanceVectors) {
         const std::string name =
             path.substr(path.find_last_of('/') + 1);
         if (run.slice_failures > 0) {
-            /* parameter-set-level rejects are the wrapper's family:
-             * Syntax kind = the FFmpeg-equivalent reject shapes (this
-             * stage's own cross-check: ffmpeg rejects the same
-             * vectors - TSUNEQBD luma/chroma depth mismatch, EXT_A
-             * overread SPS); Contract kind = the VA-buffer capacity
-             * ceilings (tile grid). The PPS multilayer/3d/scc
-             * extensions parse through since section 5.13. Either way
-             * the chain hands the stream over - counted, not judged.
-             * Slice / DPB / ref-list failures are host bugs and must
-             * stay 0. */
+            /* parameter-set-level rejects are the software tail's
+             * family: Syntax kind = the reference-equivalent reject
+             * shapes (this stage's own cross-check: the reference
+             * decoder rejects the same vectors - TSUNEQBD luma/chroma
+             * depth mismatch, EXT_A overread SPS); Contract kind = the
+             * VA-buffer capacity ceilings (tile grid). The PPS
+             * multilayer/3d/scc extensions parse through since section
+             * 5.13. Either way the chain hands the stream over - counted,
+             * not judged. Slice / DPB / ref-list failures are host bugs
+             * and must stay 0. */
             const bool ps_reject =
                 run.first_error == "SPS" || run.first_error == "PPS" ||
                 run.first_error == "VPS" ||

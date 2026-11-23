@@ -5,20 +5,31 @@ Maintainer: ucodec maintainers <ucodec@localhost>
 Build-Depends:
  debhelper-compat (= 13),
  cmake,
- libavcodec-dev,
- libavutil-dev,
+ pkg-config,
  libva-dev,
+ libdrm-dev,
  libegl-dev,
- libgles-dev
+ libgles-dev,
+ libx264-dev,
+ libx265-dev,
+ libvpx-dev,
+ libdav1d-dev,
+ libopenh264-dev,
+ libde265-dev,
+ libsvtav1enc-dev
 Standards-Version: 4.6.2
 
 Package: libucodec0
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Description: Hardware-first H.264/HEVC codec library for Linux (runtime)
+Description: Hardware-first video codec library for Linux (runtime)
  ucodec is a Linux codec library that prefers hardware encode/decode
- (VA-API) and falls back automatically to software (libavcodec with
- x264/x265). The fallback chain is explicit and always reported.
+ (VA-API; NVENC/NVDEC when built with the vendor headers) and falls
+ back automatically to direct upstream software engines: x264/x265 for
+ H.264/HEVC encode, SVT-AV1 for AV1 encode, OpenH264/libde265 for
+ H.264/HEVC decode, libvpx for VP9 and dav1d for AV1 decode. The
+ fallback chain is explicit and always reported. No libavcodec /
+ libavformat / libavutil dependency is used.
  .
  This package provides the runtime library and the ucodec-probe
  capability discovery CLI.

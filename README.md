@@ -37,12 +37,21 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
 
 - Language: C++17 internals / C11 public headers
 - Build: CMake, component install, two deb packaging paths (below)
-- **FFmpeg is not version-pinned**: the library only touches the
-  libavcodec/libavutil hwframe/hwcontext API surface (VA-API hwaccel,
-  DRM_PRIME frame mapping, trial encode/decode) — fully validated on 6.1,
-  stable since 4.x. Portable to any FFmpeg build providing that surface.
-  The direct engines bind x264 / x265 / libvpx / dav1d and NVENC/NVDEC
-  without an FFmpeg version dependency.
+- **No FFmpeg / libavcodec / libavformat / libavutil dependency.**
+  Every chain slot is a direct engine:
+  - VA-API VLD decode for H.264 / HEVC / VP9 and direct VA encode for
+    H.264 / HEVC (`src/hw/va/`);
+  - NVENC / NVDEC through the driver SDK, dlopened at runtime
+    (optional build, `src/hw/nv/`);
+  - upstream software engines: x264 / x265 encode, SVT-AV1 encode,
+    OpenH264 / libde265 decode, libvpx VP9 encode+decode, dav1d AV1
+    decode (`src/sw/`).
+  The library links those codec libraries directly; only libva / libdrm /
+  EGL / GLESv2 stay out of the public headers.
+- Capabilities are claimed only where a direct engine exists. VA-API VP9 /
+  AV1 encode and VA-API AV1 decode are not offered (no direct engine); the
+  chain falls through to NVENC / software and the probe reports the
+  capability as 0.
 - libva / libdrm / EGL / GLESv2: runtime dynamic linking; nothing leaks
   into the public headers
 - NVENC/NVDEC: optional build (`-DUCODEC_ENABLE_NVENC=ON`), drivers
@@ -54,19 +63,20 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
 | Area | Status |
 |---|---|
 | This library | MIT OR Apache-2.0 |
-| Dependency licenses | libva / libdrm: MIT. FFmpeg: LGPL-2.1+ upstream — **note that some distro builds link GPL-2+ x264/x265 directly, which makes the combined work effectively GPL**. Harmless for FOSS consumers; proprietary callers need an LGPL-only FFmpeg build. |
-| Patent pools | H.264: moderate (single pool, ~$0.20/unit with the first 100k units/year free, core patents expiring). HEVC: **high** (three stacked pools, no free-content exemption — do FTO before commercial shipping). MP4 container: low (MPEG-4 Systems patents largely expired — and the library ships no muxer at all). |
+| Dependency licenses | libva / libdrm: MIT. libvpx / dav1d / OpenH264 / SVT-AV1: BSD-style. libde265: LGPL-3+. **x264 / x265 are GPL-2+ (commercial licenses available); linking them directly makes the combined binary effectively GPL-2+.** Distributions that need an MIT/Apache-only artifact must build without the x264/x265 engines. |
+| Patent pools | H.264: moderate (single pool, ~$0.20/unit with the first 100k units/year free, core patents expiring). HEVC: **high** (three stacked pools, no free-content exemption — do FTO before commercial shipping). AV1: royalty-free pool (AOMedia). MP4 container: low (MPEG-4 Systems patents largely expired — and the library ships no muxer at all). |
 | debs | every binary package ships `/usr/share/doc/<pkg>/copyright` |
 
 ## Build & verify
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # unit + E2E (33 tests)
+cd build && ctest        # unit + E2E
 ```
 
-Gates: default / NVENC+Werror / ASan builds 33/33; soak long-run stability
-(fd/RSS drift, double-gated); perf gate 1080p ≥ 60 FPS.
+Gates: default / NVENC+Werror / ASan builds (test count follows the build
+shape); soak long-run stability (fd/RSS drift, double-gated); perf gate
+1080p ≥ 60 FPS.
 
 ## Packaging (debs)
 
@@ -100,5 +110,6 @@ rename at a SONAME bump (`control`, `*.install`, changelog).
 ## Documents
 
 - [DESIGN](docs/DESIGN.md) — settled design decisions
+- [DESIGN-ENGINES](docs/DESIGN-ENGINES.md) — direct engine contract
 - [API](docs/API.md) — public API semantics
 - [TESTING](docs/TESTING.md) — test matrix & gates

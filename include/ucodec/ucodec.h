@@ -19,7 +19,7 @@ extern "C" {
 
 /* Keep in sync with project(ucodec VERSION ...) in CMakeLists.txt. */
 #define UCODEC_VERSION_MAJOR 0
-#define UCODEC_VERSION_MINOR 2
+#define UCODEC_VERSION_MINOR 3
 #define UCODEC_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */

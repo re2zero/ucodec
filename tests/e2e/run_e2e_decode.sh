@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
-# E2E-3 decode loop (RAM): encode a reference MP4, decode via
+# E2E-3 decode loop (RAM): encode a reference IVF, decode via
 # player_harness, verify frame count / format / PTS monotonicity.
 # E2E-5 fallback variant: E2E_FORCE_NO_HW=1.
 set -euo pipefail
@@ -10,7 +10,7 @@ ENC="${1:?usage: run_e2e_decode.sh <encode_harness> <player_harness>}"
 PLY="${2:?usage: run_e2e_decode.sh <encode_harness> <player_harness>}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-OUT="$WORK/e2e.mp4"
+OUT="$WORK/e2e.ivf"
 
 if [[ "${E2E_FORCE_NO_HW:-0}" == "1" ]]; then
     export UCODEC_FORCE_NO_HW=1

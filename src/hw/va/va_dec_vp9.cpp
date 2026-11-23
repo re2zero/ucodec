@@ -28,7 +28,7 @@
  * (the fallback machine's usual diet). */
 #include "../../decode/decoder_impl.h"
 
-#include "../../common/ffmpeg_util.h"
+#include "../../common/dmabuf_export.h"
 #include "../../common/uc_log.h"
 #include "../../parse/vp9_frame.h"
 #include "../../parse/vp9_refs.h"
@@ -607,7 +607,7 @@ private:
         if (cfg_.output == UCODEC_OUTPUT_DMABUF) {
             if (!cb.dmabuf) return true;
             ucodec_dmabuf_frame out{};
-            ff::DmabufHoldPtr hold;
+            DmabufHoldPtr hold;
             std::string err;
             if (!export_dmabuf_surface(dpy_, surfaces_[surface],
                                        geom_w_, geom_h_, &out, &hold,
@@ -618,9 +618,7 @@ private:
                 return false;
             }
             out.pts = pts;
-            ff::hwdownload_forbidden() = true;
             cb.dmabuf(&out, cb.user);
-            ff::hwdownload_forbidden() = false;
             delivery_failures_ = 0;
             return true;
         }

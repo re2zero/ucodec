@@ -24,7 +24,7 @@
  * and are not emitted as output. */
 #include "../../decode/decoder_impl.h"
 
-#include "../../common/ffmpeg_util.h"
+#include "../../common/dmabuf_export.h"
 #include "../../common/uc_log.h"
 #include "../../parse/h264_dpb.h"
 #include "../../parse/h264_ps.h"
@@ -722,7 +722,7 @@ private:
             if (cfg_.output == UCODEC_OUTPUT_DMABUF) {
                 if (!cb.dmabuf) continue;
                 ucodec_dmabuf_frame out{};
-                ff::DmabufHoldPtr hold;
+                DmabufHoldPtr hold;
                 std::string err;
                 if (!export_dmabuf_surface(dpy_, surfaces_[pic->slot],
                                            active_sps_.width(),
@@ -734,9 +734,7 @@ private:
                     continue;
                 }
                 out.pts = pic->pts;
-                ff::hwdownload_forbidden() = true;
                 cb.dmabuf(&out, cb.user);
-                ff::hwdownload_forbidden() = false;
                 delivery_failures_ = 0;
                 continue;
             }

@@ -23,83 +23,69 @@ void run_cuda_trials(ucodec_probe_result* pub, std::string* reason) {
 
 #else /* UCODEC_WITH_NVENC */
 
+#include "../decode/decoder_impl.h"
+#include "../encode/encoder_impl.h"
 #include "codec_table.h"
-#include "ffmpeg_util.h"
 
 #include <cstring>
+#include <vector>
 
 namespace ucodec {
 
 namespace {
 
-/* h264_nvenc accepts system-memory NV12 directly (the driver registers
- * the buffer as a sysmem input resource), so no hwframes context is
- * involved anywhere on the encode side. */
-bool trial_nvenc_encode(const char* encoder_name, int size) {
-    const AVCodec* codec = avcodec_find_encoder_by_name(encoder_name);
-    if (!codec) return false;
-    ff::CodecCtxPtr ctx(avcodec_alloc_context3(codec));
-    if (!ctx) return false;
-    ctx->time_base = AVRational{1, 25};
-    ctx->framerate = AVRational{25, 1};
-    ctx->width = size;
-    ctx->height = size;
-    ctx->pix_fmt = AV_PIX_FMT_NV12;
-    ctx->bit_rate = 500000;
-    ctx->max_b_frames = 0;
-    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
-
-    ff::FramePtr sw(av_frame_alloc());
-    sw->format = AV_PIX_FMT_NV12;
-    sw->width = size;
-    sw->height = size;
-    if (av_frame_get_buffer(sw.get(), 32) < 0) return false;
-    av_frame_make_writable(sw.get());
-    std::memset(sw->data[0], 0x80, static_cast<size_t>(sw->linesize[0]) * size);
-    std::memset(sw->data[1], 0x80,
-                static_cast<size_t>(sw->linesize[1]) * (size / 2));
-    sw->pict_type = AV_PICTURE_TYPE_NONE;
-    sw->pts = 0;
-
-    if (avcodec_send_frame(ctx.get(), sw.get()) < 0) return false;
-    if (avcodec_send_frame(ctx.get(), nullptr) < 0) return false;
-
-    ff::PacketPtr pkt(av_packet_alloc());
-    int got = 0;
-    while (true) {
-        int err = avcodec_receive_packet(ctx.get(), pkt.get());
-        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
-        if (err < 0) return false;
-        ++got;
-    }
-    return got > 0;
+bool nvenc_serves(const char* codec) {
+    return std::strcmp(codec, "h264") == 0 ||
+           std::strcmp(codec, "hevc") == 0 ||
+           std::strcmp(codec, "av1") == 0;
 }
 
-/* h264_cuvid without hw_device_ctx outputs system-memory NV12 (its
- * designed CLI mode), which is exactly the RAM contract of the probe. */
-bool trial_nvdec_decode(const char* decoder_name, const unsigned char* annexb,
-                        unsigned int len) {
-    const AVCodec* codec = avcodec_find_decoder_by_name(decoder_name);
-    if (!codec) return false;
-    ff::CodecCtxPtr ctx(avcodec_alloc_context3(codec));
-    if (!ctx) return false;
-    ctx->pkt_timebase = AVRational{1, 25};
-    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
+bool trial_nvenc_encode(const CodecDesc& d) {
+    if (!nvenc_serves(d.name)) return false;
+    EncConfig cfg;
+    cfg.codec = d.name;
+    cfg.width = d.nvenc_trial_size;
+    cfg.height = d.nvenc_trial_size;
+    cfg.fps = 25;
+    cfg.bitrate = 500000;
+    cfg.low_latency = true;
+    std::unique_ptr<IEncoderImpl> enc = create_nvenc_encoder(cfg, nullptr);
+    if (!enc) return false;
 
-    ff::PacketPtr pkt(av_packet_alloc());
-    ff::FramePtr frame(av_frame_alloc());
-    if (av_new_packet(pkt.get(), static_cast<int>(len)) < 0) return false;
-    std::memcpy(pkt->data, annexb, len);
-    if (avcodec_send_packet(ctx.get(), pkt.get()) < 0) return false;
-    avcodec_send_packet(ctx.get(), nullptr);
+    const int size = d.nvenc_trial_size;
+    std::vector<uint8_t> y(static_cast<size_t>(size) * size, 0x80);
+    std::vector<uint8_t> uv(static_cast<size_t>(size) * (size / 2), 0x80);
+    ucodec_frame frame{};
+    frame.data[0] = y.data();
+    frame.data[1] = uv.data();
+    frame.linesize[0] = size;
+    frame.linesize[1] = size;
+    frame.width = size;
+    frame.height = size;
+    frame.format = UCODEC_FMT_NV12;
+    int packets = 0;
+    PacketCb cb = [](const uint8_t*, int, int64_t, int64_t, int, void* u) {
+        ++*static_cast<int*>(u);
+    };
+    if (enc->encode_ram(&frame, cb, &packets) != UCODEC_OK) return false;
+    enc->flush(cb, &packets);
+    return packets > 0;
+}
 
+bool trial_nvdec_decode(const CodecDesc& d) {
+    DecConfig cfg;
+    cfg.codec = d.name;
+    cfg.output = UCODEC_OUTPUT_RAM;
+    std::unique_ptr<IDecoderImpl> dec = create_nvdec_decoder(cfg, nullptr);
+    if (!dec) return false;
     int frames = 0;
-    while (true) {
-        int err = avcodec_receive_frame(ctx.get(), frame.get());
-        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
-        if (err < 0) return false;
-        ++frames;
-    }
+    FrameCb cb;
+    cb.ram = [](const ucodec_frame*, void* user) {
+        ++*static_cast<int*>(user);
+    };
+    cb.user = &frames;
+    dec->decode(d.trial_stream, static_cast<int>(d.trial_stream_len), 0, cb);
+    dec->flush(cb);
     return frames > 0;
 }
 
@@ -112,28 +98,22 @@ void run_cuda_trials(ucodec_probe_result* pub, std::string* reason) {
         const CodecDesc* d = &codec_table()[i];
         ucodec_codec_caps* caps = &pub->codec_caps[i];
 
-        caps->nvenc = (d->nvenc_encoder &&
-                       trial_nvenc_encode(d->nvenc_encoder,
-                                          d->nvenc_trial_size))
-                          ? 1
-                          : 0;
+        const bool enc_claimed = nvenc_serves(d->name);
+        caps->nvenc = (enc_claimed && trial_nvenc_encode(*d)) ? 1 : 0;
         if (caps->nvenc) pub->has_nvenc = 1;
-        ULOG_INFO("probe: trial encode %s: %s",
-                  d->nvenc_encoder ? d->nvenc_encoder : "-",
-                  caps->nvenc ? "ok" : "fail");
+        ULOG_INFO("probe: trial encode %s/nvenc: %s", d->name,
+                  enc_claimed ? (caps->nvenc ? "ok" : "fail") : "not-claimed");
         if (reason)
             *reason += std::string("nvenc-enc-") + d->name + "=" +
-                       (caps->nvenc ? "ok" : "fail") + ";";
+                       (enc_claimed ? (caps->nvenc ? "ok" : "fail")
+                                    : "not-claimed") + ";";
 
-        caps->nvdec = (d->nvdec_decoder && d->trial_stream &&
-                       d->trial_stream_len > 0 &&
-                       trial_nvdec_decode(d->nvdec_decoder, d->trial_stream,
-                                          d->trial_stream_len))
+        caps->nvdec = (d->trial_stream && d->trial_stream_len > 0 &&
+                       trial_nvdec_decode(*d))
                           ? 1
                           : 0;
         if (caps->nvdec) pub->has_nvdec = 1;
-        ULOG_INFO("probe: trial decode %s: %s",
-                  d->nvdec_decoder ? d->nvdec_decoder : "-",
+        ULOG_INFO("probe: trial decode %s/nvdec: %s", d->name,
                   caps->nvdec ? "ok" : "fail");
         if (reason)
             *reason += std::string("nvdec-dec-") + d->name + "=" +

@@ -3,21 +3,22 @@
 /* Direct VAAPI H.264 encoder (E4 landed, docs/DESIGN-ENGINES.md
  * section 5.9): vaCreateConfig/Context + self-generated SPS/PPS
  * (CAVLC bit writer) + VAEnc*ParameterBuffer submission, serving the
- * "va" chain slot for h264 (the hevc leg keeps the wrapper until its
- * direct encoder lands; the adapter dispatches by codec). Session-12
+ * "va" chain slot for h264 (the hevc leg has its own direct encoder in
+ * va_enc_hevc.cpp; the registry dispatches by codec). Session-12
  * blocker root causes recorded in section 5.9: pic_fields drives the
  * driver's entropy/transform/frame-type state, and the PPS field
  * order must follow spec 7.3.2.2 (second_chroma last).
  *
- * Session shapes covered = the wrapper's effective ones (E2/E4
- * evidence): bf=0 (iHD quirk, VAAPI bf=0 per DESIGN 3.10), one slice
- * per frame, POC type 2, log2_max_frame_num 12 bits (GOP wrap-free),
- * intra_idr_period = session GOP, High profile (CABAC + 8x8), VBR
- * with per-session VBV (LL sessions: one-frame VBV per the wrapper's
- * rc_buffer_size mapping), hevc LL CBR is the hevc leg's business.
- * The bitstream shape deviation vs the wrapper: no SEI (identifier/
- * timing/recovery) and no HRD in VUI - the decode-lossless gate does
- * not need them, and the wrapper's SEI set was not parity-tested.
+ * Session shapes covered = the historical libavcodec wrapper's
+ * effective ones (E2/E4 evidence): bf=0 (iHD quirk, VAAPI bf=0 per
+ * DESIGN 3.10), one slice per frame, POC type 2, log2_max_frame_num
+ * 12 bits (GOP wrap-free), intra_idr_period = session GOP, High
+ * profile (CABAC + 8x8), VBR with per-session VBV (LL sessions: one-frame
+ * VBV per the wrapper's rc_buffer_size mapping), hevc LL CBR is the
+ * hevc leg's business. Bitstream shape deviation vs the wrapper: no SEI
+ * (identifier/timing/recovery) and no HRD in VUI - the decode-lossless
+ * gate does not need them, and the wrapper's SEI set was not
+ * parity-tested.
  *
  * Flow per frame (libavutil/vaapi_encode.c shape): vaBeginPicture on
  * the input surface -> render misc/seq params, picture params, packed
@@ -51,7 +52,7 @@ using va::rbsp_to_ebsp;
 
 namespace {
 
-constexpr int kPoolSize = 4; /* input/recon surfaces */
+constexpr int kPoolSize = 8; /* input/recon surfaces */
 
 /* Compact H.264 level table (idc, MaxMBPS, MaxFS, MaxBR kbps) - the
  * subset covering 240p..4K30 at the bitrates this library runs. */
@@ -216,7 +217,14 @@ std::vector<uint8_t> write_slice_header(bool idr, bool reference,
     w.ue(0); /* disable_deblocking_filter_idc */
     w.se(0); /* slice_alpha_c0_offset_div2 */
     w.se(0); /* slice_beta_offset_div2 */
-    w.rbsp_trailing();
+    /* NOT a complete RBSP: the driver appends slice_data() to these
+     * bits. CABAC pads the header with cabac_alignment_one_bit (1s) up
+     * to the next byte; when the last field already lands on a byte
+     * boundary nothing is added. rbsp_trailing_bits() here inserts a
+     * full 0x80 byte on those pictures and shifts slice data by one
+     * byte - the idr_pic_id=3 (ue = 5 bits, 40-bit header) case that
+     * broke every 4th IDR of a long run. */
+    while (w.bit_count() % 8) w.u1(1);
     return rbsp_to_ebsp(w.bits());
 }
 
@@ -236,7 +244,7 @@ public:
             cfg_.bitrate / static_cast<int64_t>(cfg_.fps ? cfg_.fps : 30);
         coded_size_ = static_cast<int>(std::min<int64_t>(
             std::max<int64_t>(per_frame * 4, 512 * 1024), 8 * 1024 * 1024));
-        if (cfg_.codec != "h264" || !desc_->vaapi_encoder) {
+        if (cfg_.codec != "h264") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "direct va encoder serves h264 only");
         }
@@ -559,6 +567,12 @@ private:
                                      PacketCb cb, void* user) {
         const bool idr = ::getenv("UCODEC_VA_ALLIDR") != nullptr ||
                          frame_num_ == 0 || frames_since_idr_ >= gop();
+        /* H.264 7.4.3: the frame_num of an IDR picture shall be 0. The
+         * session counter is rebased on every IDR so the stream follows
+         * that rule (a monotonically growing counter across IDRs puts
+         * frame_num gaps into the reference marking - long 1080p runs
+         * then failed to decode around the second/third GOP). */
+        const int cur_frame_num = idr ? 0 : frame_num_;
         std::vector<VABufferID> bufs;
         auto cleanup = [&]() {
             for (VABufferID id : bufs)
@@ -650,7 +664,7 @@ private:
          * syntax but must not drift from what the decoder derives). */
         vpic.CurrPic.picture_id = pools_[1][recon_idx_];
         vpic.CurrPic.flags = 0;
-        vpic.CurrPic.frame_idx = static_cast<int>(frame_num_);
+        vpic.CurrPic.frame_idx = cur_frame_num;
         vpic.CurrPic.TopFieldOrderCnt = idr ? 0 : pic_order_cnt_;
         vpic.CurrPic.BottomFieldOrderCnt = idr ? 0 : pic_order_cnt_;
         vpic.pic_parameter_set_id = 0;
@@ -677,23 +691,24 @@ private:
          * (sliding-window with max_num_ref_frames=1). */
         vpic.pic_fields.bits.idr_pic_flag = idr ? 1 : 0;
         vpic.pic_fields.bits.reference_pic_flag = 1;
-        vpic.frame_num = static_cast<uint16_t>(frame_num_);
-        if (last_recon_ != VA_INVALID_ID) {
-            vpic.ReferenceFrames[0].picture_id = last_recon_;
-            vpic.ReferenceFrames[0].flags =
-                VA_PICTURE_H264_SHORT_TERM_REFERENCE;
-            vpic.ReferenceFrames[0].frame_idx =
-                static_cast<int>(frame_num_ - 1);
-            vpic.ReferenceFrames[0].TopFieldOrderCnt = prev_poc_;
-            vpic.ReferenceFrames[0].BottomFieldOrderCnt = prev_poc_;
-        }
+        vpic.frame_num = static_cast<uint16_t>(cur_frame_num);
         /* All 16 entries invalidated first (the wrapper's shape) - a
          * zero-initialized entry is NOT invalid: picture_id 0 is a
          * live surface id and the driver would register it as a
-         * phantom DPB reference. */
+         * phantom DPB reference. The live reference is filled in after
+         * the wipe: filling first left every P picture with an invalid
+         * reference (ordering bug caught by the 1800-frame soak). */
         for (int i = 0; i < 16; ++i) {
             vpic.ReferenceFrames[i].picture_id = VA_INVALID_ID;
             vpic.ReferenceFrames[i].flags = VA_PICTURE_H264_INVALID;
+        }
+        if (!idr && last_recon_ != VA_INVALID_ID) {
+            vpic.ReferenceFrames[0].picture_id = last_recon_;
+            vpic.ReferenceFrames[0].flags =
+                VA_PICTURE_H264_SHORT_TERM_REFERENCE;
+            vpic.ReferenceFrames[0].frame_idx = cur_frame_num - 1;
+            vpic.ReferenceFrames[0].TopFieldOrderCnt = prev_poc_;
+            vpic.ReferenceFrames[0].BottomFieldOrderCnt = prev_poc_;
         }
         for (int i = 0; i < 32; ++i) {
             vslice.RefPicList0[i].picture_id = VA_INVALID_ID;
@@ -770,7 +785,7 @@ private:
         {
             const uint8_t sc[4] = {0, 0, 0, 1};
             std::vector<uint8_t> sh = write_slice_header(
-                idr, /*reference=*/true, frame_num_, idr_pic_id_);
+                idr, /*reference=*/true, cur_frame_num, idr_pic_id_);
             sh.insert(sh.begin(), sc, sc + 4);
             slice_header_ = std::move(sh);
         }
@@ -874,7 +889,7 @@ private:
         /* Type-2 derivation: references run 0,2,4.. (2x frame_num);
          * the next picture after an IDR starts at POC 2. */
         pic_order_cnt_ = idr ? 2 : pic_order_cnt_ + 2;
-        ++frame_num_;
+        frame_num_ = idr ? 1 : frame_num_ + 1;
         if (idr) {
             frames_since_idr_ = 0;
             idr_pic_id_ = (idr_pic_id_ + 1) & 0xffff;

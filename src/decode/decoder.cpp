@@ -7,7 +7,6 @@
 #include "decoder_impl.h"
 
 #include "../common/codec_table.h"
-#include "../common/ffmpeg_util.h"
 #include "../common/handle_registry.h"
 #include "../common/probe.h"
 #include "../common/uc_log.h"
@@ -73,7 +72,7 @@ bool validate_dec_config(const ucodec_dec_config* c, DecConfig* out,
         c->packet_format == UCODEC_PKTS_LENGTH_PREFIXED;
     if (out->length_prefixed) {
         const CodecDesc* d = find_codec(codec);
-        if (d && d->mp4_bsf) {
+        if (d && d->mp4_to_annexb) {
             /* h264/hevc: the bsf injects the parameter sets stored in
              * extradata, so without a blob there is nothing to convert
              * from - a config error, not a runtime one. */
@@ -111,15 +110,14 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
     /* B2 (E3): length-prefixed h264/hevc sessions own their direct
      * MP4 -> Annex-B converter up front - a malformed extradata blob
      * is a config error, reported before any path work happens.
-     * vp9/av1 rows (no mp4_bsf tag) pass through: both modes are
+     * vp9/av1 rows (no NAL length prefixes) pass through: both modes are
      * already the elementary form. */
     if (cfg.length_prefixed) {
         const ucodec::CodecDesc* d = ucodec::find_codec(cfg.codec);
-        if (d && d->mp4_bsf) {
+        if (d && d->mp4_to_annexb) {
             const ucodec::parse::Mp4ToAnnexb::Family fam =
-                std::strcmp(d->mp4_bsf, "hevc_mp4toannexb") == 0
-                    ? ucodec::parse::Mp4ToAnnexb::Family::Hevc
-                    : ucodec::parse::Mp4ToAnnexb::Family::H264;
+                cfg.codec == "hevc" ? ucodec::parse::Mp4ToAnnexb::Family::Hevc
+                                    : ucodec::parse::Mp4ToAnnexb::Family::H264;
             if (!dec->lpc.init(
                     fam, cfg.extradata.data(),
                     static_cast<int>(cfg.extradata.size()))) {

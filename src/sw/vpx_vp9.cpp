@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct libvpx VP9 engine (E2, DESIGN-ENGINES.md section 5): encoder
- * + decoder bound to upstream libvpx instead of the libavcodec wrapper.
- * Fills the "vpx-vp9" chain slot; the wrapper stays as the ff-vp9
- * comparison engine (decision 1.2) - note the wrapper's encoder is not
- * in every libavcodec build (B1: absent from this distro), so the
- * encoder crossval self-skips there while the decode crossval (native
- * FFmpeg vp9 decoder vs libvpx) gates pixel-exact everywhere.
+ * + decoder bound to upstream libvpx. Fills the "vpx-vp9" chain slot;
+ * the libavcodec wrapper that used to back the ff-vp9 comparison engine
+ * was removed in 0.3.0.
  *
- * Encoder config = vpx defaults + the wrapper's effective shape
- * (n6.1 libvpxenc.c): timebase 1/fps, target bitrate kbps, kf_max_dist
- * = the session GOP, threads = UCODEC_ENC_THREADS or cpu count,
- * VP8E_SET_CPUUSED = 8 (low latency) / 4 (recording), deadline
+ * Encoder config = vpx defaults + the historical wrapper's effective
+ * shape (n6.1 libvpxenc.c): timebase 1/fps, target bitrate kbps,
+ * kf_max_dist = the session GOP, threads = UCODEC_ENC_THREADS or cpu
+ * count, VP8E_SET_CPUUSED = 8 (low latency) / 4 (recording), deadline
  * realtime/good per the codec row's option lists. Decoder = vpx
  * defaults + threads, NULL-decode drains (libvpxdec.c shape). */
 #include "../encode/encoder_impl.h"
@@ -52,7 +49,7 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
-        if (cfg_.codec != "vp9" || !desc_->sw_encoder) {
+        if (cfg_.codec != "vp9") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "vpx engine serves vp9 only");
         }
@@ -237,8 +234,15 @@ private:
     }
 
     void deliver(const vpx_image_t* img, int64_t pts, const FrameCb& cb) {
-        if (img->fmt != VPX_IMG_FMT_I420) {
-            err_ = "vpx direct: I420 output only (honest refusal)";
+        /* 10-bit streams (Profile 2) come back as I42016: same planar
+         * layout with 16-bit samples in the low bits - the
+         * UCODEC_FMT_YUV420P10 face. */
+        const bool ten_bit =
+            (img->fmt & VPX_IMG_FMT_HIGHBITDEPTH) != 0;
+        const int base_fmt =
+            static_cast<int>(img->fmt) & ~VPX_IMG_FMT_HIGHBITDEPTH;
+        if (base_fmt != VPX_IMG_FMT_I420) {
+            err_ = "vpx direct: I420 8/10-bit output only (honest refusal)";
             ULOG_WARN("vpx-direct: %s", err_.c_str());
             return;
         }
@@ -249,7 +253,8 @@ private:
         out.linesize[1] = static_cast<int>(img->stride[VPX_PLANE_U]);
         out.data[2] = img->planes[VPX_PLANE_V];
         out.linesize[2] = static_cast<int>(img->stride[VPX_PLANE_V]);
-        out.format = UCODEC_FMT_YUV420P;
+        out.format =
+            ten_bit ? UCODEC_FMT_YUV420P10 : UCODEC_FMT_YUV420P;
         out.width = static_cast<int>(img->d_w);
         out.height = static_cast<int>(img->d_h);
         out.pts = pts;

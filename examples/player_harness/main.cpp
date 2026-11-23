@@ -7,18 +7,12 @@
  * additionally imports the first dmabuf frame via ucodec_egl into an
  * offscreen GLES2 context and samples one pixel (zero-copy sanity).
  *
- * usage: player_harness -i in.mp4 [--expect-frames N] [--expect-w W]
+ * usage: player_harness -i in.ivf [--expect-frames N] [--expect-w W]
  *                        [--expect-h H] [--expect-fmt yuv420p|nv12]
  *                        [--sw] [--codec h264|hevc] [--dmabuf] [--egl]
  * Prints JSON summary; exit 1 on expectation mismatch. */
 #include "ucodec/ucodec.h"
 #include "ucodec/ucodec_egl.h"
-
-extern "C" {
-#include <libavcodec/bsf.h>
-#include <libavformat/avformat.h>
-#include <libavutil/avutil.h>
-}
 
 #include <cctype>
 #include <cstdio>
@@ -26,6 +20,7 @@ extern "C" {
 #include <cstring>
 #include <fcntl.h>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -56,7 +51,7 @@ Args parse(int argc, char** argv) {
         else if (s == "--egl") a.egl = true;
         else { std::fprintf(stderr, "unknown arg %s\n", s.c_str()); std::exit(2); }
     }
-    if (a.in.empty()) { std::fprintf(stderr, "usage: player_harness -i in.mp4\n"); std::exit(2); }
+    if (a.in.empty()) { std::fprintf(stderr, "usage: player_harness -i in.ivf\n"); std::exit(2); }
     if (a.egl && !a.dmabuf) { std::fprintf(stderr, "--egl requires --dmabuf\n"); std::exit(2); }
     return a;
 }
@@ -241,6 +236,68 @@ struct Sink {
     }
 };
 
+/* Minimal IVF reader: frame boundaries are explicit for every codec, so
+ * the harness needs no external demuxer or bitstream filter. */
+struct IvfReader {
+    FILE* f = nullptr;
+    std::string codec;
+    int width = 0;
+    int height = 0;
+
+    static uint16_t get16(const uint8_t* p) {
+        return static_cast<uint16_t>(p[0] | (p[1] << 8));
+    }
+    static uint32_t get32(const uint8_t* p) {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    }
+
+    bool open(const std::string& path) {
+        f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        uint8_t hdr[32];
+        if (std::fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+            std::memcmp(hdr, "DKIF", 4) != 0) {
+            close();
+            return false;
+        }
+        char tag[5] = {0};
+        std::memcpy(tag, hdr + 8, 4);
+        if (std::strcmp(tag, "H264") == 0) codec = "h264";
+        else if (std::strcmp(tag, "HEVC") == 0) codec = "hevc";
+        else if (std::strcmp(tag, "VP90") == 0) codec = "vp9";
+        else if (std::strcmp(tag, "AV01") == 0) codec = "av1";
+        else {
+            close();
+            return false;
+        }
+        width = get16(hdr + 12);
+        height = get16(hdr + 14);
+        return true;
+    }
+
+    bool next(std::vector<uint8_t>* out, int64_t* pts) {
+        uint8_t fh[12];
+        const size_t n = std::fread(fh, 1, sizeof(fh), f);
+        if (n != sizeof(fh)) return false;
+        const uint32_t size = get32(fh);
+        uint64_t p = 0;
+        for (int i = 0; i < 8; ++i)
+            p |= static_cast<uint64_t>(fh[4 + i]) << (8 * i);
+        out->resize(size);
+        if (size && std::fread(out->data(), 1, size, f) != size) return false;
+        *pts = static_cast<int64_t>(p);
+        return true;
+    }
+
+    void close() {
+        if (f) std::fclose(f);
+        f = nullptr;
+    }
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -250,23 +307,12 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    AVFormatContext* fmt = nullptr;
-    if (avformat_open_input(&fmt, a.in.c_str(), nullptr, nullptr) < 0) {
-        std::fprintf(stderr, "cannot open %s\n", a.in.c_str());
+    IvfReader reader;
+    if (!reader.open(a.in)) {
+        std::fprintf(stderr, "cannot open %s (IVF expected)\n", a.in.c_str());
         return 1;
     }
-    if (avformat_find_stream_info(fmt, nullptr) < 0) {
-        std::fprintf(stderr, "no stream info\n");
-        return 1;
-    }
-    int vi = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (vi < 0) {
-        std::fprintf(stderr, "no video stream\n");
-        return 1;
-    }
-    AVStream* vs = fmt->streams[vi];
-    const char* src_codec =
-        vs->codecpar->codec_id == AV_CODEC_ID_HEVC ? "hevc" : "h264";
+    const char* src_codec = reader.codec.c_str();
 
     EglOffscreen egl;
     bool egl_ready = false;
@@ -286,6 +332,7 @@ int main(int argc, char** argv) {
     ucodec_status st = ucodec_decoder_create(&dc, &dec);
     if (st != UCODEC_OK) {
         std::fprintf(stderr, "decoder create failed: %d\n", (int)st);
+        reader.close();
         return 1;
     }
 
@@ -294,52 +341,15 @@ int main(int argc, char** argv) {
     if (a.dmabuf) ucodec_decoder_set_dmabuf_cb(dec, Sink::dmabuf, &sink);
     else ucodec_decoder_set_ram_cb(dec, Sink::ram, &sink);
 
-    AVPacket* pkt = av_packet_alloc();
-    if (!pkt) return 1;
-    /* Demuxed packets may be AVCC/hvcc (length-prefixed); the library
-     * API takes Annex-B. Conversion is demux-side responsibility, so it
-     * lives here in the harness, not in libucodec. */
-    AVBSFContext* bsf = nullptr;
-    const char* bsf_name =
-        std::strcmp(src_codec, "hevc") == 0 ? "hevc_mp4toannexb" : "h264_mp4toannexb";
-    const AVBitStreamFilter* filter = av_bsf_get_by_name(bsf_name);
-    bool have_bsf = filter && av_bsf_alloc(filter, &bsf) >= 0;
-    if (have_bsf) {
-        avcodec_parameters_copy(bsf->par_in, vs->codecpar);
-        if (av_bsf_init(bsf) < 0) {
-            av_bsf_free(&bsf);
-            bsf = nullptr;
-            have_bsf = false;
-        }
+    std::vector<uint8_t> pkt;
+    int64_t pts = 0;
+    while (reader.next(&pkt, &pts)) {
+        ucodec_status s = ucodec_decoder_decode(
+            dec, pkt.data(), static_cast<int>(pkt.size()), pts);
+        if (s != UCODEC_OK)
+            std::fprintf(stderr, "decode packet error: %d\n", (int)s);
     }
-
-    while (av_read_frame(fmt, pkt) >= 0) {
-        if (pkt->stream_index == vi) {
-            /* stream timebase ticks: strictly increasing, keeps the
-             * harness's monotonicity check meaningful */
-            int64_t pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
-            if (pts == AV_NOPTS_VALUE) pts = sink.frames;
-            if (bsf) {
-                if (av_bsf_send_packet(bsf, pkt) >= 0) {
-                    while (av_bsf_receive_packet(bsf, pkt) >= 0) {
-                        ucodec_status s =
-                            ucodec_decoder_decode(dec, pkt->data, pkt->size, pts);
-                        if (s != UCODEC_OK)
-                            std::fprintf(stderr, "decode packet error: %d\n", (int)s);
-                        av_packet_unref(pkt);
-                    }
-                }
-            } else {
-                ucodec_status s =
-                    ucodec_decoder_decode(dec, pkt->data, pkt->size, pts);
-                if (s != UCODEC_OK)
-                    std::fprintf(stderr, "decode packet error: %d\n", (int)s);
-            }
-        }
-        av_packet_unref(pkt);
-    }
-    av_packet_free(&pkt);
-    if (bsf) av_bsf_free(&bsf);
+    reader.close();
     ucodec_decoder_flush(dec);
 
     const char* path = "sw";
@@ -380,6 +390,5 @@ int main(int argc, char** argv) {
     if (a.egl && egl_ready && sink.frames > 0 && !sink.egl_ok) fail = true;
 
     ucodec_decoder_destroy(dec);
-    avformat_close_input(&fmt);
     return fail ? 1 : 0;
 }

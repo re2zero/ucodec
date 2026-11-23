@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct dav1d engine (E2, DESIGN-ENGINES.md section 5): the AV1
- * decoder bound to upstream dav1d instead of the libavcodec wrapper.
- * Fills the "dav1d" chain slot; the wrapper stays as the ff-av1
- * comparison engine (decision 1.2), cross-validated pixel-exact by
- * the sw_crossval tests.
+ * decoder bound to upstream dav1d. Fills the "dav1d" chain slot; the
+ * libavcodec wrapper that used to back the ff-av1 comparison engine was
+ * removed in 0.3.0.
  *
- * Settings mirror the wrapper's effective shape (n6.1 libdav1d.c):
- * defaults everywhere - n_threads 0 (auto), apply_grain 1, all_layers
- * 0 (the wrapper's option default) - so decode output is the same
- * dav1d output. 8-bit I420 output only (p.bpc == 8), matching the
- * wrapper's yuv420p delivery. */
+ * Settings mirror the historical wrapper's effective shape (n6.1
+ * libdav1d.c): defaults everywhere - n_threads 0 (auto), apply_grain 1,
+ * all_layers 0 (the wrapper's option default) - so decode output is the
+ * same dav1d output. 8/10-bit I420: 8-bit maps to YUV420P, 10-bit to
+ * the YUV420P10 public face (dav1d's 16-bit samples are low-bit
+ * aligned). */
 #include "../decode/decoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -32,7 +32,7 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
-        if (cfg_.codec != "av1" || !desc_->sw_decoder) {
+        if (cfg_.codec != "av1") {
             err_ = "dav1d engine serves av1 only";
             if (reason) *reason = err_;
             return UCODEC_ERR_UNSUPPORTED;
@@ -119,8 +119,9 @@ private:
     }
 
     void deliver(const Dav1dPicture& pic, const FrameCb& cb) {
-        if (pic.p.bpc != 8 || pic.p.layout != DAV1D_PIXEL_LAYOUT_I420) {
-            err_ = "dav1d direct: 8-bit I420 output only (honest refusal)";
+        if (pic.p.layout != DAV1D_PIXEL_LAYOUT_I420 ||
+            (pic.p.bpc != 8 && pic.p.bpc != 10)) {
+            err_ = "dav1d direct: 8/10-bit I420 output only (honest refusal)";
             ULOG_WARN("dav1d-direct: %s", err_.c_str());
             return; /* frame dropped, session stays usable */
         }
@@ -131,7 +132,8 @@ private:
         out.linesize[1] = static_cast<int>(pic.stride[1]);
         out.data[2] = static_cast<uint8_t*>(pic.data[2]);
         out.linesize[2] = static_cast<int>(pic.stride[1]);
-        out.format = UCODEC_FMT_YUV420P;
+        out.format =
+            pic.p.bpc == 10 ? UCODEC_FMT_YUV420P10 : UCODEC_FMT_YUV420P;
         out.width = pic.p.w;
         out.height = pic.p.h;
         out.pts = pic.m.timestamp == INT64_MIN

@@ -18,10 +18,37 @@
 #include <cstdlib>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <memory>
 #include <string>
 #include <vector>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 namespace ucodec_crossval {
+
+/* libde265 1.0.16 reads uninitialized heap in a few B-picture paths
+ * (temporal MV prediction when the collocated picture is intra). A
+ * fresh process hands it zero pages; once libva/iHD has allocated and
+ * freed memory in the same process, the recycled bytes change that
+ * reconstruction (measured: three non-reference B frames per GOP in
+ * the E5b corpus). Zero-filling new allocations for the reference
+ * decode restores the pristine-process result without touching the
+ * engine under test. glibc-only; other libcs keep native behavior. */
+struct HeapFillScope {
+    int saved = 0;
+#ifdef __GLIBC__
+    explicit HeapFillScope(int fill) {
+        const char* env = ::getenv("MALLOC_PERTURB_");
+        saved = env ? std::atoi(env) : 0;
+        ::mallopt(M_PERTURB, fill); /* 255 => allocated bytes are 0x00 */
+    }
+    ~HeapFillScope() { ::mallopt(M_PERTURB, saved); }
+#else
+    explicit HeapFillScope(int) {}
+#endif
+};
 
 using ucodec_test::AnnexbView;
 using ucodec_test::FrameSink;
@@ -33,13 +60,10 @@ namespace testvec = ::ucodec::testvec;
 
 /* Annex-B access-unit grouping (the direct decoders' delivery
  * contract): a new AU starts at a slice NAL with first_mb==0; NALs
- * between pictures attach to the current AU. libavcodec's parser
- * tolerates per-NAL feeding, the direct engines require whole AUs. */
-/* Annex-B access-unit grouping (the direct decoders' delivery
- * contract): a new AU starts at a slice NAL with first_mb==0;
- * parameter-set NALs ride the following picture's AU (the container
- * extradata shape). Returns copied buffers - the wrapper side needs
- * contiguous packets with their start codes. */
+ * between pictures attach to the current AU, parameter-set NALs ride
+ * the following picture's AU (the container extradata shape). The
+ * direct engines require whole AUs, so return copied buffers with their
+ * start codes. */
 inline std::vector<std::vector<uint8_t>> split_annexb_aus(
     const uint8_t* data, size_t len) {
     std::vector<AnnexbView> nals = split_annexb(data, len);
@@ -160,6 +184,9 @@ inline std::vector<FrameSink::Frame> decode_with(const char* engine_id,
                                                  const char* codec,
                                                  const unsigned char* stream,
                                                  unsigned len) {
+    std::unique_ptr<HeapFillScope> ref_fill;
+    if (std::strcmp(engine_id, "de265") == 0)
+        ref_fill = std::make_unique<HeapFillScope>(255);
     const ucodec::EngineDesc* ed = ucodec::find_engine(engine_id);
     if (!ed || !ed->create_decoder) {
         if (::getenv("E5CVDbg"))
@@ -248,7 +275,7 @@ inline std::vector<FrameSink::Frame> decode_with(const char* engine_id,
 }
 
 /* Debug aid: dump both streams when the bit-exact gate trips, for
- * offline decode comparison (ffmpeg CLI). */
+ * offline decode comparison with an external decoder. */
 inline void dump_streams(const std::vector<Packet>& direct,
                          const std::vector<Packet>& ff,
                          const char* shape) {
@@ -374,15 +401,25 @@ inline void compare_frames(const std::vector<FrameSink::Frame>& direct,
                                  : ff[k];
             const auto& pl = direct[k].format == UCODEC_FMT_NV12 ? ff[k]
                                                                  : direct[k];
-            for (int y = 0; y < nv.height; ++y)
-                ASSERT_EQ(0, std::memcmp(nv.planes[0].data() +
-                                             static_cast<size_t>(y) *
-                                                 nv.linesize[0],
-                                         pl.planes[0].data() +
-                                             static_cast<size_t>(y) *
-                                                 pl.linesize[0],
-                                         static_cast<size_t>(nv.width)))
-                    << "luma differs at frame " << k << " row " << y;
+            for (int y = 0; y < nv.height; ++y) {
+                const uint8_t* a =
+                    nv.planes[0].data() + static_cast<size_t>(y) * nv.linesize[0];
+                const uint8_t* b =
+                    pl.planes[0].data() + static_cast<size_t>(y) * pl.linesize[0];
+                if (std::memcmp(a, b, static_cast<size_t>(nv.width)) == 0)
+                    continue;
+                int bad = 0, first = -1, worst = 0;
+                for (int x = 0; x < nv.width; ++x) {
+                    if (a[x] == b[x]) continue;
+                    ++bad;
+                    if (first < 0) first = x;
+                    worst = std::max(worst, std::abs(int(a[x]) - int(b[x])));
+                }
+                ASSERT_EQ(0, bad) << "luma differs at frame " << k << " row "
+                                  << y << " (" << bad << "/" << nv.width
+                                  << " pixels, first col " << first
+                                  << ", worst delta " << worst << ")";
+            }
             for (int row = 0; row < nv.height / 2; ++row) {
                 for (int x = 0; x < nv.width / 2; ++x) {
                     const uint8_t u = nv.planes[1].data()[static_cast<size_t>(

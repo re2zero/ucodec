@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct x265 engine (E2, DESIGN-ENGINES.md section 5): the hevc SW
- * encoder bound to upstream x265 instead of the libavcodec wrapper.
- * Fills the "x265" chain slot; the wrapper stays as the ff-x265
- * comparison engine (decision 1.2), cross-validated bit-exact by the
- * sw_crossval tests.
+ * encoder bound to upstream x265. Fills the "x265" chain slot; the
+ * libavcodec wrapper that used to back the ff-x265 comparison engine was
+ * removed in 0.3.0.
  *
- * Mapping = the wrapper's effective shape (n6.1 libx265.c): param
- * default_preset from the codec row (ultrafast+zerolatency / medium),
- * ABR rc with kbps bitrate, vbvMaxBitrate 0 (rc_max_rate unset),
+ * Mapping = the historical wrapper's effective shape (n6.1 libx265.c):
+ * param default_preset from the codec row (ultrafast+zerolatency /
+ * medium), ABR rc with kbps bitrate, vbvMaxBitrate 0 (rc_max_rate unset),
  * bRepeatHeaders = 1 (no GLOBAL_HEADER), keyint/bframes from the
  * session, I420 8-bit, frameNumThreads = UCODEC_ENC_THREADS or auto.
  * x265 NAL payloads are Annex-B and are delivered verbatim; pts rides
@@ -35,7 +34,7 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
-        if (cfg_.codec != "hevc" || !desc_->sw_encoder) {
+        if (cfg_.codec != "hevc") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "x265 engine serves hevc only");
         }
@@ -57,6 +56,18 @@ public:
             api_->param_default_preset(params_, preset, tune) < 0) {
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         "param_default_preset failed");
+        }
+        /* Row-specific knobs (b-pyramid and friends) after the preset. */
+        for (o = cfg_.low_latency ? desc_->sw_ll_opts : desc_->sw_rec_opts;
+             o && *o; o += 2) {
+            if (std::strcmp(o[0], "preset") == 0 ||
+                std::strcmp(o[0], "tune") == 0)
+                continue;
+            if (api_->param_parse(params_, o[0], o[1]) < 0) {
+                return fail(reason, UCODEC_ERR_SW_FAILED,
+                            std::string("x265 option rejected: ") + o[0] +
+                                "=" + o[1]);
+            }
         }
         params_->rc.bitrate = static_cast<int>(cfg_.bitrate / 1000);
         params_->rc.rateControlMode = X265_RC_ABR;

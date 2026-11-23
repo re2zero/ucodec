@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* Direct SVT-AV1 engine: the av1 software encoder bound to libSvtAv1Enc.
+ * Fills the "svt-av1" chain slot (the software tail of the av1 encode
+ * chain). Input is 8-bit YUV420P; output is the low-overhead OBU stream
+ * the encoder produces, delivered verbatim.
+ *
+ * The submitted picture is copied into an owned buffer because the SVT
+ * input header references application memory; the copies are retained
+ * until flush so the encoder can reorder/reference safely. (SVT does not
+ * expose an input-buffer release callback in the 1.7 API.) */
+#include "../encode/encoder_impl.h"
+
+#include "../common/codec_table.h"
+#include "../common/uc_log.h"
+
+#include <svt-av1/EbSvtAv1Enc.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ucodec {
+
+namespace {
+
+class SvtAv1Encoder final : public IEncoderImpl {
+public:
+    explicit SvtAv1Encoder(const EncConfig& cfg) : cfg_(cfg) {}
+
+    ucodec_status init(std::string* reason) {
+        desc_ = find_codec(cfg_.codec);
+        if (cfg_.codec != "av1" || !desc_) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "svt-av1 engine serves av1 only");
+        }
+        EbSvtAv1EncConfiguration config{};
+        if (svt_av1_enc_init_handle(&enc_, nullptr, &config) != EB_ErrorNone ||
+            !enc_) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        "svt_av1_enc_init_handle failed");
+        }
+        config.enc_mode = static_cast<int8_t>(preset());
+        config.source_width = static_cast<uint32_t>(cfg_.width);
+        config.source_height = static_cast<uint32_t>(cfg_.height);
+        config.frame_rate_numerator = static_cast<uint32_t>(cfg_.fps);
+        config.frame_rate_denominator = 1;
+        config.encoder_bit_depth = 8;
+        config.encoder_color_format = EB_YUV420;
+        config.rate_control_mode = cfg_.low_latency
+                                       ? SVT_AV1_RC_MODE_CBR
+                                       : SVT_AV1_RC_MODE_VBR;
+        config.target_bit_rate =
+            static_cast<uint32_t>(cfg_.bitrate > 0 ? cfg_.bitrate : 2000000);
+        config.intra_period_length =
+            cfg_.fps > 0 ? cfg_.fps * (cfg_.low_latency ? 2 : 10) : 250;
+        config.pred_structure = cfg_.low_latency
+                                    ? SVT_AV1_PRED_LOW_DELAY_P
+                                    : SVT_AV1_PRED_RANDOM_ACCESS;
+        config.hierarchical_levels = cfg_.low_latency ? 0 : 5;
+        if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
+            config.logical_processors =
+                static_cast<uint32_t>(std::max(0, std::atoi(t)));
+        config.channel_id = 0;
+        config.active_channel_count = 1;
+        if (svt_av1_enc_set_parameter(enc_, &config) != EB_ErrorNone) {
+            /* LOW_DELAY_P is marked inactive in newer headers; the B
+             * low-delay structure with flat hierarchy is the supported
+             * no-reorder shape. Retry once before failing. */
+            if (cfg_.low_latency) {
+                config.pred_structure = SVT_AV1_PRED_LOW_DELAY_B;
+                config.hierarchical_levels = 0;
+                if (svt_av1_enc_set_parameter(enc_, &config) !=
+                    EB_ErrorNone) {
+                    return fail(reason, UCODEC_ERR_SW_FAILED,
+                                "svt_av1_enc_set_parameter failed");
+                }
+            } else {
+                return fail(reason, UCODEC_ERR_SW_FAILED,
+                            "svt_av1_enc_set_parameter failed");
+            }
+        }
+        if (svt_av1_enc_init(enc_) != EB_ErrorNone) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        "svt_av1_enc_init failed");
+        }
+        return UCODEC_OK;
+    }
+
+    ~SvtAv1Encoder() override {
+        if (enc_) {
+            svt_av1_enc_deinit(enc_);
+            svt_av1_enc_deinit_handle(enc_);
+        }
+    }
+
+    bool accepts_format(int fmt) const override {
+        return fmt == UCODEC_FMT_YUV420P;
+    }
+
+    ucodec_status encode_ram(const ucodec_frame* frame, PacketCb cb,
+                             void* user) override {
+        if (!frame || !frame->data[0]) return UCODEC_ERR_INVALID_ARG;
+        if (frame->width != cfg_.width || frame->height != cfg_.height)
+            return fail(nullptr, UCODEC_ERR_INVALID_ARG,
+                        "frame size does not match encoder config");
+        if (!accepts_format(frame->format))
+            return fail(nullptr, UCODEC_ERR_INVALID_ARG,
+                        "svt-av1 engine accepts YUV420P only");
+
+        const int w = frame->width;
+        const int h = frame->height;
+        if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+            return fail(nullptr, UCODEC_ERR_INVALID_ARG,
+                        "svt-av1 needs even dimensions");
+
+        auto pending = std::make_unique<Pending>();
+        const size_t y_size = static_cast<size_t>(w) * h;
+        const size_t c_size = static_cast<size_t>(w / 2) * (h / 2);
+        pending->buffer.resize(y_size + 2 * c_size);
+        uint8_t* y = pending->buffer.data();
+        uint8_t* u = y + y_size;
+        uint8_t* v = u + c_size;
+        for (int row = 0; row < h; ++row)
+            std::memcpy(y + static_cast<size_t>(row) * w,
+                        frame->data[0] + static_cast<size_t>(row) *
+                                             frame->linesize[0],
+                        static_cast<size_t>(w));
+        for (int row = 0; row < h / 2; ++row) {
+            std::memcpy(u + static_cast<size_t>(row) * (w / 2),
+                        frame->data[1] + static_cast<size_t>(row) *
+                                             frame->linesize[1],
+                        static_cast<size_t>(w / 2));
+            std::memcpy(v + static_cast<size_t>(row) * (w / 2),
+                        frame->data[2] + static_cast<size_t>(row) *
+                                             frame->linesize[2],
+                        static_cast<size_t>(w / 2));
+        }
+        pending->input.luma = y;
+        pending->input.cb = u;
+        pending->input.cr = v;
+        pending->input.y_stride = static_cast<uint32_t>(w);
+        pending->input.cb_stride = static_cast<uint32_t>(w / 2);
+        pending->input.cr_stride = static_cast<uint32_t>(w / 2);
+        pending->input.width = static_cast<uint32_t>(w);
+        pending->input.height = static_cast<uint32_t>(h);
+        pending->input.color_fmt = EB_YUV420;
+        pending->input.bit_depth = EB_EIGHT_BIT;
+
+        pending->header.size = sizeof(EbBufferHeaderType);
+        pending->header.p_buffer =
+            reinterpret_cast<uint8_t*>(&pending->input);
+        pending->header.n_filled_len = 0;
+        pending->header.pts = frame->pts;
+        pending->header.dts = frame->pts;
+        pending->header.pic_type = EB_AV1_INVALID_PICTURE;
+
+        if (svt_av1_enc_send_picture(enc_, &pending->header) !=
+            EB_ErrorNone) {
+            return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                        "svt_av1_enc_send_picture failed");
+        }
+        owned_.push_back(std::move(pending));
+        return drain(cb, user, false);
+    }
+
+    ucodec_status flush(PacketCb cb, void* user) override {
+        if (!enc_) return UCODEC_OK;
+        EbBufferHeaderType eos{};
+        eos.size = sizeof(EbBufferHeaderType);
+        eos.p_buffer = nullptr;
+        eos.n_filled_len = 0;
+        eos.flags = EB_BUFFERFLAG_EOS;
+        if (svt_av1_enc_send_picture(enc_, &eos) != EB_ErrorNone)
+            return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                        "svt_av1_enc_send_picture(EOS) failed");
+        const ucodec_status st = drain(cb, user, true);
+        owned_.clear();
+        return st;
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "svt-av1"; }
+    const std::string& last_error() const override { return err_; }
+
+private:
+    struct Pending {
+        std::vector<uint8_t> buffer;
+        EbSvtIOFormat input{};
+        EbBufferHeaderType header{};
+    };
+
+    int preset() {
+        const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
+                                                : desc_->sw_rec_opts;
+        for (; o && *o; o += 2) {
+            if (std::strcmp(o[0], "preset") == 0)
+                return std::atoi(o[1]);
+        }
+        return cfg_.low_latency ? 10 : 6;
+    }
+
+    ucodec_status drain(PacketCb cb, void* user, bool send_done) {
+        while (true) {
+            EbBufferHeaderType* out = nullptr;
+            const EbErrorType err = svt_av1_enc_get_packet(
+                enc_, &out, send_done ? 1 : 0);
+            if (err == EB_NoErrorEmptyQueue) return UCODEC_OK;
+            if (err != EB_ErrorNone || !out) {
+                return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                            "svt_av1_enc_get_packet failed");
+            }
+            if (cb && out->p_buffer && out->n_filled_len > 0) {
+                const int key =
+                    out->pic_type == EB_AV1_KEY_PICTURE ? 1 : 0;
+                cb(out->p_buffer, static_cast<int>(out->n_filled_len),
+                   out->pts, out->dts, key, user);
+            }
+            svt_av1_enc_release_out_buffer(&out);
+        }
+    }
+
+    ucodec_status fail(std::string* reason, ucodec_status st,
+                       const std::string& msg) {
+        err_ = msg;
+        if (reason) *reason = msg;
+        ULOG_WARN("svt-av1-direct: %s", msg.c_str());
+        return st;
+    }
+
+    EncConfig cfg_;
+    const CodecDesc* desc_ = nullptr;
+    EbComponentType* enc_ = nullptr;
+    std::deque<std::unique_ptr<Pending>> owned_;
+    std::string err_;
+};
+
+} // namespace
+
+std::unique_ptr<IEncoderImpl> create_svtav1_encoder(const EncConfig& cfg,
+                                                    std::string* reason) {
+    auto enc = std::make_unique<SvtAv1Encoder>(cfg);
+    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    return enc;
+}
+
+} // namespace ucodec

@@ -30,7 +30,7 @@
  * RASL frames at a CRA join are skipped like the wrapper does. */
 #include "../../decode/decoder_impl.h"
 
-#include "../../common/ffmpeg_util.h"
+#include "../../common/dmabuf_export.h"
 #include "../../common/uc_log.h"
 #include "../../parse/hevc_dpb.h"
 #include "../../parse/hevc_ps.h"
@@ -1142,7 +1142,7 @@ private:
             if (cfg_.output == UCODEC_OUTPUT_DMABUF) {
                 if (!cb.dmabuf) continue;
                 ucodec_dmabuf_frame out{};
-                ff::DmabufHoldPtr hold;
+                DmabufHoldPtr hold;
                 std::string err;
                 if (!export_dmabuf_surface(dpy_, surfaces_[pic->slot],
                                            active_sps_.display_width(),
@@ -1154,9 +1154,7 @@ private:
                     continue;
                 }
                 out.pts = pic->pts;
-                ff::hwdownload_forbidden() = true;
                 cb.dmabuf(&out, cb.user);
-                ff::hwdownload_forbidden() = false;
                 delivery_failures_ = 0;
                 continue;
             }

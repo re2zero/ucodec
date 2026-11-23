@@ -4,9 +4,9 @@
  * the create-time chains can fill. The codec table's per-row
  * enc_engines/dec_engines lists reference these ids in try order; the
  * encoder/decoder state machines iterate the lists through this registry
- * instead of hardcoding per-path hops. An engine id names the *slot*
- * (the future direct engine); E0 backings are the existing libavcodec
- * wrappers, swapped in place by the E1/E2/E4/E5 batches. */
+ * instead of hardcoding per-path hops. Every slot is backed by its own
+ * direct engine (VAAPI, NVENC/NVDEC, or an upstream software library) —
+ * the libavcodec wrappers were removed in 0.3.0. */
 #ifndef UCODEC_SRC_ENGINE_ENGINE_REGISTRY_H
 #define UCODEC_SRC_ENGINE_ENGINE_REGISTRY_H
 
@@ -20,7 +20,7 @@
 namespace ucodec {
 
 enum class EngineKind {
-    Software,    /* in-process codec engine (x264, ff-h264, dav1d, ...) */
+    Software,    /* in-process direct engine (x264, openh264, dav1d, ...) */
     PlatformHw,  /* OS/GPU-driver API (VAAPI now, D3D11/MFT/VT later)   */
     VendorHw,    /* vendor SDK riding the driver (NVENC, cuvid)         */
 };

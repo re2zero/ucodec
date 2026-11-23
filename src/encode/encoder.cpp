@@ -11,7 +11,6 @@
 #include "encoder_impl.h"
 
 #include "../common/codec_table.h"
-#include "../common/ffmpeg_util.h"
 #include "../common/handle_registry.h"
 #include "../common/probe.h"
 #include "../common/uc_log.h"

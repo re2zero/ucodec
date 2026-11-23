@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
-# E2E-4 decode + DMABUF + EGL: encode a reference MP4, decode via
+# E2E-4 decode + DMABUF + EGL: encode a reference IVF, decode via
 # player_harness --dmabuf --egl. Verifies frame count, dmabuf descriptors
 # (fourcc/modifier/planes), fd alive inside the callback, and a
 # non-degenerate pixel from the EGL zero-copy import.
@@ -13,7 +13,7 @@ PLY="${2:?usage: run_e2e_dmabuf.sh <encode_harness> <player_harness> <probe_cli>
 PRB="${3:?usage: run_e2e_dmabuf.sh <encode_harness> <player_harness> <probe_cli>}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-OUT="$WORK/e2e4.mp4"
+OUT="$WORK/e2e4.ivf"
 
 if ! "$PRB" 2>/dev/null | grep -q '"has_vaapi": 1'; then
     echo "SKIP: no VAAPI here (dmabuf decode output is VAAPI-only in S3)"

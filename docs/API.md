@@ -43,10 +43,11 @@ NVENC/NVDEC 试探与 VAAPI 链独立探测（NVIDIA 机器常无 VAAPI 驱动
 本 codec 的矩阵位进/跳过（试探未过的 codec 跳过时留
 `nvenc <codec> encode not supported (trial)` 类 reason，不静默）。
 0.1.2 起 `ucodec_probe_result` 布局重构（旧四个命名
-`has_vaapi_*` 字段退役为矩阵，DESIGN §3.11）。**0.1.3 假阳性修复**：
-VAAPI 试探位以解码后 `pix_fmt==VAAPI` 为真闸——libavcodec 对 get_format
-回调返回 NONE 会静默取软件格式（iHD 上 find_decoder(AV1)=libdav1d 实证），
-生产 VAAPI 解码会话同闸（软格式 → `HW_FAILED` 走回退链）。
+`has_vaapi_*` 字段退役为矩阵，DESIGN §3.11）。**0.3.0 直调化**：
+试探位由直调引擎的真实试编/试解产生（无 libavcodec get_format
+中间层），生产 VAAPI 会话与试探走同一条直调路径；无直调引擎的
+形状（VAAPI VP9/AV1 编码、VAAPI AV1 解码）如实报 0，链自动落到
+NVENC / 软件。
 
 命令行等价物：`ucodec-probe`（JSON 输出，`"codecs"` 数组即矩阵）。
 
@@ -87,10 +88,11 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
   （内部交织为 NV12，要求偶数尺寸）；NVENC 路径同为 YUV420P/NV12
   （内部交织为 NV12 后由驱动注册 sysmem 输入，同样要求偶数尺寸）。
 - **encode_dmabuf（S4）**：VAAPI 会话上零拷贝——`ucodec_dmabuf_frame`
-  经 libavutil 逐帧 DRM_PRIME→VAAPI map 导入为 VA surface，无任何
-  hwupload/hwdownload（r600 实测逐字节内容一致）。输入约束：
+  经库内 VAAPI 导入（`vaCreateSurface` 的 DRM_PRIME_2 / DRM_PRIME
+  属性）直接成为 VA surface，无任何 hwupload/hwdownload（r600 实测
+  逐字节内容一致）。输入约束：
   `drm_format==DRM_FORMAT_NV12`、`plane_count==2`、**所有 plane 共享
-  同一个 fd**（libavutil 6.1 只导入单 object 帧；多 object 返回
+  同一个 fd**（VAAPI 单 object 导入；多 object 返回
   `UNSUPPORTED`）、宽高与会话一致；`modifier` 原样透传，
   `DRM_FORMAT_MOD_INVALID` 按线性导入（与无 modifier 扩展时的 EGL
   导入同一假设）。fd 由调用方所有：VA 导入取内核引用，导入后调用方
@@ -150,8 +152,8 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
   不参与；连续错误在线切换在此模式禁用（SW 接不住 DMABUF），错误
   持续上报。NVDEC 侧拒绝原因留痕见 DESIGN §3.6。
 - RAM 回调帧格式：软解 YUV420P（典型）；VAAPI RAM 模式为显式
-  hwdownload 后的 NV12/YUV420P；NVDEC（直调 cuvid 与 wrapper 同形）
-  8-bit 直接输出 NV12、10-bit 输出 P010。**10-bit（0.2.0，E5d；
+  hwdownload 后的 NV12/YUV420P；NVDEC（直调 cuvid）8-bit 直接输出
+  NV12、10-bit 输出 P010。**10-bit（0.2.0，E5d；
   NVDEC 面会话 19 补齐）**：VAAPI 直调与 NVDEC 均交付 P010
   （`UCODEC_FMT_P010`，10 bit 在 16-bit 字的高位），软解面为
   `UCODEC_FMT_YUV420P10`（10 bit 在低位、planar）——两者是同一画面
@@ -159,12 +161,18 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
   4:2:2/4:4:4）在 hw-first 路径诚实返回 `UNSUPPORTED`；显式强制 SW
   时软解器能解但无公共面，帧格式为 `UCODEC_FMT_NONE`。
   `pts` 透传输入包的 pts。
+- **已知限制（libde265 1.0.16）**：libde265 在部分 B 帧时域 MVP 路径
+  会读取未初始化堆。进程内尚未初始化 libva 时（常见软件回退路径）
+  输出正确且可复现；若同一进程已创建过 VAAPI 会话，回收堆的脏字节
+  可能让个别非参考 B 帧重建漂移。直调 VAAPI 解码不受影响。测试参考
+  路径用零填充分配消除该不确定性（TESTING §软件参考确定性）；对
+  该库缺陷的根治需上游修复。
 - 帧缓冲仅回调内有效；给 DMABUF 会话设 ram 回调（或反之）不报错
   但记 warn，回调永不触发。
 
 ## frame 描述与格式
 
-`ucodec_frame.format` 取 `UCODEC_FMT_*`（库内定义，非 FFmpeg 数值）；
+`ucodec_frame.format` 取 `UCODEC_FMT_*`（库内定义，非第三方解码器数值）；
 `ucodec_format_plane_count(fmt)` 返回平面数（未知 0）。0.2.0 增补
 10-bit 两面（加性 ABI）：`UCODEC_FMT_P010`（2 平面，Y + 交织 UV，
 MSB 对齐——VAAPI 交付）与 `UCODEC_FMT_YUV420P10`（3 平面，LSB 对齐
@@ -211,14 +219,15 @@ target_link_libraries(app PRIVATE ucodec::ucodec)          # 核心
 target_link_libraries(app PRIVATE ucodec::ucodec-egl)      # dmabuf 渲染（可选）
 ```
 
-- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.2.0。
+- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.3.0。
 - **零 find_dependency**（设计立场）：公共头是自包含 C，真实依赖
-  （FFmpeg/libva/EGL/GLESv2）全部由已装 .so 的 NEEDED 项承载——与
+  （libva/libdrm、x264/x265/libvpx/dav1d/OpenH264/libde265/SVT-AV1、
+  EGL/GLESv2）全部由已装 .so 的 NEEDED 项承载——与
   deb 的 dpkg-shlibdeps 同一立场，消费者无需在 config 时刻复找任何
   传递依赖（E2E `e2e_dev_config` 全闭环把关）。
-- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.2.0+nvenc`）：SONAME
+- NVENC 构建的 deb 版本带 `+nvenc` 后缀（如 `0.3.0+nvenc`）：SONAME
   与默认构建相同（`libucodec.so.0`），但分发物不可混淆；dpkg 版本序
-  `0.1.5 < 0.2.0+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
+  `0.2.0 < 0.3.0+nvenc`（升级即切换构建形态）。dev 包 Depends 钉
   `libucodec0 (= <含后缀版本>)`。
 
 ## 日志
@@ -228,7 +237,7 @@ stderr，格式 `[ucodec][level] file:line: msg`。
 
 | 级别 | 内容 | 典型来源 |
 |---|---|---|
-| debug | 逐节点 open/vaInitialize 失败细节、FFmpeg errno 展开 | probe 枚举、会话内部错误路径 |
+| debug | 逐节点 open/vaInitialize 失败细节、VA/驱动错误串展开 | probe 枚举、会话内部错误路径 |
 | info | probe 决策链、每跳回退原因、会话路径选定 | probe、encoder/decoder create |
 | warn | 配置被拒、禁止回退的失败、hwdownload 丢帧、连续错误在线切换 | 公共 API 入口 |
 | error | 软件兜底不可用、句柄误用 | encoder/decoder create、destroy 后调用 |

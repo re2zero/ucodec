@@ -3,8 +3,8 @@
 #include "probe.h"
 
 #include "../decode/decoder_impl.h"
+#include "../encode/encoder_impl.h"
 #include "codec_table.h"
-#include "ffmpeg_util.h"
 #include "probe_cuda.h"
 #include "uc_log.h"
 
@@ -89,97 +89,79 @@ bool try_va_init(const std::string& node, std::string* driver) {
     return true;
 }
 
-/* ---- FFmpeg trials ------------------------------------------------- */
+/* ---- direct-engine trials ------------------------------------------
+ * The probe measures the engines that will actually run, never a
+ * libavcodec stand-in. Encode trials construct the direct VA encoder
+ * for the codec; decode trials construct the direct VA decoder and
+ * feed the row's embedded elementary stream. */
 
-ff::BufferRefPtr make_vaapi_device(const char* node) {
-    AVBufferRef* dev = nullptr;
-    int err = av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, node, nullptr, 0);
-    if (err < 0 || !dev) {
-        ULOG_DEBUG("probe: av_hwdevice_ctx_create(%s): %s", node,
-                   ff::err2str(err < 0 ? err : AVERROR_UNKNOWN).c_str());
-        return nullptr;
-    }
-    return ff::BufferRefPtr(dev);
+bool chain_has(const char* const* chain, const char* id) {
+    for (const char* const* e = chain; e && *e; ++e)
+        if (std::strcmp(*e, id) == 0) return true;
+    return false;
 }
 
-bool trial_encode(const char* node, const char* encoder_name, int size) {
-    ff::BufferRefPtr dev = make_vaapi_device(node);
-    if (!dev) return false;
-
-    ff::BufferRefPtr frames(av_hwframe_ctx_alloc(dev.get()));
-    if (!frames) return false;
-    auto* fi = reinterpret_cast<AVHWFramesContext*>(frames->data);
-    fi->format = AV_PIX_FMT_VAAPI;
-    fi->sw_format = AV_PIX_FMT_NV12;
-    fi->width = size;
-    fi->height = size;
-    if (av_hwframe_ctx_init(frames.get()) < 0) return false;
-
-    const AVCodec* codec = avcodec_find_encoder_by_name(encoder_name);
-    if (!codec) return false;
-    ff::CodecCtxPtr ctx(avcodec_alloc_context3(codec));
-    if (!ctx) return false;
-    ctx->time_base = {1, 25};
-    ctx->framerate = {25, 1};
-    ctx->width = size;
-    ctx->height = size;
-    ctx->pix_fmt = AV_PIX_FMT_VAAPI;
-    ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
-    ctx->bit_rate = 200000;
-    ctx->hw_frames_ctx = av_buffer_ref(frames.get());
-    if (!ctx->hw_frames_ctx) return false;
-    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
-
-    /* one NV12 software frame -> hw frame -> encoder */
-    ff::FramePtr sw(av_frame_alloc());
-    sw->format = AV_PIX_FMT_NV12;
-    sw->width = size;
-    sw->height = size;
-    if (av_frame_get_buffer(sw.get(), 32) < 0) return false;
-    av_frame_make_writable(sw.get());
-    /* fill with grey */
-    std::memset(sw->data[0], 0x80,
-                static_cast<size_t>(sw->linesize[0]) * size);
-    std::memset(sw->data[1], 0x80,
-                static_cast<size_t>(sw->linesize[1]) * (size / 2));
-
-    ff::FramePtr hw(av_frame_alloc());
-    if (av_hwframe_get_buffer(frames.get(), hw.get(), 0) < 0) return false;
-    if (av_hwframe_transfer_data(hw.get(), sw.get(), 0) < 0) return false;
-    hw->pict_type = AV_PICTURE_TYPE_NONE;
-    hw->pts = 0;
-
-    if (avcodec_send_frame(ctx.get(), hw.get()) < 0) return false;
-    if (avcodec_send_frame(ctx.get(), nullptr) < 0) return false;
-
-    ff::PacketPtr pkt(av_packet_alloc());
-    int got = 0;
-    while (true) {
-        int err = avcodec_receive_packet(ctx.get(), pkt.get());
-        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
-        if (err < 0) return false;
-        ++got;
+bool trial_encode_direct(const char* codec, const char* node, int size) {
+    EncConfig cfg;
+    cfg.codec = codec;
+    cfg.width = size;
+    cfg.height = size;
+    cfg.fps = 25;
+    cfg.bitrate = 200000;
+    cfg.low_latency = true;
+    std::string why;
+    std::unique_ptr<IEncoderImpl> enc =
+        std::strcmp(codec, "h264") == 0
+            ? create_vah264_encoder(cfg, node, &why)
+        : std::strcmp(codec, "hevc") == 0
+            ? create_vahevc_encoder(cfg, node, &why)
+            : nullptr;
+    if (!enc) {
+        ULOG_INFO("probe: direct %s encoder create failed: %s", codec,
+                  why.c_str());
+        return false;
     }
-    return got > 0;
+
+    std::vector<uint8_t> y(static_cast<size_t>(size) * size, 0x80);
+    std::vector<uint8_t> uv(static_cast<size_t>(size) * (size / 2), 0x80);
+    ucodec_frame frame{};
+    frame.data[0] = y.data();
+    frame.data[1] = uv.data();
+    frame.linesize[0] = size;
+    frame.linesize[1] = size;
+    frame.width = size;
+    frame.height = size;
+    frame.format = UCODEC_FMT_NV12;
+    frame.pts = 0;
+
+    int packets = 0;
+    PacketCb cb = [](const uint8_t*, int, int64_t, int64_t, int, void* u) {
+        ++*static_cast<int*>(u);
+    };
+    if (enc->encode_ram(&frame, cb, &packets) != UCODEC_OK) return false;
+    enc->flush(cb, &packets);
+    return packets > 0;
 }
 
-/* E5a/E5b/E5c: the h264/hevc/vp9 decode trials ride the direct
- * decoders (production va-slot path) - the probe must measure what
- * will actually run (the B1 lesson: libavcodec's negotiation can fake
- * a capability). av1 keeps the wrapper trial until its evaluation
- * lands. */
 bool trial_decode_direct(const char* codec, const char* node,
                          const unsigned char* annexb, unsigned int len) {
     DecConfig cfg;
     cfg.codec = codec;
     cfg.output = UCODEC_OUTPUT_RAM;
+    std::string why;
     std::unique_ptr<IDecoderImpl> dec =
         std::strcmp(codec, "h264") == 0
-            ? create_vah264_decoder(cfg, node, nullptr)
+            ? create_vah264_decoder(cfg, node, &why)
         : std::strcmp(codec, "hevc") == 0
-            ? create_vahevc_decoder(cfg, node, nullptr)
-            : create_vavp9_decoder(cfg, node, nullptr);
-    if (!dec) return false;
+            ? create_vahevc_decoder(cfg, node, &why)
+        : std::strcmp(codec, "vp9") == 0
+            ? create_vavp9_decoder(cfg, node, &why)
+            : nullptr;
+    if (!dec) {
+        ULOG_INFO("probe: direct %s decoder create failed: %s", codec,
+                  why.c_str());
+        return false;
+    }
     int frames = 0;
     FrameCb cb;
     cb.ram = [](const ucodec_frame*, void* user) {
@@ -191,56 +173,6 @@ bool trial_decode_direct(const char* codec, const char* node,
     return frames > 0;
 }
 
-/* VAAPI decode goes through the generic hwaccel path: the *software*
- * decoder + hw_device_ctx (there is no h264_vaapi named decoder in
- * libavcodec - VAAPI is not nvdec/cuvid). Output frames are VA surfaces;
- * counting them is enough for the probe. */
-bool trial_decode(const char* node, AVCodecID codec_id,
-                  const unsigned char* annexb, unsigned int len) {
-    ff::BufferRefPtr dev = make_vaapi_device(node);
-    if (!dev) return false;
-
-    const AVCodec* codec = avcodec_find_decoder(codec_id);
-    if (!codec) return false;
-    ff::CodecCtxPtr ctx(avcodec_alloc_context3(codec));
-    if (!ctx) return false;
-    ctx->hw_device_ctx = av_buffer_ref(dev.get());
-    if (!ctx->hw_device_ctx) return false;
-    /* hw surfaces or nothing: no silent software decode in the probe.
-     * The get_format callback returning NONE does not fail anything -
-     * libavcodec falls back to the first (software) format of the list,
-     * and get_format only runs when the FIRST packet is decoded, never
-     * at open. Caught live on iHD: find_decoder(AV1) hands back
-     * libdav1d, which has no vaapi format at all, and the trial would
-     * have counted software frames as a VAAPI capability. The
-     * post-decode pix_fmt check is the real gate. */
-    ctx->get_format = ff::require_vaapi_pixfmt;
-    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
-
-    ff::PacketPtr pkt(av_packet_alloc());
-    ff::FramePtr frame(av_frame_alloc());
-
-    /* Copy the embedded Annex-B chunk into a refcounted packet buffer;
-     * av_packet_from_data would take ownership and av_free() the static
-     * array, so use av_new_packet + memcpy. */
-    if (av_new_packet(pkt.get(), static_cast<int>(len)) < 0) return false;
-    std::memcpy(pkt->data, annexb, len);
-    int err = avcodec_send_packet(ctx.get(), pkt.get());
-    if (err < 0) return false;
-    avcodec_send_packet(ctx.get(), nullptr);
-
-    int frames = 0;
-    while (true) {
-        err = avcodec_receive_frame(ctx.get(), frame.get());
-        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
-        if (err < 0) return false;
-        ++frames;
-    }
-    /* Negotiation result of the first packet: anything but VAAPI means
-     * software frames under a hw badge - not a capability. */
-    return frames > 0 && ctx->pix_fmt == AV_PIX_FMT_VAAPI;
-}
-
 } // namespace
 
 void run_hw_trials(const char* render_node, ucodec_probe_result* pub,
@@ -249,38 +181,37 @@ void run_hw_trials(const char* render_node, ucodec_probe_result* pub,
         const CodecDesc* d = &codec_table()[i];
         ucodec_codec_caps* caps = &pub->codec_caps[i];
 
-        caps->vaapi_enc = (d->vaapi_encoder &&
-                           trial_encode(render_node, d->vaapi_encoder,
-                                        d->vaapi_trial_size))
-                              ? 1
-                              : 0;
-        ULOG_INFO("probe: trial encode %s on %s: %s", d->vaapi_encoder,
-                  render_node, caps->vaapi_enc ? "ok" : "fail");
+        /* Only codecs whose chain names the va encoder slot are tried:
+         * the probe never invents a capability the chain will not use. */
+        const bool enc_claimed = chain_has(d->enc_engines, "va");
+        caps->vaapi_enc =
+            (enc_claimed &&
+             trial_encode_direct(d->name, render_node, d->vaapi_trial_size))
+                ? 1
+                : 0;
+        ULOG_INFO("probe: trial encode %s/va on %s: %s", d->name,
+                  render_node,
+                  enc_claimed ? (caps->vaapi_enc ? "ok" : "fail")
+                              : "not-claimed");
         if (reason)
             *reason += std::string("trial-enc-") + d->name + "=" +
-                       (caps->vaapi_enc ? "ok" : "fail") + ";";
+                       (enc_claimed ? (caps->vaapi_enc ? "ok" : "fail")
+                                    : "not-claimed") + ";";
 
-        /* h264/hevc/vp9: the direct decoder trial (production path);
-         * the rest: the wrapper trial until their direct decoders
-         * land. */
-        const bool direct_family =
-            std::strcmp(d->name, "h264") == 0 ||
-            std::strcmp(d->name, "hevc") == 0 ||
-            std::strcmp(d->name, "vp9") == 0;
+        const bool dec_claimed = chain_has(d->dec_engines, "va");
         const bool dec_ok =
-            d->trial_stream && d->trial_stream_len > 0 &&
-            (direct_family
-                 ? trial_decode_direct(d->name, render_node,
-                                       d->trial_stream,
-                                       d->trial_stream_len)
-                 : trial_decode(render_node, d->av_codec_id,
-                                d->trial_stream, d->trial_stream_len));
+            dec_claimed && d->trial_stream && d->trial_stream_len > 0 &&
+            trial_decode_direct(d->name, render_node, d->trial_stream,
+                                d->trial_stream_len);
         caps->vaapi_dec = dec_ok ? 1 : 0;
-        ULOG_INFO("probe: trial decode %s/vaapi on %s: %s", d->name,
-                  render_node, caps->vaapi_dec ? "ok" : "fail");
+        ULOG_INFO("probe: trial decode %s/va on %s: %s", d->name,
+                  render_node,
+                  dec_claimed ? (caps->vaapi_dec ? "ok" : "fail")
+                              : "not-claimed");
         if (reason)
             *reason += std::string("trial-dec-") + d->name + "=" +
-                       (caps->vaapi_dec ? "ok" : "fail") + ";";
+                       (dec_claimed ? (caps->vaapi_dec ? "ok" : "fail")
+                                    : "not-claimed") + ";";
     }
 }
 

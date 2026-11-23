@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* encode_harness - encoding reference for screen recorders (S5) and the
  * E2E-1/E2E-2/E2E-6 driver: generates synthetic frames -> ucodec encode ->
- * MP4 mux. Muxing lives in the harness on purpose (封装不进库).
+ * IVF mux. Muxing lives in the harness on purpose (封装不进库); IVF is
+ * frame-boundary-explicit for every codec and needs no external muxer.
  *
  * --dmabuf switches to the E2E-2 two-pass zero-copy loopback: pass A
  * encodes synthetic frames (RAM), the decoder exports them as dma-bufs,
@@ -18,17 +19,13 @@
  *                   flush -> destroy rounds until N seconds elapse
  *                   (per-session resource leaks show up as fd/RSS drift)
  *
- * usage: encode_harness [-o out.mp4] [-w W] [-h H] [-n FRAMES] [-f FPS]
+ * usage: encode_harness [-o out.ivf] [-w W] [-h H] [-n FRAMES] [-f FPS]
  *                       [-c h264|hevc] [--bitrate BITS] [--sw]
  *                       [--low-latency|--no-low-latency] [--dmabuf]
  *                       [--secs N] [--churn-secs N]
  * Prints a JSON summary on stdout (last line). */
 #include "ucodec/ucodec.h"
 
-extern "C" {
-#include <libavformat/avformat.h>
-#include <libavutil/avutil.h>
-}
 
 #include <chrono>
 #include <cstdio>
@@ -41,7 +38,7 @@ extern "C" {
 namespace {
 
 struct Args {
-    std::string out = "out.mp4";
+    std::string out = "out.ivf";
     int w = 1920, h = 1080, n = 300, fps = 60;
     std::string codec = "h264";
     int64_t bitrate = 8000000;
@@ -104,60 +101,70 @@ struct SynthYuv {
 };
 
 struct Muxer {
-    AVFormatContext* fmt = nullptr;
-    AVStream* st = nullptr;
-    int fps = 30;
+    FILE* f = nullptr;
+    uint32_t frames = 0;
     bool ok = false;
 
-    bool open(const std::string& path, const char* codec, int w, int h, int fps,
-              int64_t bitrate) {
-        this->fps = fps;
-        avformat_alloc_output_context2(&fmt, nullptr, nullptr, path.c_str());
-        if (!fmt)
-            avformat_alloc_output_context2(&fmt, nullptr, "mp4", path.c_str());
-        if (!fmt) return false;
-        st = avformat_new_stream(fmt, nullptr);
-        if (!st) return false;
-        st->time_base = AVRational{1, fps};
-        st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
-        st->codecpar->codec_id =
-            std::strcmp(codec, "hevc") == 0 ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
-        st->codecpar->width = w;
-        st->codecpar->height = h;
-        st->codecpar->format = AV_PIX_FMT_YUV420P;
-        st->codecpar->bit_rate = bitrate;
-        if (!(fmt->oformat->flags & AVFMT_NOFILE)) {
-            if (avio_open(&fmt->pb, path.c_str(), AVIO_FLAG_WRITE) < 0)
-                return false;
-        }
-        ok = avformat_write_header(fmt, nullptr) >= 0;
+    static void put16(uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v);
+        p[1] = static_cast<uint8_t>(v >> 8);
+    }
+    static void put32(uint8_t* p, uint32_t v) {
+        for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+
+    static const char* fourcc_for(const char* codec) {
+        if (std::strcmp(codec, "hevc") == 0) return "HEVC";
+        if (std::strcmp(codec, "vp9") == 0) return "VP90";
+        if (std::strcmp(codec, "av1") == 0) return "AV01";
+        return "H264";
+    }
+
+    bool open(const std::string& path, const char* codec, int w, int h,
+              int fps, int64_t) {
+        f = std::fopen(path.c_str(), "wb+");
+        if (!f) return false;
+        uint8_t hdr[32] = {0};
+        std::memcpy(hdr, "DKIF", 4);
+        put16(hdr + 4, 0);   /* version */
+        put16(hdr + 6, 32);  /* header size */
+        std::memcpy(hdr + 8, fourcc_for(codec), 4);
+        put16(hdr + 12, static_cast<uint16_t>(w));
+        put16(hdr + 14, static_cast<uint16_t>(h));
+        put32(hdr + 16, static_cast<uint32_t>(fps > 0 ? fps : 30));
+        put32(hdr + 20, 1);
+        put32(hdr + 24, 0); /* frame count patched on close */
+        ok = std::fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
         return ok;
     }
 
-    void write(const uint8_t* data, int size, int64_t pts, int64_t dts,
-               bool key) {
-        AVPacket* pkt = av_packet_alloc();
-        if (!pkt) return;
-        pkt->data = const_cast<uint8_t*>(data);
-        pkt->size = size;
-        pkt->stream_index = st->index;
-        /* pts/dts arrive as frame indices (decode order for dts); the mp4
-         * muxer renegotiates st->time_base during write_header, so
-         * rescale at write time. With B-frames dts runs ahead of pts -
-         * interleaving requires the real decode timeline. */
-        pkt->pts = av_rescale_q(pts, AVRational{1, fps}, st->time_base);
-        pkt->dts = av_rescale_q(dts, AVRational{1, fps}, st->time_base);
-        pkt->flags = key ? AV_PKT_FLAG_KEY : 0;
-        av_interleaved_write_frame(fmt, pkt); /* copies data */
-        av_packet_free(&pkt);
+    void write(const uint8_t* data, int size, int64_t pts, int64_t,
+               bool) {
+        if (!ok || !f) return;
+        uint8_t fh[12] = {0};
+        put32(fh, static_cast<uint32_t>(size));
+        for (int i = 0; i < 8; ++i)
+            fh[4 + i] = static_cast<uint8_t>(
+                static_cast<uint64_t>(pts) >> (8 * i));
+        if (std::fwrite(fh, 1, sizeof(fh), f) != sizeof(fh) ||
+            std::fwrite(data, 1, static_cast<size_t>(size), f) !=
+                static_cast<size_t>(size)) {
+            ok = false;
+            return;
+        }
+        ++frames;
     }
 
     void close() {
-        if (!fmt) return;
-        if (ok) av_write_trailer(fmt);
-        if (fmt->pb) avio_closep(&fmt->pb);
-        avformat_free_context(fmt);
-        fmt = nullptr;
+        if (!f) return;
+        if (ok) {
+            uint8_t n[4];
+            put32(n, frames);
+            if (std::fseek(f, 24, SEEK_SET) == 0)
+                ok = std::fwrite(n, 1, sizeof(n), f) == sizeof(n);
+        }
+        std::fclose(f);
+        f = nullptr;
     }
 };
 
@@ -347,14 +354,20 @@ int run_dmabuf_loopback(const Args& a) {
     }
 
     if (!pass_b.packets.empty()) {
-        FILE* out = std::fopen(a.out.c_str(), "wb");
-        if (!out) {
+        Muxer out;
+        if (!out.open(a.out, a.codec.c_str(), a.w, a.h, a.fps, a.bitrate)) {
             std::fprintf(stderr, "cannot open %s\n", a.out.c_str());
             rc = 1;
         } else {
             for (const RawPacket& p : pass_b.packets)
-                std::fwrite(p.bytes.data(), 1, p.bytes.size(), out);
-            std::fclose(out);
+                out.write(p.bytes.data(), static_cast<int>(p.bytes.size()),
+                          p.pts, p.dts, p.key != 0);
+            out.close();
+            if (!out.ok) {
+                std::fprintf(stderr, "ivf write failed for %s\n",
+                             a.out.c_str());
+                rc = 1;
+            }
         }
     }
 

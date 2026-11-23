@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.2.0
-    DESCRIPTION "Linux hardware-first codec library (VAAPI + software fallback)"
+    VERSION 0.3.0
+    DESCRIPTION "Linux hardware-first codec library (VAAPI/NVENC + direct software engines)"
     LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -17,10 +17,6 @@ option(UCODEC_BUILD_TESTS "Build unit + e2e tests" ON)
 option(UCODEC_BUILD_EXAMPLES "Build example harnesses" ON)
 option(UCODEC_ENABLE_ASAN "AddressSanitizer instrumentation" OFF)
 option(UCODEC_ENABLE_NVENC "NVIDIA NVENC/NVDEC paths (S2, optional)" OFF)
-# FFEngine = the libavcodec-backed comparison adapters (E1 decision 1.2):
-# kept one version cycle for the cross-validation tests, then retires
-# with the rest of the FFmpeg wrappers (DESIGN-ENGINES.md).
-option(UCODEC_ENABLE_FFENGINE "FFmpeg comparison engines (nvenc/cuvid)" ON)
 option(UCODEC_WERROR "Treat warnings as errors" OFF)
 
 if(UCODEC_WERROR)
@@ -33,7 +29,6 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
 # ---------------------------------------------------------------- deps
 find_package(PkgConfig REQUIRED)
-find_package(FFmpeg REQUIRED COMPONENTS avcodec avutil)
 find_package(LibVA REQUIRED COMPONENTS DRM)
 # S3: the EGL helper module makes libdrm headers + EGL + GLESv2 hard
 # requirements of the build (the module always compiles; players that do
@@ -48,12 +43,13 @@ if(UCODEC_ENABLE_ASAN)
 endif()
 
 # ---------------------------------------------------------------- lib
-# nvenc_encoder / nvdec_decoder / probe_cuda are always compiled; without
-# UCODEC_ENABLE_NVENC they build as stubs so the engine chains in
-# encoder.cpp / decoder.cpp stay identical across build configurations.
+# The direct NV engines compile only with UCODEC_ENABLE_NVENC; nv_stubs.cpp
+# keeps the symbols defined otherwise so the engine chains stay identical
+# across build configurations.
 add_library(ucodec SHARED
     src/common/codec_table.cpp
     src/hw/va/va_enc_h264.cpp
+    src/hw/va/va_enc_hevc.cpp
     src/hw/va/va_dec_h264.cpp
     src/hw/va/va_dec_hevc.cpp
     src/hw/va/va_dec_vp9.cpp
@@ -73,13 +69,12 @@ add_library(ucodec SHARED
     src/parse/hevc_dpb.cpp
     src/parse/vp9_frame.cpp
     src/encode/encoder.cpp
-    src/encode/sw_encoder.cpp
-    src/encode/vaapi_encoder.cpp
-    src/encode/nvenc_encoder.cpp
     src/decode/decoder.cpp
-    src/decode/sw_decoder.cpp
-    src/decode/vaapi_decoder.cpp
-    src/decode/nvdec_decoder.cpp
+    src/hw/nv/nv_stubs.cpp
+    src/sw/x264_encoder.cpp
+    src/sw/x265_encoder.cpp
+    src/sw/vpx_vp9.cpp
+    src/sw/dav1d_decoder.cpp
 )
 add_library(ucodec::ucodec ALIAS ucodec)
 
@@ -103,17 +98,11 @@ if(UCODEC_ENABLE_NVENC)
                    "(ffnvcodec headers: ${FFNV_INCLUDE_DIR})")
 endif()
 
-if(UCODEC_ENABLE_FFENGINE)
-    target_compile_definitions(ucodec PRIVATE UCODEC_WITH_FFENGINE=1)
-endif()
-
 # E2: direct upstream SW engines (x264/x265 encode, vpx/dav1d decode).
 # Dev files come from system packages or from an extracted dpkg tree
 # (UCODEC_SW_DEPS_PREFIX, the no-root path: apt-get download +
-# dpkg-deb -x). All-or-nothing; without them the codec table's SW chain
-# slots transparently keep the libavcodec wrapper (never stubs - SW is
-# the honesty baseline).
-option(UCODEC_ENABLE_SWDIRECT "Direct upstream SW engines (x264/x265/vpx/dav1d)" ON)
+# dpkg-deb -x). These are hard requirements: every software chain slot
+# is backed by its own engine, so there is no fallback library.
 set(UCODEC_SW_DEPS_PREFIX "" CACHE PATH
     "Extracted dev tree fallback (dpkg-deb -x), e.g. ~/work/sw-deps")
 set(_sw_prefix_inc "")
@@ -130,29 +119,74 @@ find_path(VPX_INCLUDE_DIR vpx/vpx_encoder.h HINTS ${_sw_prefix_inc})
 find_library(VPX_LIBRARY vpx HINTS ${_sw_prefix_lib})
 find_path(DAV1D_INCLUDE_DIR dav1d/dav1d.h HINTS ${_sw_prefix_inc})
 find_library(DAV1D_LIBRARY dav1d HINTS ${_sw_prefix_lib})
-if(UCODEC_ENABLE_SWDIRECT AND X264_INCLUDE_DIR AND X264_LIBRARY AND
-   X265_INCLUDE_DIR AND X265_LIBRARY AND VPX_INCLUDE_DIR AND VPX_LIBRARY
-   AND DAV1D_INCLUDE_DIR AND DAV1D_LIBRARY)
-    target_compile_definitions(ucodec PRIVATE UCODEC_WITH_SWDIRECT=1)
-    target_include_directories(ucodec PRIVATE
-        ${X264_INCLUDE_DIR} ${X265_INCLUDE_DIR} ${VPX_INCLUDE_DIR}
-        ${DAV1D_INCLUDE_DIR})
-    target_link_libraries(ucodec PRIVATE
-        ${X264_LIBRARY} ${X265_LIBRARY} ${VPX_LIBRARY} ${DAV1D_LIBRARY})
-    target_sources(ucodec PRIVATE
-        src/sw/x264_encoder.cpp
-        src/sw/x265_encoder.cpp
-        src/sw/vpx_vp9.cpp
-        src/sw/dav1d_decoder.cpp
-    )
-    message(STATUS "ucodec: direct SW engines compiled in "
-                   "(x264=${X264_LIBRARY} x265=${X265_LIBRARY} "
-                   "vpx=${VPX_LIBRARY} dav1d=${DAV1D_LIBRARY})")
-else()
-    message(STATUS "ucodec: direct SW engines off "
-                   "(install libx264-dev libx265-dev libvpx-dev "
-                   "libdav1d-dev, or set UCODEC_SW_DEPS_PREFIX)")
+if(NOT X264_INCLUDE_DIR OR NOT X264_LIBRARY OR NOT X265_INCLUDE_DIR OR
+   NOT X265_LIBRARY OR NOT VPX_INCLUDE_DIR OR NOT VPX_LIBRARY OR
+   NOT DAV1D_INCLUDE_DIR OR NOT DAV1D_LIBRARY)
+    message(FATAL_ERROR
+        "ucodec: x264/x265/libvpx/dav1d dev files are required "
+        "(libx264-dev libx265-dev libvpx-dev libdav1d-dev, or set "
+        "UCODEC_SW_DEPS_PREFIX to an extracted dpkg tree). "
+        "Found X264=${X264_INCLUDE_DIR}/${X264_LIBRARY} "
+        "X265=${X265_INCLUDE_DIR}/${X265_LIBRARY} "
+        "VPX=${VPX_INCLUDE_DIR}/${VPX_LIBRARY} "
+        "DAV1D=${DAV1D_INCLUDE_DIR}/${DAV1D_LIBRARY}")
 endif()
+target_include_directories(ucodec PRIVATE
+    ${X264_INCLUDE_DIR} ${X265_INCLUDE_DIR} ${VPX_INCLUDE_DIR}
+    ${DAV1D_INCLUDE_DIR})
+target_link_libraries(ucodec PRIVATE
+    ${X264_LIBRARY} ${X265_LIBRARY} ${VPX_LIBRARY} ${DAV1D_LIBRARY})
+message(STATUS "ucodec: direct SW engines compiled in "
+               "(x264=${X264_LIBRARY} x265=${X265_LIBRARY} "
+               "vpx=${VPX_LIBRARY} dav1d=${DAV1D_LIBRARY})")
+
+# Software engine tails: OpenH264 (h264 decode), libde265 (hevc
+# decode) and SVT-AV1 (av1 encode). These are required: each software
+# chain slot has exactly one direct engine.
+set(UCODEC_CODEC_DEPS_PREFIX "" CACHE PATH
+    "Extracted dev tree for OpenH264/libde265/SVT-AV1 (dpkg-deb -x)")
+set(_codec_prefix_inc "")
+set(_codec_prefix_lib "")
+if(UCODEC_CODEC_DEPS_PREFIX)
+    list(APPEND _codec_prefix_inc ${UCODEC_CODEC_DEPS_PREFIX}/usr/include)
+    list(APPEND _codec_prefix_lib
+         ${UCODEC_CODEC_DEPS_PREFIX}/usr/lib/x86_64-linux-gnu)
+endif()
+find_path(OPENH264_INCLUDE_DIR wels/codec_api.h
+    HINTS ${_codec_prefix_inc} ${_sw_prefix_inc})
+find_library(OPENH264_LIBRARY openh264
+    HINTS ${_codec_prefix_lib} ${_sw_prefix_lib})
+find_path(DE265_INCLUDE_DIR libde265/de265.h
+    HINTS ${_codec_prefix_inc} ${_sw_prefix_inc})
+find_library(DE265_LIBRARY de265
+    HINTS ${_codec_prefix_lib} ${_sw_prefix_lib})
+find_path(SVT_AV1_INCLUDE_DIR svt-av1/EbSvtAv1Enc.h
+    HINTS ${_codec_prefix_inc} ${_sw_prefix_inc})
+find_library(SVT_AV1_LIBRARY NAMES SvtAv1Enc libSvtAv1Enc.so.1
+    HINTS ${_codec_prefix_lib} ${_sw_prefix_lib})
+if(NOT OPENH264_INCLUDE_DIR OR NOT OPENH264_LIBRARY OR
+   NOT DE265_INCLUDE_DIR OR NOT DE265_LIBRARY OR
+   NOT SVT_AV1_INCLUDE_DIR OR NOT SVT_AV1_LIBRARY)
+    message(FATAL_ERROR
+        "ucodec: OpenH264/libde265/SVT-AV1 dev files are required "
+        "(libopenh264-dev libde265-dev libsvtav1-dev, or set "
+        "UCODEC_CODEC_DEPS_PREFIX to an extracted dpkg tree). "
+        "Found OPENH264=${OPENH264_INCLUDE_DIR}/${OPENH264_LIBRARY} "
+        "DE265=${DE265_INCLUDE_DIR}/${DE265_LIBRARY} "
+        "SVT_AV1=${SVT_AV1_INCLUDE_DIR}/${SVT_AV1_LIBRARY}")
+endif()
+target_include_directories(ucodec PRIVATE
+    ${OPENH264_INCLUDE_DIR} ${DE265_INCLUDE_DIR} ${SVT_AV1_INCLUDE_DIR})
+target_link_libraries(ucodec PRIVATE
+    ${OPENH264_LIBRARY} ${DE265_LIBRARY} ${SVT_AV1_LIBRARY})
+target_sources(ucodec PRIVATE
+    src/sw/openh264_decoder.cpp
+    src/sw/de265_decoder.cpp
+    src/sw/svt_av1_encoder.cpp
+)
+message(STATUS "ucodec: direct software engine tails compiled in "
+               "(openh264=${OPENH264_LIBRARY} de265=${DE265_LIBRARY} "
+               "svt-av1=${SVT_AV1_LIBRARY})")
 
 set_target_properties(ucodec PROPERTIES
     VERSION ${PROJECT_VERSION}
@@ -167,23 +201,21 @@ target_include_directories(ucodec
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${FFMPEG_INCLUDE_DIRS}
         ${LIBVA_INCLUDE_DIRS}
         ${LIBDRM_INCLUDE_DIRS}
 )
 
-# Public header is self-contained C; FFmpeg/libva stay PRIVATE on purpose:
-# the installed header must compile without FFmpeg headers present.
+# Public header is self-contained C; libva and the codec libraries stay
+# PRIVATE: the installed header must compile without them present.
 target_link_libraries(ucodec PRIVATE
-    ${FFMPEG_LIBRARIES}
     ${LIBVA_LIBRARIES}
 )
 target_link_directories(ucodec PRIVATE
-    ${FFMPEG_LIBRARY_DIRS} ${LIBVA_PC_LIBRARY_DIRS} ${LIBDRM_PC_LIBRARY_DIRS})
+    ${LIBVA_PC_LIBRARY_DIRS} ${LIBDRM_PC_LIBRARY_DIRS})
 
 # ------------------------------------------------- EGL helper (S3, separate so)
 # Renders dmabuf frames zero-copy. Independent of the core lib: links only
-# EGL + GLESv2, no FFmpeg/libva dependency.
+# EGL + GLESv2, no codec-library or libva dependency.
 add_library(ucodec-egl SHARED src/dmabuf/egl_util.cpp)
 set_target_properties(ucodec-egl PROPERTIES
     VERSION ${PROJECT_VERSION}
@@ -210,12 +242,10 @@ target_link_libraries(ucodec-probe PRIVATE ucodec)
 if(UCODEC_BUILD_TESTS)
     enable_testing()
     find_package(GTest REQUIRED)
-    find_package(FFmpeg REQUIRED COMPONENTS avformat)
     add_subdirectory(tests/unit)
 endif()
 
 if(UCODEC_BUILD_EXAMPLES)
-    find_package(FFmpeg REQUIRED COMPONENTS avformat)
     find_package(Threads REQUIRED)
     add_subdirectory(examples/encode_harness)
     add_subdirectory(examples/player_harness)

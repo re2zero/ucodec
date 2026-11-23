@@ -49,7 +49,7 @@ public:
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
         const GUID* guid = encode_guid_for(cfg_.codec);
-        if (!guid || !desc_->nvenc_encoder) {
+        if (!guid) {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "no nvenc encoder for " + cfg_.codec);
         }

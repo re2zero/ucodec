@@ -55,40 +55,24 @@ public:
     virtual const std::string& last_error() const = 0;
 };
 
-/* Factories return nullptr with `err` set and `reason` filled on failure.
- * The nvenc factory is always declared; without UCODEC_ENABLE_NVENC it is
- * compiled as a stub returning nullptr, keeping the chain in encoder.cpp
- * free of #ifdef ladders. engine_id names the chain slot being filled
- * ("x264"/"x265"/...) - create through the engine registry, not ad hoc. */
-std::unique_ptr<IEncoderImpl> create_sw_encoder(const char* engine_id,
-                                                const EncConfig& cfg,
-                                                std::string* reason);
-/* E1 direct engine (src/hw/nv/nvenc_direct.cpp): the "nvenc" chain slot. */
+/* Factories return nullptr with `reason` filled on failure. Every
+ * chain slot is a direct engine; no libavcodec adapter exists. */
 std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig& cfg,
                                                    std::string* reason);
-/* E1 comparison engine (libavcodec wrapper here): cross-validation only,
- * never a chain slot (DESIGN-ENGINES.md decision 1.2). */
-std::unique_ptr<IEncoderImpl> create_ffnvenc_encoder(const EncConfig& cfg,
-                                                     std::string* reason);
-/* E4 direct engine (src/hw/va/va_enc_h264.cpp): the "va" slot for
- * h264 (hevc keeps the wrapper until E4b; the adapter dispatches). */
 std::unique_ptr<IEncoderImpl> create_vah264_encoder(const EncConfig& cfg,
                                                     const char* render_node,
                                                     std::string* reason);
-/* E2 direct engines (src/sw/): the "x264"/"x265"/"vpx-vp9" chain
- * slots. Defined only when UCODEC_WITH_SWDIRECT; the chain slots
- * otherwise transparently keep the wrapper below. */
+std::unique_ptr<IEncoderImpl> create_vahevc_encoder(const EncConfig& cfg,
+                                                    const char* render_node,
+                                                    std::string* reason);
 std::unique_ptr<IEncoderImpl> create_x264_encoder(const EncConfig& cfg,
                                                   std::string* reason);
 std::unique_ptr<IEncoderImpl> create_x265_encoder(const EncConfig& cfg,
                                                   std::string* reason);
 std::unique_ptr<IEncoderImpl> create_vpxvp9_encoder(const EncConfig& cfg,
                                                     std::string* reason);
-std::unique_ptr<IEncoderImpl> create_vaapi_encoder(const EncConfig& cfg,
-                                                   const char* render_node,
-                                                   std::string* reason);
-std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig& cfg,
-                                                   std::string* reason);
+std::unique_ptr<IEncoderImpl> create_svtav1_encoder(const EncConfig& cfg,
+                                                    std::string* reason);
 
 } // namespace ucodec
 

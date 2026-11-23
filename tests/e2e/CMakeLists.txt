@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
-# E2E tests: bash drivers around the example harnesses + ffprobe.
+# E2E tests: bash drivers around the example harnesses (no external tools).
 # E2E-2 (encoder dmabuf input) landed in S4: machine-adaptive, every
 # machine has an honest PASS shape (zero-copy loop / total refusal /
 # no-input-by-probe-agreement).
@@ -9,17 +9,20 @@ set(E2E_SCRIPTS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_test(NAME e2e_encode_ram
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_e2e_encode.sh
-        $<TARGET_FILE:ucodec-encode-harness>)
+        $<TARGET_FILE:ucodec-encode-harness>
+        $<TARGET_FILE:ucodec-player-harness>)
 add_test(NAME e2e_encode_ram_no_low_latency
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_e2e_encode.sh
-        $<TARGET_FILE:ucodec-encode-harness> --no-low-latency)
+        $<TARGET_FILE:ucodec-encode-harness>
+        $<TARGET_FILE:ucodec-player-harness> --no-low-latency)
 add_test(NAME e2e_decode_ram
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_e2e_decode.sh
         $<TARGET_FILE:ucodec-encode-harness>
         $<TARGET_FILE:ucodec-player-harness>)
 add_test(NAME e2e_fallback_no_hw_encode
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_e2e_encode.sh
-        $<TARGET_FILE:ucodec-encode-harness>)
+        $<TARGET_FILE:ucodec-encode-harness>
+        $<TARGET_FILE:ucodec-player-harness>)
 add_test(NAME e2e_fallback_no_hw_decode
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_e2e_decode.sh
         $<TARGET_FILE:ucodec-encode-harness>
@@ -32,17 +35,20 @@ add_test(NAME e2e_decode_dmabuf_egl
 add_test(NAME e2e_encode_dmabuf
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_e2e_dmabuf_encode.sh
         $<TARGET_FILE:ucodec-encode-harness>
-        $<TARGET_FILE:ucodec-probe>)
+        $<TARGET_FILE:ucodec-probe>
+        $<TARGET_FILE:ucodec-player-harness>)
 # E2E-6 recording scenario (S5): continuous 1080p h264+hevc -> MP4.
 add_test(NAME e2e_record_1080p
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_e2e_record.sh
-        $<TARGET_FILE:ucodec-encode-harness>)
+        $<TARGET_FILE:ucodec-encode-harness>
+        $<TARGET_FILE:ucodec-player-harness>)
 # E2E-7 precursor (S5): encode-side soak, fd/RSS drift gates. Wall time is
 # 2 x UCODEC_SOAK_SECS (default 60s per phase); the RA closed-loop soak is
 # soak_ra below (S6).
 add_test(NAME soak_encode
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_soak_encode.sh
-        $<TARGET_FILE:ucodec-encode-harness>)
+        $<TARGET_FILE:ucodec-encode-harness>
+        $<TARGET_FILE:ucodec-player-harness>)
 # E2E-7 functional legs (S6): RA closed loop, loss/delay injection,
 # machine-adaptive dmabuf/EGL shapes.
 add_test(NAME e2e_ra
@@ -76,7 +82,7 @@ set_tests_properties(e2e_record_1080p PROPERTIES LABELS "e2e")
 set_tests_properties(e2e_ra PROPERTIES LABELS "e2e")
 set_tests_properties(e2e_dev_config PROPERTIES LABELS "e2e")
 # ASan slows encoding below realtime on weak machines, stretching the
-# paced phase; the timeout covers 2 phases at ~3x stretch plus ffprobe.
+# paced phase; the timeout covers 2 phases at ~3x stretch plus decode.
 set_tests_properties(soak_encode PROPERTIES LABELS "e2e;soak" TIMEOUT 900)
 set_tests_properties(soak_ra PROPERTIES LABELS "e2e;soak" TIMEOUT 900)
 
@@ -97,7 +103,3 @@ else()
     set_tests_properties(e2e_fallback_no_hw_encode e2e_fallback_no_hw_decode
         PROPERTIES ENVIRONMENT "E2E_FORCE_NO_HW=1")
 endif()
-
-find_program(FFPROBE_BIN ffprobe REQUIRED)
-find_program(FFMPEG_BIN ffmpeg REQUIRED)
-message(STATUS "e2e: ffprobe=${FFPROBE_BIN} ffmpeg=${FFMPEG_BIN}")

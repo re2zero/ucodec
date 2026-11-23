@@ -6,6 +6,7 @@
  * when GBM cannot allocate (the import path itself stays covered on any
  * machine with a working EGL display). */
 #include "test_util.h"
+#include "corpus_gen.h"
 
 #include <gtest/gtest.h>
 
@@ -228,20 +229,13 @@ std::vector<uint8_t> read_all(const std::string& path) {
 /* Gray frame in VP9 (8- or 10-bit) - a decoded gray survives the driver's
  * YUV->RGB as a neutral pixel, which is exactly what the sample asserts. */
 std::string vp9_gray_ivf(bool ten_bit) {
-    std::string ffmpeg = "ffmpeg";
-    if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-    if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0)
-        return std::string();
     char tmp[] = "/tmp/uc-e5d-egl-XXXXXX";
     if (!::mkdtemp(tmp)) return std::string();
     const std::string out =
         std::string(tmp) + (ten_bit ? "/gray10.ivf" : "/gray8.ivf");
-    const std::string cmd =
-        ffmpeg + " -y -hide_banner -loglevel error -f lavfi -i "
-        "color=c=gray:s=320x240:r=30 -frames:v 6 -c:v libvpx-vp9 " +
-        (ten_bit ? std::string("-pix_fmt yuv420p10le ") : std::string()) +
-        "-deadline good -cpu-used 4 -g 8 -f ivf " + out + " >/dev/null 2>&1";
-    if (::system(cmd.c_str()) != 0) return std::string();
+    if (!ucodec_corpus::encode_vp9_ivf(out, 320, 240, 6, "g=8", ten_bit,
+                                       true))
+        return std::string();
     return out;
 }
 
@@ -492,7 +486,7 @@ TEST(EglImport, DecodedDmabufP010AndNv12OnDecodeGpu) {
     /* NV12 control: proves the harness (decode -> dmabuf -> EGL) itself. */
     const std::string nv12_path = vp9_gray_ivf(false);
     if (nv12_path.empty())
-        GTEST_SKIP() << "ffmpeg CLI / libvpx 8-bit unavailable";
+        GTEST_SKIP() << "libvpx 8-bit encode unavailable";
     const ImportStats nv12 =
         decode_and_import(dpy, &gl_ctx, read_all(nv12_path));
     ASSERT_GT(nv12.frames, 0)
@@ -507,7 +501,7 @@ TEST(EglImport, DecodedDmabufP010AndNv12OnDecodeGpu) {
      * compliance leg lives in va_direct_crossval. */
     const std::string p010_path = vp9_gray_ivf(true);
     if (p010_path.empty())
-        GTEST_SKIP() << "ffmpeg CLI / libvpx 10-bit unavailable";
+        GTEST_SKIP() << "libvpx 10-bit encode unavailable";
     const ImportStats p010 =
         decode_and_import(dpy, &gl_ctx, read_all(p010_path));
     if (p010.frames == 0)

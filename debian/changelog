@@ -1,3 +1,39 @@
+ucodec (0.3.0) unstable; urgency=medium
+
+  * Milestone: libavcodec/libavutil/libavformat are gone. The CMake
+    dependency set, runtime NEEDED entries, public headers, tests,
+    examples and E2E scripts no longer reference FFmpeg. Every chain
+    slot is a direct engine: VAAPI (H.264/HEVC encode, H.264/HEVC/VP9
+    VLD decode), NVENC/NVDEC through the driver SDK, and upstream
+    software libraries (x264/x265/SVT-AV1 encode, OpenH264/libde265
+    decode, libvpx VP9, dav1d AV1).
+  * Direct VAAPI HEVC encode: VPS/SPS/PPS writer, packed sequence and
+    slice headers, HEVC parameter buffers, 16-aligned surfaces with a
+    conformance window for non-aligned display sizes (iHD: CTU 32,
+    transform hierarchy 3/3, SAO/sign-data-hiding off, cu_qp_delta
+    depth 2). 256x256, 640x360 and 1080p encode/decode roundtrips pass
+    on Intel. VAAPI H.264 encode fixes: IDR frame_num=0, reference
+    list rebuilt after invalidation, CABAC-aligned packed slice header
+    (1800-frame soak now delivers every frame).
+  * Capability honesty: VAAPI VP9/AV1 encode and VAAPI AV1 decode have
+    no direct engine and are reported as 0; the chains fall through to
+    NVENC/software instead of using libav as a fallback.
+  * Tests: corpus generation calls the x264/x265/libvpx APIs directly;
+    cross-validation references are OpenH264/libde265/vpx-vp9; the
+    NVDEC 10-bit gate is restored against direct software references
+    (HEVC Main10, VP9 Profile2) plus the 4:2:2-10 refusal shape.
+    Known third-party issue: libde265 1.0.16 reads uninitialized heap
+    in a B-picture temporal-MVP path, so a process that has already
+    initialized libva can reconstruct a few non-reference B frames
+    differently. Reference decodes zero-fill allocations for
+    deterministic output; the direct VAAPI decoder is unaffected.
+    Intel iHD host: 30/30 ctest, including soaks and e2e.
+  * Packaging: debian/control and CPack dependencies switched to
+    libx264/libx265/libvpx/libdav1d/libopenh264/libde265/SVT-AV1 and
+    libdrm; no libav* package is referenced.
+
+ -- re2zero <yangwu@uniontech.com>  Mon, 24 Nov 2026 10:30:00 +0800
+
 ucodec (0.2.0) unstable; urgency=medium
 
   * Milestone: the direct VAAPI decode family is complete. H.264, HEVC

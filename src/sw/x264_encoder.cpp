@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct x264 engine (E2, DESIGN-ENGINES.md section 5): the h264 SW
- * encoder bound to upstream x264 instead of the libavcodec wrapper.
- * Fills the "x264" chain slot; the wrapper stays as the ff-x264
- * comparison engine (decision 1.2), cross-validated bit-exact by the
- * sw_crossval tests.
+ * encoder bound to upstream x264. Fills the "x264" chain slot; the
+ * libavcodec wrapper that used to back the ff-x264 comparison engine was
+ * removed in 0.3.0.
  *
- * Mapping = the wrapper's effective shape (n6.1 libx264.c): param
- * default + preset/tune from the codec row (veryfast+zerolatency /
+ * Mapping = the historical wrapper's effective shape (n6.1 libx264.c):
+ * param default + preset/tune from the codec row (veryfast+zerolatency /
  * medium), ABR rc with kbps bitrate, vbv buffer = rc_buffer_size/1000
  * (kbits), keyint = session GOP, bframes 0/3, threads =
  * UCODEC_ENC_THREADS or auto, open GOP, fps 1/fps. b_annexb stays at
@@ -35,7 +34,7 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
-        if (cfg_.codec != "h264" || !desc_->sw_encoder) {
+        if (cfg_.codec != "h264") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "x264 engine serves h264 only");
         }

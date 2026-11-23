@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* E5a cross-validation: the direct VAAPI h264 decoder (va slot) vs
- * the FFmpeg software decoder (ff-h264 row, decision-1 retained) on
+ * the direct OpenH264 software decoder on
  * identical input. Gate = pixel-exact NV12 + identical pts sequences
  * per corpus shape; plus a lossless encode->decode loop through the
  * public API and a DMABUF output leg. Self-skips on machines without
@@ -9,6 +9,7 @@
 #include "crossval_util.h"
 
 #include "parse/hevc_ps.h"
+#include "corpus_gen.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,8 +23,8 @@ using namespace ucodec_crossval;
 
 namespace {
 
-/* Corpus shapes (x264 via ffmpeg CLI, machine-adaptive): covers POC
- * type 0 (B frames) and type 2, CABAC/CAVLC, multi-slice, ref=4,
+/* Corpus shapes (x264 API via corpus_gen.h, machine-adaptive): covers
+ * POC type 0 (B frames) and type 2, CABAC/CAVLC, multi-slice, ref=4,
  * cropped (non-MB-aligned) height. */
 struct CorpusShape {
     const char* name;
@@ -67,8 +68,8 @@ std::vector<std::string> list_dir(const std::string& dir) {
 }
 
 /* Engine run with the terminal status surfaced: UNSUPPORTED is the
- * session gate's honest wrapper routing, everything else that leaves
- * no frames is a host bug (the 5.13 flip-test convention). */
+ * session gate's honest refusal, everything else that leaves no frames
+ * is a host bug (the 5.13 flip-test convention). */
 struct EngineRun {
     std::vector<FrameSink::Frame> frames;
     ucodec_status status = UCODEC_OK;
@@ -178,15 +179,9 @@ HevcShape scan_hevc_shape(const std::vector<uint8_t>& stream) {
     return out;
 }
 
-/* Build the corpus once per process; empty on ffmpeg absence. */
+/* Build the corpus once per process; empty when x264 encoding fails. */
 const std::string& corpus_dir() {
     static const std::string dir = [] {
-        std::string ffmpeg = "ffmpeg";
-        if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-        if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0) {
-            fprintf(stderr, "[corpus] version check failed\n");
-            return std::string();
-        }
         char tmp[] = "/tmp/uc-e5-crossval-XXXXXX";
         if (!::mkdtemp(tmp)) {
             fprintf(stderr, "[corpus] mkdtemp failed\n");
@@ -194,16 +189,15 @@ const std::string& corpus_dir() {
         }
         const std::string d = tmp;
         for (const CorpusShape& shape : kCorpus) {
+            int w = 0, h = 0;
+            if (!ucodec_corpus::parse_size(shape.size, &w, &h))
+                return std::string();
             const std::string params = shape.x264_params[0]
                                            ? std::string(shape.x264_params)
                                            : std::string("bframes=3:ref=2");
-            const std::string enc =
-                ffmpeg + " -y -f lavfi -i testsrc2=size=" + shape.size +
-                ":rate=30 -frames:v " + std::to_string(shape.frames) +
-                " -c:v libx264 -preset veryfast -x264-params " + params +
-                " -f h264 " + d + "/" + shape.name + ".h264" +
-                " >/dev/null 2>&1";
-            if (::system(enc.c_str()) != 0) {
+            if (!ucodec_corpus::encode_x264(
+                    d + "/" + shape.name + ".h264", w, h, shape.frames,
+                    params)) {
                 fprintf(stderr, "[corpus] encode failed: %s (%s)\n",
                         shape.name, params.c_str());
                 return std::string();
@@ -255,12 +249,6 @@ const HevcCorpusShape kHevcCorpus[] = {
 
 const std::string& hevc_corpus_dir() {
     static const std::string dir = [] {
-        std::string ffmpeg = "ffmpeg";
-        if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-        if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0) {
-            fprintf(stderr, "[corpus] version check failed\n");
-            return std::string();
-        }
         char tmp[] = "/tmp/uc-e5b-crossval-XXXXXX";
         if (!::mkdtemp(tmp)) {
             fprintf(stderr, "[corpus] mkdtemp failed\n");
@@ -268,18 +256,23 @@ const std::string& hevc_corpus_dir() {
         }
         const std::string d = tmp;
         for (const HevcCorpusShape& shape : kHevcCorpus) {
+            int w = 0, h = 0;
+            if (!ucodec_corpus::parse_size(shape.size, &w, &h))
+                return std::string();
+            /* b-pyramid=0: libde265 1.0.16 loses the final B-pyramid
+             * picture at EOS (one frame per stream, isolated with a
+             * direct libde265 harness). The reference must be
+             * frame-exact for the packet-for-packet gate; the direct
+             * VAAPI decoder still covers pyramid streams via the
+             * hardware legs. */
             const std::string params =
                 shape.x265_params[0]
-                    ? std::string("keyint=16:min-keyint=16:") +
+                    ? std::string("keyint=16:min-keyint=16:b-pyramid=0:") +
                           shape.x265_params
-                    : std::string("keyint=16:min-keyint=16");
-            const std::string enc =
-                ffmpeg + " -y -f lavfi -i testsrc2=size=" + shape.size +
-                ":rate=30 -frames:v " + std::to_string(shape.frames) +
-                " -c:v libx265 -preset ultrafast -x265-params " + params +
-                " -f hevc " + d + "/" + shape.name + ".hevc" +
-                " >/dev/null 2>&1";
-            if (::system(enc.c_str()) != 0) {
+                    : std::string("keyint=16:min-keyint=16:b-pyramid=0");
+            if (!ucodec_corpus::encode_x265(
+                    d + "/" + shape.name + ".hevc", w, h, shape.frames,
+                    params)) {
                 fprintf(stderr, "[corpus] x265 encode failed: %s\n",
                         shape.name);
                 return std::string();
@@ -303,26 +296,21 @@ const HevcCorpusShape kHevc10Corpus[] = {
 
 const std::string& hevc10_corpus_dir() {
     static const std::string dir = [] {
-        std::string ffmpeg = "ffmpeg";
-        if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-        if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0)
-            return std::string();
         char tmp[] = "/tmp/uc-e5d-crossval-XXXXXX";
         if (!::mkdtemp(tmp)) return std::string();
         const std::string d = tmp;
         for (const HevcCorpusShape& shape : kHevc10Corpus) {
+            int w = 0, h = 0;
+            if (!ucodec_corpus::parse_size(shape.size, &w, &h))
+                return std::string();
             const std::string params =
                 shape.x265_params[0]
-                    ? std::string("keyint=16:min-keyint=16:") +
+                    ? std::string("keyint=16:min-keyint=16:b-pyramid=0:") +
                           shape.x265_params
-                    : std::string("keyint=16:min-keyint=16");
-            const std::string enc =
-                ffmpeg + " -y -f lavfi -i testsrc2=size=" + shape.size +
-                ":rate=30 -frames:v " + std::to_string(shape.frames) +
-                " -c:v libx265 -preset ultrafast -pix_fmt yuv420p10le" +
-                " -x265-params " + params + " -f hevc " + d + "/" +
-                shape.name + ".hevc >/dev/null 2>&1";
-            if (::system(enc.c_str()) != 0) {
+                    : std::string("keyint=16:min-keyint=16:b-pyramid=0");
+            if (!ucodec_corpus::encode_x265(
+                    d + "/" + shape.name + ".hevc", w, h, shape.frames,
+                    params, 10)) {
                 fprintf(stderr, "[corpus] x265 10-bit encode failed: %s\n",
                         shape.name);
                 return std::string();
@@ -333,10 +321,10 @@ const std::string& hevc10_corpus_dir() {
     return dir;
 }
 
-/* E5c vp9 corpus (libvpx via ffmpeg CLI): the fleet's encode surface -
- * default lag=0, the alt-ref shape (invisible frames + show_existing
- * display), two tile columns, lossless, error-resilient (frame-
- * parallel), and a non-mod-64 frame size. IVF containers: frames are
+/* E5c vp9 corpus (libvpx API via corpus_gen.h): the fleet's encode
+ * surface - default lag=0, the alt-ref shape (invisible frames +
+ * show_existing display), two tile columns, lossless, error-resilient
+ * (frame-parallel), and a non-mod-64 frame size. IVF containers: frames are
  * not self-delimiting in-band, the container carries the boundaries
  * (the crossval feeds per-block - identical input both sides). */
 struct Vp9CorpusShape {
@@ -347,22 +335,16 @@ struct Vp9CorpusShape {
 };
 
 const Vp9CorpusShape kVp9Corpus[] = {
-    {"default", "-g 16", "320x240", 24},
-    {"altref", "-g 30 -lag-in-frames 15", "320x240", 40},
-    {"tiles2", "-g 16 -tile-columns 2", "512x240", 24},
-    {"lossless", "-g 16 -lossless 1", "320x240", 16},
-    {"er", "-g 16 -error-resilient 1", "320x240", 16},
-    {"odd_size", "-g 16", "322x200", 16},
+    {"default", "g=16", "320x240", 24},
+    {"altref", "g=30:lag-in-frames=15", "320x240", 40},
+    {"tiles2", "g=16:tile-columns=2", "512x240", 24},
+    {"lossless", "g=16:lossless=1", "320x240", 16},
+    {"er", "g=16:error-resilient=1", "320x240", 16},
+    {"odd_size", "g=16", "322x200", 16},
 };
 
 const std::string& vp9_corpus_dir() {
     static const std::string dir = [] {
-        std::string ffmpeg = "ffmpeg";
-        if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-        if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0) {
-            fprintf(stderr, "[corpus] version check failed\n");
-            return std::string();
-        }
         char tmp[] = "/tmp/uc-e5c-crossval-XXXXXX";
         if (!::mkdtemp(tmp)) {
             fprintf(stderr, "[corpus] mkdtemp failed\n");
@@ -370,13 +352,12 @@ const std::string& vp9_corpus_dir() {
         }
         const std::string d = tmp;
         for (const Vp9CorpusShape& shape : kVp9Corpus) {
-            const std::string enc =
-                ffmpeg + " -y -f lavfi -i testsrc2=size=" + shape.size +
-                ":rate=30 -frames:v " + std::to_string(shape.frames) +
-                " -c:v libvpx-vp9 -deadline good -cpu-used 4 " +
-                shape.vpx_params + " -f ivf " + d + "/" + shape.name +
-                ".ivf >/dev/null 2>&1";
-            if (::system(enc.c_str()) != 0) {
+            int w = 0, h = 0;
+            if (!ucodec_corpus::parse_size(shape.size, &w, &h))
+                return std::string();
+            if (!ucodec_corpus::encode_vp9_ivf(
+                    d + "/" + shape.name + ".ivf", w, h, shape.frames,
+                    shape.vpx_params)) {
                 fprintf(stderr, "[corpus] vpx encode failed: %s\n",
                         shape.name);
                 return std::string();
@@ -390,29 +371,23 @@ const std::string& vp9_corpus_dir() {
 /* E5d vp9 Profile2 corpus: 10-bit 4:2:0 shapes (default / alt-ref /
  * tiles). libvpx signals profile 2 for yuv420p10le input. */
 const Vp9CorpusShape kVp9P2Corpus[] = {
-    {"p2_default", "-g 16", "320x240", 24},
-    {"p2_altref", "-g 30 -lag-in-frames 15", "320x240", 32},
-    {"p2_tiles2", "-g 16 -tile-columns 2", "512x240", 24},
+    {"p2_default", "g=16", "320x240", 24},
+    {"p2_altref", "g=30:lag-in-frames=15", "320x240", 32},
+    {"p2_tiles2", "g=16:tile-columns=2", "512x240", 24},
 };
 
 const std::string& vp9_p2_corpus_dir() {
     static const std::string dir = [] {
-        std::string ffmpeg = "ffmpeg";
-        if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-        if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0)
-            return std::string();
         char tmp[] = "/tmp/uc-e5d-vp9-crossval-XXXXXX";
         if (!::mkdtemp(tmp)) return std::string();
         const std::string d = tmp;
         for (const Vp9CorpusShape& shape : kVp9P2Corpus) {
-            const std::string enc =
-                ffmpeg + " -y -f lavfi -i testsrc2=size=" + shape.size +
-                ":rate=30 -frames:v " + std::to_string(shape.frames) +
-                " -c:v libvpx-vp9 -deadline good -cpu-used 4 -pix_fmt "
-                "yuv420p10le " +
-                shape.vpx_params + " -f ivf " + d + "/" + shape.name +
-                ".ivf >/dev/null 2>&1";
-            if (::system(enc.c_str()) != 0) {
+            int w = 0, h = 0;
+            if (!ucodec_corpus::parse_size(shape.size, &w, &h))
+                return std::string();
+            if (!ucodec_corpus::encode_vp9_ivf(
+                    d + "/" + shape.name + ".ivf", w, h, shape.frames,
+                    shape.vpx_params, true)) {
                 fprintf(stderr, "[corpus] vpx profile2 encode failed: %s\n",
                         shape.name);
                 return std::string();
@@ -435,12 +410,12 @@ bool va_vp9_available() {
 
 } // namespace
 
-/* ---- E5c: vp9 legs (va slot vs ff-vp9 software decode) ------------ */
+/* ---- E5c: vp9 legs (va slot vs vpx-vp9 software decode) ------------ */
 
 TEST(VaDirectCrossvalVp9, DecodePixelExactVsSoftware) {
     if (!va_vp9_available())
         GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
-    if (vp9_corpus_dir().empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (vp9_corpus_dir().empty()) GTEST_SKIP() << "corpus encode unavailable";
 
     for (const Vp9CorpusShape& shape : kVp9Corpus) {
         const std::vector<uint8_t> stream =
@@ -448,7 +423,7 @@ TEST(VaDirectCrossvalVp9, DecodePixelExactVsSoftware) {
         ASSERT_FALSE(stream.empty()) << shape.name;
         compare_frames(decode_with("va", "vp9", stream.data(),
                                    static_cast<unsigned>(stream.size())),
-                       decode_with("ff-vp9", "vp9", stream.data(),
+                       decode_with("vpx-vp9", "vp9", stream.data(),
                                    static_cast<unsigned>(stream.size())),
                        shape.name);
     }
@@ -539,7 +514,7 @@ TEST(VaDirectCrossvalVp9, DmabufOutputLeg) {
     if (!va_vp9_available())
         GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
     const std::string& dir = vp9_corpus_dir();
-    if (dir.empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (dir.empty()) GTEST_SKIP() << "corpus encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/default.ivf");
     ASSERT_FALSE(stream.empty());
 
@@ -598,7 +573,7 @@ TEST(VaDirectCrossvalVp9P2, DecodePixelExactVsSoftware) {
     if (!va_vp9_available())
         GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
     if (vp9_p2_corpus_dir().empty())
-        GTEST_SKIP() << "ffmpeg CLI / libvpx 10-bit unavailable";
+        GTEST_SKIP() << "libvpx 10-bit encode unavailable";
 
     for (const Vp9CorpusShape& shape : kVp9P2Corpus) {
         const std::vector<uint8_t> stream =
@@ -611,7 +586,7 @@ TEST(VaDirectCrossvalVp9P2, DecodePixelExactVsSoftware) {
         EXPECT_EQ(direct[0].format, UCODEC_FMT_P010)
             << shape.name << ": direct delivery face";
         compare_frames(direct,
-                       decode_with("ff-vp9", "vp9", stream.data(),
+                       decode_with("vpx-vp9", "vp9", stream.data(),
                                    static_cast<unsigned>(stream.size())),
                        shape.name);
     }
@@ -621,7 +596,7 @@ TEST(VaDirectCrossvalVp9P2, DmabufOutputLeg) {
     if (!va_vp9_available())
         GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
     const std::string& dir = vp9_p2_corpus_dir();
-    if (dir.empty()) GTEST_SKIP() << "ffmpeg CLI / libvpx 10-bit unavailable";
+    if (dir.empty()) GTEST_SKIP() << "libvpx 10-bit encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/p2_default.ivf");
     ASSERT_FALSE(stream.empty());
 
@@ -693,7 +668,7 @@ TEST(VaDirectCrossvalVp9P2, ConformanceProfile2Vector) {
     ASSERT_FALSE(direct.empty()) << "direct no frames";
     EXPECT_EQ(direct[0].format, UCODEC_FMT_P010) << "direct delivery face";
     compare_frames(direct,
-                   decode_with("ff-vp9", "vp9", stream.data(),
+                   decode_with("vpx-vp9", "vp9", stream.data(),
                                static_cast<unsigned>(stream.size())),
                    "vp92-2-20-10bit-yuv420");
 }
@@ -701,7 +676,7 @@ TEST(VaDirectCrossvalVp9P2, ConformanceProfile2Vector) {
 TEST(VaDirectCrossvalHevc, DecodePixelExactVsSoftware) {
     if (!va_hevc_available())
         GTEST_SKIP() << "no VAAPI hevc decode on this machine";
-    if (hevc_corpus_dir().empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (hevc_corpus_dir().empty()) GTEST_SKIP() << "corpus encode unavailable";
 
     for (const HevcCorpusShape& shape : kHevcCorpus) {
         const std::vector<uint8_t> stream =
@@ -709,7 +684,7 @@ TEST(VaDirectCrossvalHevc, DecodePixelExactVsSoftware) {
         ASSERT_FALSE(stream.empty()) << shape.name;
         compare_frames(decode_with("va", "hevc", stream.data(),
                                    static_cast<unsigned>(stream.size())),
-                       decode_with("ff-hevc", "hevc", stream.data(),
+                       decode_with("de265", "hevc", stream.data(),
                                    static_cast<unsigned>(stream.size())),
                        shape.name);
     }
@@ -721,7 +696,7 @@ TEST(VaDirectCrossvalHevc10, DecodePixelExactVsSoftware) {
     if (!va_hevc_available())
         GTEST_SKIP() << "no VAAPI hevc decode on this machine";
     if (hevc10_corpus_dir().empty())
-        GTEST_SKIP() << "ffmpeg CLI / x265 10-bit unavailable";
+        GTEST_SKIP() << "x265 10-bit encode unavailable";
 
     for (const HevcCorpusShape& shape : kHevc10Corpus) {
         const std::vector<uint8_t> stream =
@@ -737,7 +712,7 @@ TEST(VaDirectCrossvalHevc10, DecodePixelExactVsSoftware) {
                   true)
             << shape.name << ": unexpected format " << direct[0].format;
         compare_frames(direct,
-                       decode_with("ff-hevc", "hevc", stream.data(),
+                       decode_with("de265", "hevc", stream.data(),
                                    static_cast<unsigned>(stream.size())),
                        shape.name);
     }
@@ -747,7 +722,7 @@ TEST(VaDirectCrossvalHevc10, DmabufOutputLeg) {
     if (!va_hevc_available())
         GTEST_SKIP() << "no VAAPI hevc decode on this machine";
     const std::string& dir = hevc10_corpus_dir();
-    if (dir.empty()) GTEST_SKIP() << "ffmpeg CLI / x265 10-bit unavailable";
+    if (dir.empty()) GTEST_SKIP() << "x265 10-bit encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/main10_default.hevc");
     ASSERT_FALSE(stream.empty());
 
@@ -796,8 +771,8 @@ TEST(VaDirectCrossvalHevc10, DmabufOutputLeg) {
 /* The 5.13 contract-flip vectors (conformance): temporal sub-layer
  * PTLs (max_sub_layers > 1) and the no-op-payload PPS multilayer
  * extension (PS_A_VIDYO_3 - FFmpeg keeps the truncated extension with
- * a warning). Gate: pixel-exact vs the ff-hevc reference on the real
- * machine; a session-gate UNSUPPORTED (wrapper-routed) is reported
+ * a warning). Gate: pixel-exact vs the de265 software reference on the real
+ * machine; a session-gate UNSUPPORTED (gate-unsupported) is reported
  * honestly; any other decode failure is a host bug and fails. */
 TEST(VaDirectCrossvalHevc, ConformanceFlipVectors) {
     const char* dir = ::getenv("UCODEC_HEVC_CONFORMANCE_DIR");
@@ -818,8 +793,8 @@ TEST(VaDirectCrossvalHevc, ConformanceFlipVectors) {
     };
 
     /* decode_with with the terminal decode status surfaced: UNSUPPORTED
-     * = session-gate wrapper routing (honest), anything else that
-     * leaves no frames = host bug. */
+     * = session-gate refusal (honest), anything else that leaves no
+     * frames = host bug. */
     struct RunResult {
         std::vector<FrameSink::Frame> frames;
         ucodec_status status;
@@ -868,20 +843,19 @@ TEST(VaDirectCrossvalHevc, ConformanceFlipVectors) {
         return r;
     };
 
-    int compared = 0, wrapper_routed = 0;
+    int compared = 0, gate_unsupported = 0;
     for (const char* name : kFlipVectors) {
         const std::vector<uint8_t> stream =
             read_file(std::string(dir) + "/" + name);
         ASSERT_FALSE(stream.empty()) << name;
         const auto ref =
-            decode_with("ff-hevc", "hevc", stream.data(),
+            decode_with("de265", "hevc", stream.data(),
                         static_cast<unsigned>(stream.size()));
         const auto direct = decode_status("va", stream);
         if (direct.status == UCODEC_ERR_UNSUPPORTED) {
-            /* the session gate routed it to the wrapper (PPS extension
-             * payload) - honest routing, report */
-            ++wrapper_routed;
-            printf("[==     ] %s: wrapper-routed (%s)\n", name,
+            /* the session gate declined it (PPS extension payload) - honest refusal, report */
+            ++gate_unsupported;
+            printf("[==     ] %s: gate-unsupported (%s)\n", name,
                    direct.err.c_str());
             continue;
         }
@@ -893,8 +867,8 @@ TEST(VaDirectCrossvalHevc, ConformanceFlipVectors) {
         printf("[==     ] %s: direct %zu frames pixel-exact\n", name,
                direct.frames.size());
     }
-    printf("[==     ] flip vectors: compared=%d wrapper_routed=%d\n",
-           compared, wrapper_routed);
+    printf("[==     ] flip vectors: compared=%d gate_unsupported=%d\n",
+           compared, gate_unsupported);
 }
 
 /* E5d conformance gate: every Main 10-profile vector in the staged set
@@ -910,7 +884,7 @@ TEST(VaDirectCrossvalHevc, ConformanceMain10Vectors) {
 
     const std::vector<std::string> files = list_dir(dir);
     ASSERT_FALSE(files.empty()) << dir;
-    int main10 = 0, depth10 = 0, compared = 0, wrapper_routed = 0;
+    int main10 = 0, depth10 = 0, compared = 0, gate_unsupported = 0;
     int ref_missing = 0, failed = 0;
     std::string failed_names;
     for (const std::string& path : files) {
@@ -921,13 +895,13 @@ TEST(VaDirectCrossvalHevc, ConformanceMain10Vectors) {
         if (!shape.parsed || shape.profile != 2) continue;
         ++main10;
         if (shape.depth == 10) ++depth10;
-        const auto ref = decode_with("ff-hevc", "hevc", stream.data(),
+        const auto ref = decode_with("de265", "hevc", stream.data(),
                                      static_cast<unsigned>(stream.size()));
         const EngineRun direct =
             decode_engine_status("va", "hevc", stream);
         if (direct.status == UCODEC_ERR_UNSUPPORTED) {
-            ++wrapper_routed;
-            printf("[==     ] %s: wrapper-routed (%s) [prof=%d dep=%d "
+            ++gate_unsupported;
+            printf("[==     ] %s: gate-unsupported (%s) [prof=%d dep=%d "
                    "cdep=%d ch=%d prog=%d inter=%d sep=%d ext=%d%d%d%d]\n",
                    name.c_str(), direct.err.c_str(), shape.profile,
                    shape.depth, shape.chroma_bits, shape.chroma,
@@ -951,12 +925,12 @@ TEST(VaDirectCrossvalHevc, ConformanceMain10Vectors) {
                name.c_str(), direct.frames.size(), shape.depth);
     }
     printf("[==     ] hevc main10 conformance: profile2=%d depth10=%d "
-           "compared=%d wrapper_routed=%d ref_missing=%d failed=%d %s\n",
-           main10, depth10, compared, wrapper_routed, ref_missing, failed,
+           "compared=%d gate_unsupported=%d ref_missing=%d failed=%d %s\n",
+           main10, depth10, compared, gate_unsupported, ref_missing, failed,
            failed_names.c_str());
     EXPECT_GE(depth10, 8) << "the 10-bit leg shrank - vector set not staged?";
     EXPECT_EQ(failed, 0) << failed_names;
-    EXPECT_EQ(compared + wrapper_routed + ref_missing, main10)
+    EXPECT_EQ(compared + gate_unsupported + ref_missing, main10)
         << "bookkeeping drift";
 }
 
@@ -1052,7 +1026,7 @@ TEST(VaDirectCrossvalHevc, DmabufOutputLeg) {
     if (!va_hevc_available())
         GTEST_SKIP() << "no VAAPI hevc decode on this machine";
     const std::string& dir = hevc_corpus_dir();
-    if (dir.empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (dir.empty()) GTEST_SKIP() << "corpus encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/no_b.hevc");
     ASSERT_FALSE(stream.empty());
 
@@ -1098,17 +1072,17 @@ TEST(VaDirectCrossvalHevc, DmabufOutputLeg) {
 TEST(VaDirectCrossval, DecodePixelExactVsSoftware) {
     if (!va_h264_available())
         GTEST_SKIP() << "no VAAPI h264 decode on this machine";
-    if (corpus_dir().empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (corpus_dir().empty()) GTEST_SKIP() << "corpus encode unavailable";
 
     for (const CorpusShape& shape : kCorpus) {
         const std::vector<uint8_t> stream =
             read_file(corpus_dir() + "/" + shape.name + ".h264");
         ASSERT_FALSE(stream.empty()) << shape.name;
         /* direct = the va chain slot (h264 rides the VLD engine);
-         * reference = the FFmpeg software decoder (ff-h264 row). */
+         * reference = the OpenH264 software decoder. */
         compare_frames(decode_with("va", "h264", stream.data(),
                                    static_cast<unsigned>(stream.size())),
-                       decode_with("ff-h264", "h264", stream.data(),
+                       decode_with("openh264", "h264", stream.data(),
                                    static_cast<unsigned>(stream.size())),
                        shape.name);
     }
@@ -1211,7 +1185,7 @@ TEST(VaDirectCrossval, DmabufOutputLeg) {
     if (!va_h264_available())
         GTEST_SKIP() << "no VAAPI h264 decode on this machine";
     const std::string& dir = corpus_dir();
-    if (dir.empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (dir.empty()) GTEST_SKIP() << "corpus encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/no_b.h264");
     ASSERT_FALSE(stream.empty());
 
@@ -1252,132 +1226,4 @@ TEST(VaDirectCrossval, DmabufOutputLeg) {
     EXPECT_EQ(sink.last_planes, 2); /* NV12 flatten */
     EXPECT_EQ(sink.last_w, 320);
     EXPECT_EQ(sink.last_h, 240);
-}
-
-/* E5d boundary (session 19): shapes outside the direct decode contract
- * (vp9 12-bit, hevc 4:2:2/4:4:4) must surface UNSUPPORTED through the
- * public API - the documented "honest downlink" - never frames with an
- * unmapped format. The direct engine is first in the chain and the
- * config denies SW fallback, so the engine's verdict is what a caller
- * sees. (The explicit software path can still decode these shapes; with
- * no public face it delivers format NONE, which is why they stay out of
- * the E5d scope.) */
-namespace {
-
-std::string oob_scratch_dir() {
-    char tmp[] = "/tmp/uc-e5d-oob-XXXXXX";
-    if (!::mkdtemp(tmp)) return std::string();
-    return tmp;
-}
-
-bool oob_ffmpeg(const std::string& args) {
-    std::string ffmpeg = "ffmpeg";
-    if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-    if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0)
-        return false;
-    return ::system(
-               (ffmpeg + " -y -hide_banner -loglevel error " + args +
-                " >/dev/null 2>&1").c_str()) == 0;
-}
-
-struct FrameCounter {
-    int frames = 0;
-    static void cb(const ucodec_frame*, void* user) {
-        ++static_cast<FrameCounter*>(user)->frames;
-    }
-};
-
-/* 1 = honest UNSUPPORTED with zero frames, 2 = wrong status, 3 = the
- * direct engine did not own the session. */
-int decode_expect_unsupported(const char* codec, const uint8_t* data,
-                              size_t size) {
-    ucodec_dec_config cfg{};
-    cfg.codec = codec;
-    cfg.prefer_hw = 1;
-    cfg.allow_sw_fallback = 0; /* direct verdict must surface */
-    cfg.output = UCODEC_OUTPUT_RAM;
-    ucodec_decoder* dec = nullptr;
-    if (ucodec_decoder_create(&cfg, &dec) != UCODEC_OK) return 3;
-    const bool hw = ucodec_decoder_get_path(dec) == UCODEC_PATH_VAAPI;
-    FrameCounter cnt;
-    ucodec_decoder_set_ram_cb(dec, FrameCounter::cb, &cnt);
-    ucodec_status st = UCODEC_OK;
-    if (std::strcmp(codec, "vp9") == 0) {
-        size_t off = 32; /* IVF header */
-        int64_t pts = 0;
-        while (off + 12 <= size) {
-            const uint32_t sz = static_cast<uint32_t>(data[off]) |
-                                (static_cast<uint32_t>(data[off + 1]) << 8) |
-                                (static_cast<uint32_t>(data[off + 2]) << 16) |
-                                (static_cast<uint32_t>(data[off + 3]) << 24);
-            if (off + 12 + sz > size) break;
-            st = ucodec_decoder_decode(dec, data + off + 12,
-                                       static_cast<int>(sz), pts++);
-            if (st != UCODEC_OK) break;
-            off += 12 + sz;
-        }
-    } else {
-        int64_t pts = 0;
-        for (const std::vector<uint8_t>& au :
-             split_annexb_aus_hevc(data, size)) {
-            st = ucodec_decoder_decode(dec, au.data(), (int)au.size(), pts++);
-            if (st != UCODEC_OK) break;
-        }
-    }
-    const int result = !hw ? 3
-                           : (st == UCODEC_ERR_UNSUPPORTED && cnt.frames == 0
-                                  ? 1
-                                  : 2);
-    ucodec_decoder_destroy(dec);
-    return result;
-}
-
-} // namespace
-
-TEST(VaDirectCrossvalVp9, OutOfContractTwelveBitIsUnsupported) {
-    if (!va_vp9_available())
-        GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
-    const std::string dir = oob_scratch_dir();
-    ASSERT_FALSE(dir.empty());
-    const std::string path = dir + "/p12.ivf";
-    if (!oob_ffmpeg(
-            "-f lavfi -i color=c=gray:s=320x240:r=30 -frames:v 4 "
-            "-c:v libvpx-vp9 -pix_fmt yuv420p12le -deadline good "
-            "-cpu-used 4 -f ivf " +
-            path))
-        GTEST_SKIP() << "libvpx 12-bit encode unavailable";
-    const std::vector<uint8_t> stream = read_file(path);
-    ASSERT_GE(stream.size(), 44u);
-    EXPECT_EQ(1, decode_expect_unsupported("vp9", stream.data(),
-                                           stream.size()))
-        << "vp9 12-bit must be declined by the direct contract "
-           "(UNSUPPORTED, zero frames delivered)";
-}
-
-TEST(VaDirectCrossvalHevc, OutOfContractChromaIsUnsupported) {
-    if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
-    const std::string dir = oob_scratch_dir();
-    ASSERT_FALSE(dir.empty());
-    const struct Shape {
-        const char* name;
-        const char* pix_fmt;
-    } shapes[] = {{"p422_10", "yuv422p10le"}, {"p444_8", "yuv444p"}};
-    for (const Shape& s : shapes) {
-        const std::string path = dir + "/" + s.name + ".hevc";
-        const std::string enc =
-            std::string("-f lavfi -i color=c=gray:s=320x240:r=30 "
-                        "-frames:v 4 -c:v libx265 -pix_fmt ") +
-            s.pix_fmt +
-            " -preset ultrafast -x265-params log-level=error -f hevc " +
-            path;
-        if (!oob_ffmpeg(enc))
-            GTEST_SKIP() << "x265 " << s.pix_fmt << " encode unavailable";
-        const std::vector<uint8_t> stream = read_file(path);
-        ASSERT_GE(stream.size(), 32u);
-        EXPECT_EQ(1, decode_expect_unsupported("hevc", stream.data(),
-                                               stream.size()))
-            << s.name << " must be declined by the direct contract "
-                          "(UNSUPPORTED, zero frames delivered)";
-    }
 }

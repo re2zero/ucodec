@@ -25,36 +25,38 @@ const char* const kX264Ll[] = {"preset", "veryfast", "tune", "zerolatency",
 const char* const kX264Rec[] = {"preset", "medium", nullptr};
 const char* const kX265Ll[] = {"preset", "ultrafast", "tune", "zerolatency",
                                nullptr};
+/* b-pyramid=0: libde265 1.0.16 drops the final B-pyramid B-frame on
+ * end-of-stream. Our own streams stay frame-exact with it off; hardware
+ * VAAPI/NVDEC still decodes external B-pyramid streams in full. */
+const char* const kX265Rec[] = {"preset", "medium", "b-pyramid", "0",
+                                nullptr};
 const char* const kVpxLl[] = {"deadline", "realtime", "cpu-used", "8",
                               nullptr};
 const char* const kVpxRec[] = {"deadline", "good", "cpu-used", "4", nullptr};
 const char* const kSvtLl[] = {"preset", "10", nullptr};
 const char* const kSvtRec[] = {"preset", "6", nullptr};
 
-/* E0 engine chains: ordered registry ids (src/engine/engine_registry),
- * chain order == create-time try order, software slot last. Ids name
- * the slot (the direct engine to come); E0 backings are the libavcodec
- * wrappers. ff-h264/ff-hevc keep their libav backing by decision
- * (DESIGN-ENGINES.md section 1.1). */
+/* Direct-engine chains: ordered registry ids, chain order == create-time
+ * try order, software slot last. Every slot is a direct engine.
+ *
+ * VAAPI encode is offered for h264/hevc (the two direct VA encoders).
+ * VAAPI VP9/AV1 encode and AV1 decode are not claimed: no direct engine
+ * exists and no fleet device can verify them, so the chain falls through
+ * to NVENC/software instead of faking a capability. VAAPI decode keeps
+ * h264/hevc/vp9 (the direct VLD engines). */
 const char* const kH264EncChain[] = {"va", "nvenc", "x264", nullptr};
-const char* const kH264DecChain[] = {"va", "cuvid", "ff-h264", nullptr};
+const char* const kH264DecChain[] = {"va", "cuvid", "openh264", nullptr};
 const char* const kHevcEncChain[] = {"va", "nvenc", "x265", nullptr};
-const char* const kHevcDecChain[] = {"va", "cuvid", "ff-hevc", nullptr};
-const char* const kVp9EncChain[] = {"va", "nvenc", "vpx-vp9", nullptr};
+const char* const kHevcDecChain[] = {"va", "cuvid", "de265", nullptr};
+const char* const kVp9EncChain[] = {"nvenc", "vpx-vp9", nullptr};
 const char* const kVp9DecChain[] = {"va", "cuvid", "vpx-vp9", nullptr};
-const char* const kAv1EncChain[] = {"va", "nvenc", "svt-av1", nullptr};
-const char* const kAv1DecChain[] = {"va", "cuvid", "dav1d", nullptr};
+const char* const kAv1EncChain[] = {"nvenc", "svt-av1", nullptr};
+const char* const kAv1DecChain[] = {"cuvid", "dav1d", nullptr};
 
 const CodecDesc kCodecs[] = {
     {
         "h264",
         kH264Aliases,
-        AV_CODEC_ID_H264,
-        "libx264",
-        "h264_vaapi",
-        "h264_nvenc",
-        "h264",
-        "h264_cuvid",
         testvec::h264_annexb,
         testvec::h264_annexb_len,
         (1u << UCODEC_FMT_YUV420P) | (1u << UCODEC_FMT_NV12),
@@ -62,50 +64,32 @@ const CodecDesc kCodecs[] = {
         kX264Rec,
         64,  /* vaapi trial: validated S1 shape */
         256, /* nvenc trial: HEVC-min motivated, S2 */
-        3,      /* nvenc recording bf, S7 */
-        nullptr, /* vaapi low-latency rc_mode: encoder default */
-        "h264_mp4toannexb",
+        3,   /* nvenc recording bf, S7 */
+        true, /* avcC/length-prefixed samples need the relay */
         kH264EncChain,
         kH264DecChain,
     },
     {
         "hevc",
         kHevcAliases,
-        AV_CODEC_ID_HEVC,
-        "libx265",
-        "hevc_vaapi",
-        "hevc_nvenc",
-        "hevc",
-        "hevc_cuvid",
         /* 256x256 trial stream: NVDEC rejects HEVC below 144x144 (64x64
          * caught live on P600); h264's 64x64 vector clears its own
          * minimum and stays as-is. */
         testvec::hevc_hw_trial_annexb,
         testvec::hevc_hw_trial_annexb_len,
-        (1u << UCODEC_FMT_YUV420P), /* libx265 has no nv12 input */
+        (1u << UCODEC_FMT_YUV420P), /* x265 has no nv12 input */
         kX265Ll,
-        kX264Rec,
-        64, /* vaapi trial: validated S1 shape */
+        kX265Rec,
+        256, /* vaapi trial: HEVC encode minimums */
         256,
-        0,     /* pre-Turing NVENC has no HEVC B-frames, S7 */
-        "CBR", /* VAAPI low-latency rc_mode since S1 */
-        "hevc_mp4toannexb",
+        0,    /* pre-Turing NVENC has no HEVC B-frames, S7 */
+        true, /* hvcC/length-prefixed samples need the relay */
         kHevcEncChain,
         kHevcDecChain,
     },
     {
         "vp9",
         kVp9Aliases,
-        AV_CODEC_ID_VP9,
-        "libvpx-vp9",
-        "vp9_vaapi",
-        /* Not compiled into every libavcodec (absent from the distro 6.1
-         * build): the probe trial fails honestly with "not in build" and
-         * the bit stays 0 - where it does exist the trial discovers real
-         * capability instead of the row guessing. */
-        "vp9_nvenc",
-        "vp9",
-        "vp9_cuvid",
         testvec::vp9_hw_trial,
         testvec::vp9_hw_trial_len,
         (1u << UCODEC_FMT_YUV420P), /* libvpx has no nv12 input */
@@ -113,26 +97,14 @@ const CodecDesc kCodecs[] = {
         kVpxRec,
         256, /* clears VCU/VP9 encoder minimums */
         256,
-        0,      /* VP9 has no classic B-frames */
-        nullptr,
-        nullptr, /* samples already are raw frames: both modes identical */
+        0,     /* VP9 has no classic B-frames */
+        false, /* samples already are raw frames */
         kVp9EncChain,
         kVp9DecChain,
     },
     {
         "av1",
         kAv1Aliases,
-        AV_CODEC_ID_AV1,
-        "libsvtav1",
-        "av1_vaapi",
-        "av1_nvenc",
-        /* FFmpeg's native "av1" decoder is an hwaccel-only stub (it
-         * fails outright without pixel-format hardware: caught live on
-         * the AV1 roundtrip) - dav1d is the de-facto software decoder;
-         * the VAAPI path still goes through avcodec_find_decoder's
-         * native stub, which is exactly the hwaccel frame it wants. */
-        "libdav1d",
-        "av1_cuvid",
         testvec::av1_hw_trial,
         testvec::av1_hw_trial_len,
         (1u << UCODEC_FMT_YUV420P), /* SVT-AV1 8-bit: yuv420p */
@@ -140,9 +112,8 @@ const CodecDesc kCodecs[] = {
         kSvtRec,
         256, /* VA-API AV1 encoders start around 128x128 minimums */
         256,
-        0,      /* AV1 nvenc B-frames unproven on this fleet, request later */
-        nullptr,
-        nullptr, /* samples already are low-overhead OBU */
+        0,     /* AV1 nvenc B-frames unproven on this fleet */
+        false, /* samples already are low-overhead OBU */
         kAv1EncChain,
         kAv1DecChain,
     },

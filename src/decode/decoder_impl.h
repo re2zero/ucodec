@@ -48,50 +48,27 @@ public:
     virtual const std::string& last_error() const = 0;
 };
 
-/* engine_id names the chain slot being filled ("ff-h264"/"dav1d"/...) -
- * create through the engine registry, not ad hoc. */
-std::unique_ptr<IDecoderImpl> create_sw_decoder(const char* engine_id,
-                                                const DecConfig& cfg,
-                                                std::string* reason);
-/* E1 direct engine (src/hw/nv/cuvid_direct.cpp): the "cuvid" chain slot. */
+/* Every chain slot is a direct engine; no libavcodec adapter exists.
+ * engine_id names the chain slot being filled - create through the
+ * engine registry, not ad hoc. */
 std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
                                                    std::string* reason);
-/* E1 comparison engine (libavcodec wrapper here): cross-validation only. */
-std::unique_ptr<IDecoderImpl> create_ffcuvid_decoder(const DecConfig& cfg,
-                                                     std::string* reason);
-/* E2 direct engine (src/sw/vpx_vp9.cpp): the "vpx-vp9" chain slot. */
 std::unique_ptr<IDecoderImpl> create_vpxvp9_decoder(const DecConfig& cfg,
                                                     std::string* reason);
-/* E2 direct engine (src/sw/dav1d_decoder.cpp): the "dav1d" chain slot.
- * Defined only when UCODEC_WITH_SWDIRECT; the chain slot otherwise
- * transparently keeps the wrapper below. */
 std::unique_ptr<IDecoderImpl> create_dav1d_decoder(const DecConfig& cfg,
                                                    std::string* reason);
-std::unique_ptr<IDecoderImpl> create_vaapi_decoder(const DecConfig& cfg,
-                                                   const char* render_node,
+std::unique_ptr<IDecoderImpl> create_openh264_decoder(const DecConfig& cfg,
+                                                      std::string* reason);
+std::unique_ptr<IDecoderImpl> create_de265_decoder(const DecConfig& cfg,
                                                    std::string* reason);
-/* E5 direct engine (src/hw/va/va_dec_h264.cpp): the "va" chain slot's
- * h264 decode backing (src/hw/va/va_dec_h264.cpp). The wrapper stays
- * as the retry leg (same dispatch shape as the E4 encoder). */
 std::unique_ptr<IDecoderImpl> create_vah264_decoder(const DecConfig& cfg,
                                                     const char* render_node,
                                                     std::string* reason);
-/* E5b direct engine (src/hw/va/va_dec_hevc.cpp): the "va" chain slot's
- * hevc decode backing. Same dispatch shape: failed direct init falls
- * through to the wrapper before the chain moves past the va slot. */
 std::unique_ptr<IDecoderImpl> create_vahevc_decoder(const DecConfig& cfg,
                                                     const char* render_node,
                                                     std::string* reason);
-/* E5c direct engine (src/hw/va/va_dec_vp9.cpp): the "va" chain slot's
- * vp9 decode backing - the no-parameter-set family (inline
- * uncompressed header + 8-slot refresh ring, the driver owns the
- * compressed header and tiles). Same dispatch shape. */
 std::unique_ptr<IDecoderImpl> create_vavp9_decoder(const DecConfig& cfg,
                                                    const char* render_node,
-                                                   std::string* reason);
-/* Always declared; stub (nullptr) when built without NVENC support, so
- * the fallback chain in decoder.cpp needs no #ifdef. */
-std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
                                                    std::string* reason);
 
 } // namespace ucodec

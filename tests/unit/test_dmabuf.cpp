@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -164,13 +165,13 @@ TEST(DmabufOutput, ExportRoundtripOnVaapi) {
     ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
 
     EXPECT_EQ(rp.frames, 0);
-    /* Feeding the whole stream as one packet yields exactly one frame on
-     * EVERY decoder (libavcodec treats one packet as one access unit;
-     * measured on sw AND r600 hw, independent of stream params - the old
-     * "UVD slice quirk" story was a misattribution, see HANDOFF session 4).
-     * Frame completeness with per-AU feeding of a real stream is E2E-4's
-     * contract (24/24 on the same r600 machine), so here >= 1 exported
-     * frame with a sane descriptor is the contract. */
+    /* Feeding the whole stream as one packet exercises the single-packet
+     * shape: the long-standing measurement is one frame on sw and r600 hw,
+     * independent of stream params (the old "UVD slice quirk" story was a
+     * misattribution, see HANDOFF session 4). Frame completeness with
+     * per-AU feeding of a real stream is E2E-4's contract (24/24 on the
+     * same r600 machine), so here >= 1 exported frame with a sane
+     * descriptor is the contract. */
     EXPECT_GE(info.frames, 1);
     EXPECT_TRUE(info.pts_monotonic);
     EXPECT_TRUE(info.fd_alive_in_cb);
@@ -218,4 +219,74 @@ TEST(DmabufOutput, InjectedErrorsNeverSwitchToSw) {
               ucodec_decoder_decode(d, testvec::h264_annexb,
                                     testvec::h264_annexb_len, 1));
     ucodec_decoder_destroy(d);
+}
+
+/* Encoder-side dmabuf input (S4) contract, public surface: the VA engine
+ * validates the descriptor before any driver call; non-VA sessions refuse
+ * with UNSUPPORTED; neither path poisons the session for frame-upload
+ * encoding afterwards. */
+TEST(DmabufInput, DescriptorValidationAndSessionShape) {
+    ucodec_enc_config cfg{};
+    cfg.codec = "h264";
+    cfg.width = 320;
+    cfg.height = 240;
+    cfg.fps = 30;
+    cfg.bitrate = 500000;
+    cfg.low_latency = 1;
+    cfg.prefer_hw = 1;
+    cfg.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&cfg, &enc));
+    ASSERT_NE(nullptr, enc);
+    const ucodec_path path = ucodec_encoder_get_path(enc);
+
+    PacketSink sink;
+    ucodec_dmabuf_frame f{};
+    f.plane_count = 2;
+    f.width = 320;
+    f.height = 240;
+    f.drm_format = 0x3231564e; /* DRM_FORMAT_NV12 */
+    f.stride[0] = 320;
+    f.stride[1] = 320;
+    f.modifier = (1ULL << 56) - 1; /* DRM_FORMAT_MOD_INVALID */
+
+    /* structurally bad: negative fd */
+    f.fd[0] = f.fd[1] = -1;
+    const ucodec_status bad_fd = ucodec_encoder_encode_dmabuf(
+        enc, &f, PacketSink::cb, &sink);
+    EXPECT_EQ(path == UCODEC_PATH_VAAPI ? UCODEC_ERR_INVALID_ARG
+                                        : UCODEC_ERR_UNSUPPORTED,
+              bad_fd);
+
+    int p[2] = {-1, -1};
+    ASSERT_EQ(0, ::pipe(p));
+    /* multi-object shape: distinct fds for the two planes */
+    f.fd[0] = p[0];
+    f.fd[1] = p[1];
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_encode_dmabuf(enc, &f, PacketSink::cb, &sink));
+    /* zero stride */
+    f.fd[0] = f.fd[1] = p[0];
+    f.stride[0] = 0;
+    EXPECT_EQ(path == UCODEC_PATH_VAAPI ? UCODEC_ERR_INVALID_ARG
+                                        : UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_encode_dmabuf(enc, &f, PacketSink::cb, &sink));
+    /* non-NV12 fourcc */
+    f.stride[0] = 320;
+    f.drm_format = 0x34325241; /* DRM_FORMAT_ARGB8888 */
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_encode_dmabuf(enc, &f, PacketSink::cb, &sink));
+    ::close(p[0]);
+    ::close(p[1]);
+
+    /* the rejected calls leave the session fit for RAM encoding */
+    YuvFrame yuv;
+    yuv.alloc(cfg.width, cfg.height);
+    yuv.fill(0);
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(enc, &yuv.frame, PacketSink::cb,
+                                        &sink));
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, PacketSink::cb, &sink));
+    EXPECT_GT(sink.packets.size(), 0u);
+    ucodec_encoder_destroy(enc);
 }

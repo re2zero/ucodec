@@ -4,7 +4,7 @@
 # E2E-7 precursor (S5): encode-side long-run stability gate.
 #
 #   phase 1 continuous: one realtime-paced 1080p recorder session kept
-#     wall-clock alive (--secs), MP4 output validated like E2E-6
+#     wall-clock alive (--secs), IVF output validated like E2E-6
 #   phase 2 churn: in-process repeated create -> encode -> flush ->
 #     destroy rounds (--churn-secs) - per-session leaks (hwframes pools,
 #     driver handles, registry slots) show up here, not in phase 1
@@ -21,7 +21,8 @@
 # Duration: UCODEC_SOAK_SECS (default 60) is per-phase wall time.
 set -euo pipefail
 
-BIN="${1:?usage: run_soak_encode.sh <encode_harness>}"
+BIN="${1:?usage: run_soak_encode.sh <encode_harness> <player_harness>}"
+PLY="${2:?usage: run_soak_encode.sh <encode_harness> <player_harness>}"
 SECS="${UCODEC_SOAK_SECS:-60}"
 FPS=30
 FD_TOL=4            # fds: per-session resources must return to baseline
@@ -29,7 +30,7 @@ RSS_TOL_KB=49152    # 48 MiB: absorbs allocator jitter, catches monotonic growth
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-OUT="$WORK/soak.mp4"
+OUT="$WORK/soak.ivf"
 
 # Sample "fd_count rss_kb" lines while the phase process is alive. A reaped
 # child has no /proc entry; a finished-but-unwaited one is state Z with an
@@ -93,12 +94,10 @@ run_phase "$WORK/cont.log" "$BIN" -o "$OUT" -w 1920 -h 1080 -f "$FPS" \
 analyze "$WORK/cont.log" continuous
 
 [[ -s "$OUT" ]] || { echo "FAIL: soak output empty"; exit 1; }
-ffmpeg -v error -i "$OUT" -map 0:v:0 -f null - 2>/dev/null
 expected=$(( SECS * FPS ))
-read_frames=$(ffprobe -v error -select_streams v:0 -count_frames \
-    -show_entries stream=nb_read_frames -of csv=p=0 "$OUT")
-[[ "$read_frames" == "$expected" ]] \
-    || { echo "FAIL: expected $expected frames, got $read_frames"; exit 1; }
+"$PLY" -i "$OUT" --expect-frames "$expected" --expect-w 1920 --expect-h 1080 \
+    > /dev/null \
+    || { echo "FAIL: soak output decode/count gate failed"; exit 1; }
 
 echo "soak: phase 2/2 session churn ${SECS}s (leak hunting)"
 run_phase "$WORK/churn.log" "$BIN" --churn-secs "$SECS" -w 1920 -h 1080 \

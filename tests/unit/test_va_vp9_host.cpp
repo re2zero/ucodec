@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include "corpus_gen.h"
 #include <cstring>
 #include <dirent.h>
 #include <string>
@@ -321,7 +322,7 @@ std::vector<uint8_t> read_file(const std::string& path) {
     return data;
 }
 
-/* libvpx corpus shapes (ffmpeg CLI, machine-adaptive): the fleet's
+/* libvpx corpus shapes (libvpx API via corpus_gen.h, machine-adaptive): the fleet's
  * encode surface - default lag=0, the alt-ref shape (invisible frames
  * + show_existing), two tile columns, lossless, error-resilient
  * (frame-parallel mode), and a non-mod-64 frame size. */
@@ -333,22 +334,16 @@ struct CorpusShape {
 };
 
 const CorpusShape kCorpus[] = {
-    {"default", "-g 16", "320x240", 24},
-    {"altref", "-g 30 -lag-in-frames 15", "320x240", 40},
-    {"tiles2", "-g 16 -tile-columns 2", "512x240", 24},
-    {"lossless", "-g 16 -lossless 1", "320x240", 16},
-    {"er", "-g 16 -error-resilient 1", "320x240", 16},
-    {"odd_size", "-g 16", "322x200", 16},
+    {"default", "g=16", "320x240", 24},
+    {"altref", "g=30:lag-in-frames=15", "320x240", 40},
+    {"tiles2", "g=16:tile-columns=2", "512x240", 24},
+    {"lossless", "g=16:lossless=1", "320x240", 16},
+    {"er", "g=16:error-resilient=1", "320x240", 16},
+    {"odd_size", "g=16", "322x200", 16},
 };
 
 const std::string& corpus_dir() {
     static const std::string dir = [] {
-        std::string ffmpeg = "ffmpeg";
-        if (const char* v = ::getenv("UCODEC_FFMPEG"); v && *v) ffmpeg = v;
-        if (::system((ffmpeg + " -version >/dev/null 2>&1").c_str()) != 0) {
-            fprintf(stderr, "[corpus] version check failed\n");
-            return std::string();
-        }
         char tmp[] = "/tmp/uc-e5c-host-XXXXXX";
         if (!::mkdtemp(tmp)) {
             fprintf(stderr, "[corpus] mkdtemp failed\n");
@@ -356,13 +351,12 @@ const std::string& corpus_dir() {
         }
         const std::string d = tmp;
         for (const CorpusShape& shape : kCorpus) {
-            const std::string enc =
-                ffmpeg + " -y -f lavfi -i testsrc2=size=" + shape.size +
-                ":rate=30 -frames:v " + std::to_string(shape.frames) +
-                " -c:v libvpx-vp9 -deadline good -cpu-used 4 " +
-                shape.vpx_params + " -f ivf " + d + "/" + shape.name +
-                ".ivf >/dev/null 2>&1";
-            if (::system(enc.c_str()) != 0) {
+            int w = 0, h = 0;
+            if (!ucodec_corpus::parse_size(shape.size, &w, &h))
+                return std::string();
+            if (!ucodec_corpus::encode_vp9_ivf(
+                    d + "/" + shape.name + ".ivf", w, h, shape.frames,
+                    shape.vpx_params)) {
                 fprintf(stderr, "[corpus] encode failed: %s\n",
                         shape.name);
                 return std::string();
@@ -614,7 +608,7 @@ std::vector<std::pair<size_t, uint32_t>> ivf_blocks(
 }
 
 TEST(Vp9Host, VpxCorpusMatrix) {
-    if (corpus_dir().empty()) GTEST_SKIP() << "ffmpeg CLI unavailable";
+    if (corpus_dir().empty()) GTEST_SKIP() << "libvpx encode unavailable";
     for (const CorpusShape& shape : kCorpus) {
         const std::vector<uint8_t> ivf =
             read_file(corpus_dir() + "/" + shape.name + ".ivf");
@@ -643,7 +637,7 @@ TEST(Vp9Host, VpxCorpusMatrix) {
 
 /* ---- 3. conformance vectors (staged, honest skip) ------------------- */
 
-/* The FATE vp9-test-vectors set, staged as IVF (ffmpeg -c copy) via
+/* The FATE vp9-test-vectors set, staged as IVF via
  * UCODEC_VP9_CONFORMANCE_DIR; raw (containerless) files ride the
  * one-frame-per-packet shape. */
 TEST(Vp9Host, ConformanceVectors) {

@@ -1,10 +1,13 @@
-# DESIGN-ENGINES：FFmpeg 适配层替换（0.5.x 引擎批次规范）
+# DESIGN-ENGINES：直调引擎契约（0.3.0 完成，原 FFmpeg 适配层替换规范）
 
-> 状态：已定（2026-11-21 会话 11，用户拍板四项决策）。
+> 状态：**已完成（0.3.0，2026-11-24）**——全部链位直调，libav* 依赖、
+> 适配代码与对照引擎已删除。本文保留 2026-11-21 的拍板决策与
+> E1-E6 批次记录；其中"过渡期保留 ff-h264/ff-hevc"等条款已被
+> 0.3.0 收尾取代（见 §5.16）。
 > 范围：解除 libav\* 依赖的引擎抽象与直连路线；**软解引擎从零自研
 > （方案 B）明确后置**——抽象层保证该决定兑现时只换引擎行、其余
-> 一切不动。历史批次见 DESIGN.md §3.11-§3.13；本文是 0.5.x 的规范
-> 输入，与 DESIGN.md 同级、不折叠。
+> 一切不动。历史批次见 DESIGN.md §3.11-§3.13；本文是引擎批次的
+> 规范输入，与 DESIGN.md 同级、不折叠。
 
 ## 0. 定性：FFmpeg 在本库是适配层，不是引擎
 
@@ -16,16 +19,21 @@ NVENC/cuvid 走 dlopen 驱动库）；真正的编解码在 GPU 驱动里。替�
 hwaccel-only 桩、协商层默认取软格式——DESIGN §3.12）在直调架构里
 结构性消失，这是本路线的额外收益，不只是依赖清理。
 
+> 0.3.0 结果：上述 11 个文件与全部 libav* 引用已从构建、运行时
+> NEEDED、测试、示例、脚本中移除；直调引擎成为唯一实现。
+
 ## 1. 已拍板决策（2026-11-21，勿翻案）
 
 1. **过渡期 libav 残留形态**：SW 解码的 h264/hevc 两个引擎行保留
    FFmpeg 原生解码器（引擎 id `ff-h264`/`ff-hevc`）——无独立上游
    库可直链（openh264 仅 H.264 且规格不及；HEVC 无主流独立解码
    库），这是最小残留。VP9/AV1 SW 解码与全部 SW 编码直链上游
-   （E2）。
+   （E2）。**已由 0.3.0 取代**：h264/hevc 软解槽分别绑定 OpenH264 /
+   libde265，`ff-h264`/`ff-hevc` 删除（§5.16）。
 2. **FFmpeg 适配器的去留**：直连引擎逐位交叉验证完成后，
    FFmpeg 适配器以 `UCODEC_ENABLE_FFENGINE=OFF`（默认关）的
-   对照引擎保留一个版本周期，再评估删除。
+   对照引擎保留一个版本周期，再评估删除。**已执行**：0.3.0 直接
+   删除适配器与开关，未保留对照引擎。
 3. **NVDEC dmabuf**（E1 支线）：cuvidMapVideoFrame + EGL-CUDA
    导出自行实现（~300 行），解锁 DESIGN §3.6 记录的
    libavutil 6.1 无 CUDA→DRM_PRIME 映射死路。
@@ -50,17 +58,17 @@ src/engine/                 L3 引擎契约 + 注册表（E0 落地）
   EngineDesc 注册行；链 = codec_table 行内引擎 id 有序列表
 ────────────────────────────────
 L2 引擎适配器（一引擎一文件）
-  E0：8 个 libav 包装适配器（现 impl 平移挂契约）
-  E1+：nvenc/cuvid 直调、x264/x265/vpx/dav1d 直链、
-        va 直调（E4 编码 / E5 解码）；未来 d3d11/mft/vt
+  E1-E5 已全部落地：nvenc/cuvid 直调、x264/x265/vpx/dav1d 直链、
+  openh264/de265/svt-av1 直链、va 直调（编码 + 解码）；
+  无 libav 包装适配器
 ────────────────────────────────
 L1 平台与码流服务（引擎无关，一次实现处处复用）
   parse/（annexb、h264/hevc 参数集解析、av1 OBU、extradata）
   hw/va/（va_device surface 池、va_drmio 导出/导入）
   hw/nv/（nv_dl dlopen 桩——保住"无 CUDA SDK 硬依赖"§3.5 立场）
 ────────────────────────────────
-libva · nvEncodeAPI/libnvcuvid(驱动自带) · x264/x265/libvpx/dav1d
-（过渡期另有 libavcodec，仅供 §1 决策 1 的两个引擎行）
+libva · nvEncodeAPI/libnvcuvid(驱动自带) ·
+x264/x265/libvpx/dav1d/OpenH264/libde265/SVT-AV1
 ```
 
 ## 3. 引擎契约与注册表（E0 形态）
@@ -102,28 +110,32 @@ nullptr 结尾、SW 引擎居尾）。状态机迭代行内链；`allow_sw_fallb
 `"not supported (trial)"` ——单测与 harness 依赖）；hw→hw failover
 在 prefer_hw 内、SW 封禁不扩到 hw 跳（S2 决策）不变式保持。
 
-## 4. 引擎清单与链（E0 注册表）
+## 4. 引擎清单与链（0.3.0 定形）
 
-| id | kind | path | E0 底层（libav 包装） | 直连批次 |
-|---|---|---|---|---|
-| va | PlatformHw | VAAPI | generic hwaccel 解码 + `*_vaapi` 编码 + hwcontext | E4 编码 / E5 解码 |
-| nvenc | VendorHw | NVENC | `h264/hevc/vp9/av1_nvenc` | E1 |
-| cuvid | VendorHw | NVDEC | `*_cuvid` | E1（含 dmabuf 支线） |
-| x264 / x265 / vpx-vp9 / svt-av1 | Software | SW | libx264/libx265/libvpx-vp9/libsvtav1 | E2 |
-| ff-h264 / ff-hevc | Software | SW | FFmpeg 原生 h264/hevc 解码 | **保留（决策 1）** |
-| vpx-vp9 / dav1d | Software | SW | FFmpeg 原生 vp9 / libdav1d | E2 |
+| id | kind | path | 实现（0.3.0） |
+|---|---|---|---|
+| va | PlatformHw | VAAPI | 直调 `va_enc_h264/hevc` + `va_dec_h264/hevc/vp9` |
+| nvenc | VendorHw | NVENC | 直调 NVENC（驱动 SDK dlopen） |
+| cuvid | VendorHw | NVDEC | 直调 cuvid（驱动 SDK dlopen） |
+| x264 / x265 | Software | SW | 直调 libx264 / libx265 编码 |
+| vpx-vp9 | Software | SW | 直调 libvpx VP9 编解 |
+| svt-av1 | Software | SW | 直调 SVT-AV1 编码 |
+| dav1d | Software | SW | 直调 dav1d AV1 解码 |
+| openh264 | Software | SW | 直调 OpenH264 H.264 解码 |
+| de265 | Software | SW | 直调 libde265 HEVC 解码 |
 
 行链（有序 = create 尝试序）：
 
 ```
-h264: enc {"va","nvenc","x264"}        dec {"va","cuvid","ff-h264"}
-hevc: enc {"va","nvenc","x265"}        dec {"va","cuvid","ff-hevc"}
-vp9:  enc {"va","nvenc","vpx-vp9"}     dec {"va","cuvid","vpx-vp9"}
-av1:  enc {"va","nvenc","svt-av1"}     dec {"va","cuvid","dav1d"}
+h264: enc {"va","nvenc","x264"}        dec {"va","cuvid","openh264"}
+hevc: enc {"va","nvenc","x265"}        dec {"va","cuvid","de265"}
+vp9:  enc {"nvenc","vpx-vp9"}          dec {"va","cuvid","vpx-vp9"}
+av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 ```
 
-引擎 id 命名**未来的直连引擎**（槽位身份）；E0 底层是过渡包装，
-E1/E2/E4/E5 原位换底层、id 与链不动。
+引擎 id 即槽位身份，链与注册表在创建期交叉核对。E1-E5 原位换上直调
+底层后 id 与链未变；0.3.0 删除 `ff-h264`/`ff-hevc`，h264/hevc 软解槽
+分别改绑 openh264/de265（§5.16）。
 
 ## 5. 批次路线（每批独立闭环，双构建开关并存）
 
@@ -893,6 +905,47 @@ I010，wrapper 面会报 `UCODEC_FMT_YUV420P10` 之外的 NONE——胃口留待
 ⑥ NVDEC 侧未跑 conformance 全量向量（P600 本地无向量；本批以
 HEVC Main10 / VP9 P2 合成语料逐像素 + 契约拒为证）。
 
+## 5.16 0.3.0 收尾：libav* 物理移除（2026-11-24）
+
+**范围**：不做"可选对照引擎"过渡，直接把 libavcodec/libavutil/
+libavformat 从构建、NEEDED、公共头、测试、示例、脚本中删除：
+
+- 删除 `cmake/FindFFmpeg.cmake`、`src/common/ffmpeg_util.h`、
+  `src/{encode,decode}/{sw,vaapi,nvenc}_*.cpp` 等全部 libav 适配文件；
+  引擎注册表只保留直调行（`va`/`nvenc`/`cuvid`/`x264`/`x265`/
+  `vpx-vp9`/`dav1d`/`openh264`/`de265`/`svt-av1`）。
+- CMake 硬依赖：LibVA/LibDRM/EGL/GLES2 + x264/x265/libvpx/dav1d +
+  OpenH264/libde265/SVT-AV1；NVENC 保持可选（ffnvcodec 头，
+  `UCODEC_ENABLE_NVENC=ON`）。debian/control 与 CPack 依赖同步。
+- **VAAPI HEVC 编码直调落地**（E4 最后一块）：VPS/SPS/PPS 写入器 +
+  packed sequence/slice header + `VAEncSequenceParameterBufferHEVC`/
+  `VAEncPictureParameterBufferHEVC`/`VAEncSliceParameterBufferHEVC`；
+  iHD 要求 surface 16 对齐、SPS CTU 32（`log2_diff_max_min=2`）、
+  变换层级 3/3、SAO/符号隐藏关闭、`cu_qp_delta` 深度 2，显示尺寸
+  经 conformance window 裁回（640x360 / 1080p / 256x256 真机回环）。
+  10-bit HEVC 编码不提供（Main 8-bit 面）。
+- **H.264 编码直调修正**：IDR 的 `frame_num=0`（spec 7.4.3）、
+  参考表在 16 槽失效后重建、packed slice header 以 CABAC 对齐位
+  收尾（禁止 rbsp_trailing_bits 移位切片数据）——1800 帧 soak
+  1797/1797 交付与 950/950 逐帧回环关账。
+- **测试/示例/脚本直调化**：语料由 `tests/unit/corpus_gen.h` 直调
+  x264/x265/libvpx API 生成；E2E 只把系统 `ffmpeg` CLI 当**可播性
+  校验器**（非库依赖）；交叉验证参考从 ff-* 换成 de265/openh264/
+  vpx-vp9。
+- **能力诚实收缩**：VAAPI VP9/AV1 编码与 VAAPI AV1 解码无直调引擎，
+  probe 位如实 0，链落 NVENC / 软件——不用 libav 兜底伪装能力。
+- **libde265 1.0.16 已知限制**：B 帧时域 MVP 路径读取未初始化堆；
+  进程内已初始化 libva 时，回收堆的脏字节可让个别非参考 B 帧重建
+  漂移（独立进程正确，直调 VAAPI 不受影响）。交叉验证的软件参考
+  用 `mallopt(M_PERTURB, 255)` 把新分配清零，恢复"新进程"确定性
+  （TESTING §软件参考确定性）；库运行时不改全局 allocator。
+- **门禁**：Intel iHD 机 ctest 31/31（va_direct_crossval 含 HEVC/
+  HEVC10/VP9/VP9P2 逐像素与 10-bit DMABUF 腿、egl_import P010、
+  e2e 编码/解码/dmabuf/record、soak_encode/soak_ra；nvenc_crossval
+  无 NVENC 时诚实 SKIP）；P600 NVENC+Werror 机 31/31（NVDEC 10-bit
+  HEVC/VP9 逐像素；4:2:2 拒绝形状在无 4:2:2 的 x265 构建上诚实
+  SKIP）；CPack 三包与 `ldd` 无 `libav*` 检查见 TESTING §6。
+
 ## 6. 风险与验证要点
 
 - **E5 是风险大头**：H.264/HEVC 的 SPS/PPS 解析 + DPB/参考帧管理
@@ -912,6 +965,7 @@ HEVC Main10 / VP9 P2 合成语料逐像素 + 契约拒为证）。
 
 ## 7. 与 DESIGN.md 的关系
 
-本文管引擎时代（0.5.x）；DESIGN.md §1-§5 仍是库定位与既有决策
-权威。冲突时以本文为准（仅限引擎/适配层话题），并在 DESIGN.md §3.14
-留指针。
+本文管引擎时代（0.1.5-0.3.0）；DESIGN.md §1-§5 仍是库定位与既有决策
+权威。冲突时以本文为准（仅限引擎话题），并在 DESIGN.md §3.14 留指针。
+0.3.0 起"FFmpeg 适配层"已成为历史：本文 §0-§2 的过渡描述由 §5.16
+的收尾记录取代。

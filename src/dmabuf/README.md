@@ -9,9 +9,10 @@
   `export_dmabuf_frame`（VAAPI surface → vaExportSurfaceHandle →
   展平 → `ucodec_dmabuf_frame`；r600 双 layer R8+GR88 与 Intel 单
   layer NV12 统一；prime2 descriptor 优先、legacy PRIME 回退），
-  fd 生命周期由 vaapi_decoder 的 RAII 帧持有至回调返回。
-- S4：encoder 侧 `encode_dmabuf`（DRM_PRIME 直入 VAAPI）。
+  fd 生命周期由直调 VA 解码器的 RAII 帧持有至回调返回。
+- S4：encoder 侧 `encode_dmabuf`（DRM_PRIME 直入 VAAPI，见
+  `src/hw/va/va_enc_*.cpp`）。
 
 不变式（DESIGN §2.3）：DMABUF 输出路径禁止隐式 hwdownload——
-RAM 路径统一走 `ff::hw_transfer()`（DMABUF 回调作用域内 Debug 断言
-/Release EPERM）。
+RAM 路径统一走直调 VA 下载路径（vaDeriveImage/vaGetImage；DMABUF
+回调作用域内 Debug 断言 /Release EPERM）。

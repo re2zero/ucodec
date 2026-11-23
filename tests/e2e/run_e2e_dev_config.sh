@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 # E2E dev-package closed loop (S7): stage-install the build tree, then
 # build a fresh consumer project against the staged prefix with plain
-# find_package(ucodec) - no source tree, no FFmpeg/libva headers needed.
+# find_package(ucodec) - no source tree, no codec/libva headers needed.
 # Proves the dev payload is self-sufficient: package config + version
 # file + headers + sonames.
 #
@@ -38,6 +38,24 @@ SAN_FLAGS=""
 if grep -q '^UCODEC_ENABLE_ASAN:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt"; then
     SAN_FLAGS="-fsanitize=address -fno-omit-frame-pointer"
 fi
+
+# The dev-package loop must link even when the codec dependencies live in
+# extracted prefixes (UCODEC_SW_DEPS_PREFIX / UCODEC_CODEC_DEPS_PREFIX)
+# rather than system paths: give the linker -rpath-link dirs for the
+# built .so's NEEDED entries. System-only builds add nothing.
+LINK_FLAGS="$SAN_FLAGS"
+DEPS_LIB_PATH=""
+for var in UCODEC_SW_DEPS_PREFIX UCODEC_CODEC_DEPS_PREFIX; do
+    prefix="$(sed -n "s/^${var}:PATH=//p" "$BUILD_DIR/CMakeCache.txt")"
+    if [[ -n "$prefix" ]]; then
+        for libdir in "$prefix/usr/lib/x86_64-linux-gnu" "$prefix/usr/lib"; do
+            if [[ -d "$libdir" ]]; then
+                LINK_FLAGS+=" -Wl,-rpath-link,$libdir"
+                DEPS_LIB_PATH="${DEPS_LIB_PATH:+$DEPS_LIB_PATH:}$libdir"
+            fi
+        done
+    fi
+done
 
 CONS="$STAGE/consumer"
 mkdir -p "$CONS/src"
@@ -78,12 +96,16 @@ echo "E2E dev-config: building consumer against staged prefix"
 cmake -S "$CONS" -B "$CONS/build" \
     -DCMAKE_PREFIX_PATH="$STAGE/usr" \
     -DCMAKE_C_FLAGS="$SAN_FLAGS" \
-    -DCMAKE_EXE_LINKER_FLAGS="$SAN_FLAGS" > /dev/null
+    -DCMAKE_EXE_LINKER_FLAGS="$LINK_FLAGS" > /dev/null
 cmake --build "$CONS/build" > /dev/null
 
 # GNUInstallDirs may yield a multiarch lib dir - locate it, don't guess.
-LIBDIR="$(dirname "$(find "$STAGE/usr" -name 'libucodec.so.1' -print -quit)")"
-[[ -n "$LIBDIR" ]] || { echo "FAIL: staged libucodec.so.1 not found"; exit 1; }
+LIBDIR="$(dirname "$(find "$STAGE/usr" -name 'libucodec.so.*' -print -quit)")"
+[[ -n "$LIBDIR" ]] || { echo "FAIL: staged libucodec.so not found"; exit 1; }
 
-LD_LIBRARY_PATH="$LIBDIR" "$CONS/build/consumer"
+# Staged lib first, then the build's codec dependency dirs, then the
+# caller's paths (the test machines keep libopenh264 & co. outside the
+# system paths).
+LD_LIBRARY_PATH="$LIBDIR${DEPS_LIB_PATH:+:$DEPS_LIB_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$CONS/build/consumer"
 echo "E2E dev-config OK: find_package(ucodec) + headers + link + run closed"

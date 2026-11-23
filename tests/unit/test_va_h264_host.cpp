@@ -6,7 +6,7 @@
  * without a GPU. Three evidence tiers:
  *   1. targeted unit tests (writer->reader roundtrips, synthetic
  *      slice headers for MMCO/gap/POC semantics),
- *   2. an ffmpeg/x264 corpus matrix (every shape the fleet encodes),
+ *   2. an x264 corpus matrix (API-generated, every shape the fleet encodes),
  *   3. the JCT-VC/FATE h264 conformance set when staged
  *      (UCODEC_H264_CONFORMANCE_DIR; honest skip otherwise). */
 #include "../../src/hw/va/bitwriter.h"
@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include "corpus_gen.h"
 #include <dirent.h>
 #include <string>
 #include <vector>
@@ -694,30 +695,21 @@ TEST(H264Host, FrameNumGapFabricatesFiller) {
 /* ---- 2. x264 corpus matrix ---------------------------------------- */
 
 TEST(H264Host, X264CorpusHostGate) {
-    const char* ffmpeg = ::getenv("UCODEC_FFMPEG");
-    if (!ffmpeg || !*ffmpeg) ffmpeg = "ffmpeg";
-    std::string cmd = std::string(ffmpeg) + " -version >/dev/null 2>&1";
-    if (::system(cmd.c_str()) != 0) {
-        GTEST_SKIP() << "ffmpeg CLI unavailable";
-    }
     char tmp[] = "/tmp/uc-e5-corpus-XXXXXX";
     ASSERT_NE(::mkdtemp(tmp), nullptr);
     const std::string dir = tmp;
 
     for (const CorpusShape& shape : kCorpus) {
-        const std::string path =
-            dir + "/" + shape.name + ".h264";
+        int w = 0, h = 0;
+        ASSERT_TRUE(ucodec_corpus::parse_size(shape.size, &w, &h))
+            << shape.name;
+        const std::string path = dir + "/" + shape.name + ".h264";
         const std::string params = shape.x264_params[0]
                                        ? std::string(shape.x264_params)
                                        : std::string("bframes=3:ref=2");
-        std::string enc = std::string(ffmpeg) +
-                          " -y -f lavfi -i testsrc2=size=" + shape.size +
-                          ":rate=30 -frames:v " +
-                          std::to_string(shape.frames) +
-                          " -c:v libx264 -preset veryfast -x264-params " +
-                          params + " -f h264 " + path +
-                          " >/dev/null 2>&1";
-        ASSERT_EQ(::system(enc.c_str()), 0) << shape.name;
+        ASSERT_TRUE(ucodec_corpus::encode_x264(path, w, h, shape.frames,
+                                               params))
+            << shape.name;
         const std::vector<uint8_t> stream = read_file(path);
         ASSERT_FALSE(stream.empty()) << shape.name;
 
@@ -796,10 +788,10 @@ TEST(H264Host, ConformanceVectors) {
                 ++excluded;
             } else if (run.first_error == "dpb start") { /* brace guard */
                 /* surface/DPB capacity: the 32-entry DPB ceiling is the
-                 * FFmpeg shape too (16 refs + 16 reorder); torture
-                 * streams at the ceiling fail the picture start and the
-                 * chain's error machine hands the session to the
-                 * wrapper - designed behavior, accounted here */
+                 * historical wrapper's shape too (16 refs + 16 reorder);
+                 * torture streams at the ceiling fail the picture start
+                 * and the chain's error machine hands the session to the
+                 * software tail - designed behavior, accounted here */
                 ++pool_limited;
                 if (pool_names.size() < 200) pool_names += name + " ";
             } else {

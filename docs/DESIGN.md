@@ -1,11 +1,14 @@
 # ucodec 设计文档 (DESIGN.md)
 
-> 状态：S0-S7 已实现；决策与真机证据见本文与 TESTING.md。
+> 状态：S0-S7 已实现；0.3.0 完成 libav* 移除（全部链位直调）。
+> 本文 S1-S7 章节保留当时的决策与真机证据；其中涉及
+> libavcodec/libavutil 的**实现描述均为历史记录**，当前引擎契约与
+> 批次记录见 [DESIGN-ENGINES](DESIGN-ENGINES.md)。
 
 ## 1. 定位
 
-ucodec 是 Linux 上的硬件优先、软件自动回退的 H.264/HEVC 编解码公共库，
-纯 C++、无 Rust 依赖、CMake 构建、
+ucodec 是 Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP9/AV1
+编解码公共库，纯 C++、无 Rust 依赖、CMake 构建、
 CPackDeb 出包（libucodec0 / libucodec-egl0 / libucodec-dev），面向 deepin/UOS（X11 与
 Wayland 采集/会话环境）。
 
@@ -21,14 +24,16 @@ Wayland 采集/会话环境）。
 ## 2. 架构
 
 ```
-include/ucodec/ucodec.h        纯 C 公共 API（POD，无 FFmpeg 头依赖）
+include/ucodec/ucodec.h        纯 C 公共 API（POD，无第三方编解码头依赖）
 include/ucodec/ucodec_egl.h    EGL 辅助 API（S3 起安装）
 src/common/    probe（发现层）、probe_cuda（NVENC/NVDEC 试探）、
-               handle_registry（句柄安全）、log、格式映射
-src/encode/    encoder.cpp（回退状态机）+ sw_encoder(libx264/x265) +
-               vaapi_encoder + nvenc_encoder
-src/decode/    decoder.cpp（回退状态机+连续错误回退）+ sw_decoder +
-               vaapi_decoder + nvdec_decoder
+               handle_registry（句柄安全）、log、格式映射、codec_table
+src/engine/    E0 引擎注册表（链成行数据，每槽一个直调引擎）
+src/encode/    encoder.cpp（回退状态机）
+src/decode/    decoder.cpp（回退状态机 + 连续错误/密度回退）
+src/hw/va/     直调 VAAPI 编解码（va_enc_h264/hevc、va_dec_h264/hevc/vp9）
+src/hw/nv/     直调 NVENC/NVDEC（驱动 SDK dlopen）
+src/sw/        直调上游软件引擎（x264/x265/vpx/dav1d/OpenH264/libde265/SVT-AV1）
 src/dmabuf/    egl_util.cpp（S3：EGLImage 导入；独立 libucodec-egl）
 ```
 
@@ -36,7 +41,7 @@ NVENC/NVDEC 构建形态（S2）：`UCODEC_ENABLE_NVENC` CMake 选项
 （默认 OFF）定义 `UCODEC_WITH_NVENC`。三个相关源文件**总是编译**：
 未启用时 probe_cuda 置 0 并记 "nvenc-not-built"、两个工厂返回
 nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所有
-构建配置下同构。libavcodec 的 nvenc/cuvid 后端 dlopen 驱动库
+构建配置下同构。直调引擎经 `nv_dl` dlopen 驱动库
 （libnvidia-encode/libnvcuvid），故 deb 无额外硬依赖，无驱动机器上
 试探自然失败回退。
 
@@ -44,19 +49,20 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
 
 1. **回退决策在发现层 + 会话创建层**。`ucodec_probe` 每进程一次（缓存）：
    枚举 `/dev/dri/renderD*` → 逐节点 `vaInitialize` → 对可用节点做一次
-   64x64 试编码（h264_vaapi/hevc_vaapi）与内嵌码流试解码；CUDA 试探
-   （256x256 h264_nvenc 试编 + h264_cuvid 试解）独立于 VAAPI 节点链
+   64x64 试编码与内嵌码流试解码（直调 VA 引擎）；CUDA 试探
+   （256x256 试编 + 试解）独立于 VAAPI 节点链
    运行。会话创建按 **VAAPI → NVENC → SW** 逐跳尝试，每跳失败记入
    path_reason 继续下一跳；`allow_sw_fallback=0` 只封 SW 末跳，链尽仍
    无会话时按"probe 是否见过硬件"返回 HW_FAILED / NO_DEVICE。所有
    跳变写入 `get_path_reason()`，绝不静默降级。
 2. **RAM 路径为统一底座**。软/硬路径输出同一 `ucodec_frame` 描述
-   （format/linesize/plane 指针）；VAAPI 解码 RAM 模式显式 hwdownload
-   到同一描述。
+   （format/linesize/plane 指针）；VAAPI 解码 RAM 模式显式下载
+   （vaDeriveImage/vaGetImage）到同一描述。
 3. **DMA-BUF 路径显式声明**（S3 起）。`output=DMABUF` 禁止隐式
-   `av_hwframe_transfer_data`，调试构建检测到即断言（S3 门禁）。
+   下载/转换，调试构建检测到即断言（S3 门禁）。0.3.0 起下载/导入
+   全部由直调 VA 代码完成。
 4. **错误码语义**：无设备 `NO_DEVICE`；设备在但能力缺失/会话失败且
-   禁止回退 `HW_FAILED`；真实不支持（如 S4 前的 encode_dmabuf）
+   禁止回退 `HW_FAILED`；真实不支持（如非 VAAPI 会话的 encode_dmabuf）
    `UNSUPPORTED`，不伪造支持。
 5. **句柄安全**：全局 live-handle registry，destroy 后再调用一律
    `INVALID_ARG`，不段错误（单元测试覆盖）。局限：指针内存被新会话
@@ -69,26 +75,27 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   少量压缩率，换取 mux 正确性与低延迟一致性。~~S7 若需要可扩回调签名~~
   → **S7 已扩**：`ucodec_packet_cb(data,size,pts,dts,key,user)`，录屏
   bf=3、低延迟恒 dts==pts，见 §3.10。
-- **x264 软编经 libavcodec 的 libx264 包装**（不直接依赖 x264 头文件），
-  libavcodec60 在 deepin/UOS 已内置 libx264/libx265。
-- **试解码码流内嵌库中**（64x64x5 帧 h264/hevc Annex-B，~6KB），由
-  `tests/generate_test_vectors.py` 再生。
+- **软件引擎直链上游库**（0.3.0 起）：x264 / x265 编码、libvpx 编解、
+  dav1d 解码、OpenH264 / libde265 解码、SVT-AV1 编码，各自的链槽即
+  该引擎；不再经 libavcodec 包装。
+- **试解码码流内嵌库中**（64x64x5 帧 h264/hevc Annex-B，~6KB），
+  由 x264/x265 编码后作为静态资产提交（不依赖外部生成工具）。
 - **VAAPI RAM 编码输入 YUV420P/NV12**，YUV420P 在库内交织为 NV12
-  （无 libswscale 依赖）；编码上传是显式 `av_hwframe_transfer_data`。
+  （自实现颜色面搬运，无 libswscale 依赖）；编码上传是显式
+  `vaCreateImage` + `vaPutImage`。
 
 ## 3.5 S2 关键取舍（已定，后续会话勿翻案）
 
 - **硬件优先级 VAAPI > NVENC > SW**：deepin/UOS 的主目标是 VAAPI，
   NVENC 是 NVIDIA-only 部署的可选构建；混合机器（Intel 核显 + N 卡）
   上 VAAPI 先答，行为与 S1 完全一致。
-- **NVENC 走系统内存直入**（h264_nvenc/hevc_nvenc 注册 sysmem 输入
+- **NVENC 走系统内存直入**（直调 NVENC 注册 sysmem 输入
   资源，拷贝在驱动侧），无 hwframes 池、无显式上传——与 VAAPI 的
   "显式上传"不变式不冲突：那条约束针对的是 RAM 模式下的隐式
-  transfer 调用（S3 DMABUF 场景），NVENC 这里 FFmpeg API 层面根本
-  不出现 hwframe。
-- **NVDEC 走 cuvid 无 hw_device_ctx 模式**：cuvid 内部持有 CUDA 上下文
-  并输出系统内存 NV12（ffmpeg-CLI 的经典用法），即"RAM 统一底座"的
-  天然实现；不引入显式 hwdownload 代码路径。
+  transfer 调用（S3 DMABUF 场景），NVENC 直调路径根本不出现 hwframe。
+- **NVDEC 走 cuvid 无 hw_device_ctx 模式**：直调 cuvid 内部持有 CUDA
+  上下文并输出系统内存 NV12（cuvid 的经典用法），即"RAM 统一底座"的
+  天然实现；不引入显式下载代码路径。
 - **has_nvenc 单 bit 语义**：h264 试编定 bit，HEVC 能力在会话层验证
   （open 失败→回退带原因）。公共结构体一位字段的最宽利用；P600
   实测两者皆可用。CUDA 试探用 256x256（HEVC NVENC 拒绝 64x64 以下
@@ -105,13 +112,10 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
 ## 3.6 S3 关键取舍（已定，后续会话勿翻案）
 
 - **DMABUF 输出仅 VAAPI 路径**：NVDEC 侧有实验证据地推迟——
-  libavutil 6.1 没有 CUDA→DRM_PRIME 映射
-  （`av_hwdevice_ctx_create_derived(DRM←CUDA)` 实测 ENOSYS，P600 +
-  580.173.02；hwcontext_cuda 只实现 sysmem transfer）。自做 interop
-  需硬依赖 CUDA driver API（cuMem* fd 导出 + EGL-CUDA），违背 S2
-  "无 CUDA SDK 依赖"立场。会话层拒绝并留 reason
-  "libavutil 6.1 has no cuda->drm_prime map"，链尽报 HW_FAILED。
-  未来 libavutil 出派生路径再评估（S4+）。
+  cuvid 输出的是系统内存 NV12，没有 CUDA→DRM_PRIME 映射路径；
+  自做 interop 需硬依赖 CUDA driver API（cuMem* fd 导出 +
+  EGL-CUDA），违背 S2 "无 CUDA SDK 依赖"立场。会话层拒绝并留 reason，
+  链尽报 HW_FAILED。未来驱动提供导出路径再评估。
 - **`ucodec_dmabuf_frame.fd[4]` 按 plane 数组**：真机证据（r600）表明
   驱动导出形态不统一——Intel 风格单 layer NV12（1 object 2 planes），
   Mesa r600 是 **2 layers（R8+GR88）单 object**；库内统一展平为
@@ -121,9 +125,10 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   buffer）违背"不伪造支持"；链尽按 §2.4 规则报 HW_FAILED/NO_DEVICE，
   `prefer_hw=0 + DMABUF` 直接 INVALID_ARG。错误触发的在线切换在
   DMABUF 模式下禁用（切了没人能接）。
-- **hwdownload 门禁是代码级**：RAM 模式统一走 `ff::hw_transfer()`
-  包装，DMABUF 回调作用域置 forbidden 标志——调试构建内断言、
-  release 构建 EPERM 拒绝。任何"DMABUF 路径隐式下载"回归立即暴露。
+- **下载门禁是代码级**：RAM 模式统一走直调 VA 下载路径
+  （vaDeriveImage/vaGetImage），DMABUF 回调作用域置 forbidden 标志——
+  调试构建内断言、release 构建 EPERM 拒绝。任何"DMABUF 路径隐式下载"
+  回归立即暴露。
 - **EGL 导入 = 整帧单 EGLImage + EXTERNAL_OES**：NV12 各 plane 以
   per-plane fd/offset/pitch 一次 `eglCreateImageKHR` 导入（EGL_EXT_
   image_dma_buf_import），绑定 GL_TEXTURE_EXTERNAL_OES，采样用
@@ -140,29 +145,22 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
 
 ## 3.7 S4 关键取舍（已定，后续会话勿翻案）
 
-- **逐帧 map 取代 derive 池**：动手前预设"av_hwframe_ctx 的
-  DRM_PRIME derive 池"；源码级证据（libavutil 6.1 `hwcontext_vaapi.c`）
-  + r600 实测证明更简单的机制成立——手造单层 NV12 的 DRM_PRIME 源帧
-  （无池、无 hw_frames_ctx）经 `av_hwframe_map(dst VAAPI, src DRM_PRIME)`
-  走 `vaapi_map_from_drm`（prime2 有 modifier 时、legacy 兜底），VA
-  surface 生命周期由 `ff_hwframe_map_create` 的 unmap 钩子全托管。
-  derive 池路线弃用：`hwcontext_drm` 的 frames_get_buffer 只是
-  `av_buffer_pool_get`，不分配真实存储，池无法承载调用方逐帧的
-  任意 fd。
-- **手造源帧必须 buf[0] 持堆上描述符**：`ff_hwframe_map_create` 对
-  源帧做 `av_frame_ref`，非引用计数 HWACCEL 格式帧会走
-  `av_frame_get_buffer` → EINVAL（r600 实测抓获）。描述符由
-  `av_buffer_create` 持有后整条链路引用计数化，末引用触发
-  vaDestroySurfaces。这是导入实现的成败细节，实验先行才没踩进
-  生产代码。
+- **逐帧 DRM_PRIME 导入取代 derive 池**：直调 VA 引擎把每次
+  `encode_dmabuf` 调用的描述符经 `vaCreateSurfaces` 直接变成 VA
+  surface——prime2 形态（带 modifier）优先，失败落 legacy 线性形态
+  （SETTABLE 属性是成败细节）；提交编码后即 `vaDestroySurfaces`。
+  derive 池路线弃用：池无法承载调用方逐帧的任意 fd。
+- **描述符生命周期归调用方**：导入在驱动侧取内核引用，调用方在
+  导入后关闭 fd 不影响编码；VA surface 的生命周期与单次编码调用
+  对齐，无跨调用缓存。
 - **输入契约 = S3 定形的 ucodec_dmabuf_frame 的子集**：
-  `DRM_FORMAT_NV12` + 2 plane + **所有 plane 共享同一 fd**（libavutil
-  6.1 `vaapi_map_from_drm` 硬约束 nb_objects==1）。多 object / 非 NV12
-  （YUV420、BGRA 等）返回 `UNSUPPORTED` 诚实拒绝——转换即拷贝，
-  那是调用方走 RAM 编码的决策，库不隐式下载（§2 不变式 3 同源）。
-  modifier 原样透传，`DRM_FORMAT_MOD_INVALID` 由 libavutil 走 legacy
-  线性导入——与 EGL 无 modifier 扩展时同一假设，不假装能解 tile。
-  fd 归调用方：VA 导入取内核引用，导入后关 fd 不影响编码。
+  `DRM_FORMAT_NV12` + 2 plane + **所有 plane 共享同一 fd**（prime
+  单 object 硬约束）。多 object / 非 NV12（YUV420、BGRA 等）返回
+  `UNSUPPORTED` 诚实拒绝——转换即拷贝，那是调用方走 RAM 编码的
+  决策，库不隐式下载（§2 不变式 3 同源）。modifier 原样透传，
+  `DRM_FORMAT_MOD_INVALID` 走 legacy 线性导入——与 EGL 无 modifier
+  扩展时同一假设，不假装能解 tile。fd 归调用方：VA 导入取内核引用，
+  导入后关 fd 不影响编码。
 - **会话语义**：encode_dmabuf 是逐调用能力，非会话创建参数——
   SW/NVENC（sysmem 直入，§3.5 立场）返回 UNSUPPORTED，会话对
   encode_ram 保持完全可用；结构坏输入（负 fd/零 stride/尺寸不符）
@@ -171,11 +169,12 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   RENDERING 两组合均失败——r600 GBM 无多平面分配支持），故 AMD 侧
   导入测试的输入源是 decode-export 回环（正是 E2E-2 harness 的
   两遍结构）；GBM 造帧腿留给未来 GBM+VAAPI 共存机（Intel）。
-- **整流一包恒 1 帧的根因记录**（修正 S3 遗留归因）：libavcodec
-  无 parser 时按"一包一 AU"处理，5 帧整流一包 → sw 与 hw 均只出
-  1 帧，**与码流参数无关**（keyint=1 全 IDR、+AUD 三变体实测全 1）
-  ——"UVD slice quirk/改 profile 再生成"作废，向量不重生成；
-  per-AU 喂入即正常（E2E-4 24/24 同机已证）。
+- **整流一包恒 1 帧的根因记录**（修正 S3 遗留归因）：**历史
+  libavcodec 会话无 parser 时按"一包一 AU"处理**，5 帧整流一包 →
+  sw 与 hw 均只出 1 帧，**与码流参数无关**（keyint=1 全 IDR、+AUD
+  三变体实测全 1）——"UVD slice quirk/改 profile 再生成"作废，向量
+  不重生成；per-AU 喂入即正常（E2E-4 24/24 同机已证）。0.3.0 直调
+  解码器同样以 AU 为包单位（Annex-B 契约）。
 - **VCE 正向遗留**：现有双机均无 VCE（CAICOS 无编码引擎、本机无
   VAAPI），公共 API 的 VAAPI 编码路径（RAM 上传型自 S1 起、dmabuf
   导入型自 S4 起）正向未在真机运行过；导入机制本身已在 r600
@@ -241,14 +240,14 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   锁死）——**有界门禁不成立，churn 将锁死轮（零解码 + 全包失败）
   分类为 `latch_flakes` 报告项**。锁死轮 fd/RSS 与正常轮同样平——
   churn 的泄漏猎捕不受污染；连续相单会话（部署形态）零锁死证据
-  （18000 帧零错）；cuvid 在 libavcodec 标 experimental，不做库级
-  workaround。真错误（部分失败）恒零容忍。**两条衍生库语义证据**：
-  ① 创建期失败（avcodec_open2 报 AVERROR_EXTERNAL）回退链正确落 SW
+  （18000 帧零错）；cuvid 驱动行为不做库级 workaround。真错误（部分
+  失败）恒零容忍。**两条衍生库语义证据**：
+  ① 创建期失败（cuvid session open 报错）回退链正确落 SW
   且 reason 留痕；② 打开后锁死的会话产生 **OK/错误交错**（120 包
   16 OK + 104 错）——连续错误回退机器（需 64 连错）被间隔回 OK 清零
   永不触发，死会话不被自动降级：部署端若命中则客户端滞留死会话，
   S7 可评估错误密度（窗口内错误占比）型回退；另实测 **cuvid 失败
-  打开路径每次遗留 ~260KB 驱动映射内存**（上游 ffmpeg cuvid 包装，
+  打开路径每次遗留 ~260KB 驱动映射内存**（驱动侧路径，
   本库 RAII 无辜——成功路径长跑零漂移已证；劣化驱动态下 churn 累
   积 +50MB/197 轮被进程内 monitor 当场抓获）。机器锁死率随当日
   cuvid 会话累计单调恶化（晨 0% → 万次会话后功能腿/soak 红），
@@ -300,7 +299,7 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   `dts==AV_NOPTS_VALUE` 时回填 pts（防御位，正常
   路径不命中）。实测证据：SW 录屏 MP4 `has_b_frames=2`、E2E-6
   全门禁过、40 帧解码回环无损；合成噪底内容上不做字节收益声明
-  （CBR 名义码率下录屏形态码控略超，属 libav 率控层）。
+  （CBR 名义码率下录屏形态码控略超，属编码器率控层）。
 - **错误密度型回退（§3.9 衍生证据的兑现）**：解码会话在连错计数
   之外加 32 位滑窗（每次解码结果 1 位），**窗满且 ≥24 错（75%）**
   触发与连错同一台在线切换机器（reason 留痕区分两触发器）。24/32
@@ -335,10 +334,10 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
 ## 3.11 描述符表与 probe 矩阵化（多格式兼容第一步，已定）
 
 - **一行即一个 codec 的全部知识**：`src/common/codec_table` 描述符行
-  载 name/别名/AVCodecID/每路径 FFmpeg 编解码器名/试探码流/路径
-  quirk（软编低延迟 preset、软编输入格式集、NVENC 录屏 bf、VAAPI
-  低延迟 rc_mode）。六处 dispatch（sw/vaapi/nvenc/nvdec × 编/解）
-  全部查表；加 codec = 加一行 + 试探码流，不再改六处三元式。
+  载 name/别名/试探码流/路径 quirk（软编低延迟 preset、软编输入格式集、
+  NVENC 录屏 bf、VAAPI 低延迟 rc_mode）与**引擎链**
+  （`enc_engines`/`dec_engines`，有序槽 id，SW 居尾）。dispatch 全部
+  查表；加 codec = 加一行 + 试探码流，不再改多处三元式。
 - **probe 面矩阵化（0.x 窗口期兑现）**：`ucodec_probe_result` 四个
   命名 `has_vaapi_*` 字段退役为 `codec_caps[] + n_codec_caps` 矩阵
   ——恒枚举全部 codec 行、位零即"未验证/不支持"，语义与旧字段
@@ -396,26 +395,22 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   dispatch、回退链、probe 试探的接入；试探尺寸从共享常量升为**表行
   字段**（`vaapi_trial_size`/`nvenc_trial_size`：h264/hevc 保持已验
   64x64 形态不动，vp9/av1 取 256 清 VCU/AV1 编码器最小尺寸）。
-- **AV1 软解码器行名 = libdav1d**（现场抓获）：FFmpeg 的原生 `av1`
-  解码器是 **hwaccel-only 桩**（无硬件时 "Failed to get pixel
-  format" 直接死）——AV1 回环测试首跑即红，改行名后闭环。VP9 原生
-  解码器是完整软解不受影响。
-- **VAAPI 假阳性修复（S2 隐藏 bug 兑现）**：iHD 上试探报
-  `trial-dec-av1=ok` 而 ffmpeg CLI 同流同节点 hwaccel init 失败——
+- **AV1 软解码槽 = dav1d（0.3.0 直调）**：历史 libavcodec 原生 `av1`
+  解码器是 hwaccel-only 桩（无硬件时直接失败），当时行名改投
+  libdav1d 才闭环；直调化后该槽直接绑 dav1d，无中间层。
+- **VAAPI 假阳性修复（S2 隐藏 bug 兑现；0.3.0 后成为历史）**：iHD 上
+  试探曾报 `trial-dec-av1=ok` 而实际 hwaccel init 失败——
   复刻取证定案：**libavcodec 对 get_format 回调返回 NONE 会静默取
-  格式列表第一项（软解格式）**，且 `avcodec_find_decoder(AV1)` 在
-  发行版返回 libdav1d（列表无 vaapi）。S2 的 `require_vaapi_
-  pixfmt` 从未真正堵住该分支（h264/hevc 协商真硬解故从未暴露）。
-  修法：**解码首包后 `pix_fmt==VAAPI` 为真闸**——probe 试探与
-  vaapi_decoder 生产会话同闸（会话软格式 → `HW_FAILED` 走回退链，
-  "静默降级禁止"不变式补全）。iHD 修后形态：av1 vaapi_dec=0 诚实。
+  格式列表第一项（软解格式）**。当时的修法是解码首包后
+  `pix_fmt==VAAPI` 真闸。0.3.0 直调引擎后该中间层整体消失，试探
+  直接看 VA 引擎交付的真实帧。
 - **证据驱动的两处能力修订**：① P600（Pascal）`nvdec-dec-vp9=ok`
   ——NVDEC VP9 解码自 Pascal 起就有（预判"Turing+"错误，试探修正
   认知）；② UHD 630（Comet Lake）`vaapi_dec vp9=1`（真 VP9 8-bit
   硬解）、vp9/av1 vaapi_enc=0（无 VP9 VCE/无 AV1 硬件）——全部为
   试探实证位，无人工预设。
-- **SW 编码行名**：vp9=libvpx-vp9（BSD）、av1=libsvtav1（发行版
-  6.1.5 已编入；FFmpeg 7+ 有原生）；不在构建内 → 诚实 SW_FAILED +
+- **SW 引擎行名（0.3.0 直调）**：vp9=libvpx（BSD）、av1=SVT-AV1
+  （BSD + AOMedia 专利许可）；不在构建内 → 诚实 SW_FAILED +
   单测 SKIP。选项列表泛化：x264/x265 preset+tune、libvpx
   deadline+cpu-used、SVT preset（`sw_ll_opts`/`sw_rec_opts` 表行
   数据，替代单 preset 字符串）。
@@ -447,8 +442,9 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
   （S2）、DMABUF 无 SW 跳平移为 kind 判定（S3）。**E0 = 纯重构，
   行为零变化（26/26 ×3 门禁）**。
 - 后续批次 E1-E6（NVENC/NVDEC 直调 → SW 直链 → parse/va_drmio →
-  VAAPI 编码直调 → VAAPI 解码直调 → 跨平台缝）按 DESIGN-ENGINES §5
-  推进；`ff-h264`/`ff-hevc` 两行按决策保留 libav 底层。
+  VAAPI 编码直调 → VAAPI 解码直调 → 直调收尾）按 DESIGN-ENGINES §5
+  推进；**0.3.0 已全部完成**：`ff-h264`/`ff-hevc` 连同全部 libav*
+  适配代码、构建依赖、测试/示例/脚本引用一并删除。
 
 ## 4. 测试钩子（env，非公共 API）
 
@@ -459,6 +455,7 @@ nullptr——调用方（encoder.cpp/decoder.cpp）无 #ifdef，回退链在所�
 | `UCODEC_RENDER_NODE` | 指定节点路径或 `none`（none 视为无 GPU） |
 | `UCODEC_INJECT_DECODE_ERRORS=N` | 前 N 个包注入解码失败，驱动连续错误回退 |
 | `UCODEC_ENC_THREADS=N` | 软编线程数（性能基线用 1） |
+| `UCODEC_DEC_THREADS=N` | 软解线程数（libde265/OpenH264 等直调引擎） |
 | `UCODEC_PERF_MIN_FPS` | 性能门禁阈值（默认 60） |
 | `UCODEC_LOG` | debug/info/warn/error，默认 info |
 
@@ -480,8 +477,8 @@ stub 短路）；`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`（S3 门禁）、
 - S7 已落地不再预告（§3.10）：B 帧/回调签名 dts+key、错误密度型
   回退、find_package(ucodec) package config、`+nvenc` 版本后缀；
   r600 probe 噪声经评估**拒绝实现**（取证可见性优先）。
-- NVDEC 侧 DMABUF 输出（S4+ 视 libavutil 演进，见 §3.6 证据）——
-  项目收尾后仅存的代码债。
+- NVDEC 侧 DMABUF 输出（cuvid 无系统内存→DRM_PRIME 路径，见 §3.6
+  证据）——项目收尾后仅存的代码债。
 - **Intel（iHD）已验（2026-11-20，uzero 机核显 BIOS 启用）**：
   E2E-2 "ok"（VCE 吃手造映射帧的最后一跳闭环）、hevc_enc 位=1、
   va_driver 形态（"Intel iHD driver for Intel(R) Gen Graphics -
@@ -498,3 +495,25 @@ stub 短路）；`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`（S3 门禁）、
   覆盖）——能力感知选择待将来真需求出现再评估。
 - S3/S5 已落地不再预告：解码 `output=DMABUF` 与 `ucodec_egl_*`
   （§3.6）；E2E-6 录屏与 encode 侧 soak（§3.8）。
+
+## 6. 0.3.0 直调收尾（libav* 移除，已定）
+
+- **范围**：CMake 依赖、运行时 NEEDED、公共头、测试、示例、E2E 脚本
+  全部不再出现 libavcodec/libavutil/libavformat；`cmake/FindFFmpeg.cmake`
+  与 `src/common/ffmpeg_util.h` 删除。软件链槽各绑上游库：
+  x264/x265（编码）、SVT-AV1（编码）、OpenH264/libde265（解码）、
+  libvpx（VP9 编解）、dav1d（AV1 解码）。
+- **补齐的直调引擎**：VAAPI HEVC 编码（VPS/SPS/PPS + packed slice
+  header，iHD 对齐 CTU 32 / 16 对齐 surface + conformance window）、
+  H.264 编码修正（IDR frame_num=0、参考表重建、CABAC 对齐的 packed
+  slice header）、VP9/AV1 软编、H.264/HEVC 软解。
+- **能力诚实收缩**：VAAPI VP9/AV1 编码与 VAAPI AV1 解码无直调引擎，
+  能力位如实 0，链落 NVENC/软件；不保留任何 libav 兜底。
+- **已知第三方限制**：libde265 1.0.16 在部分 B 帧时域 MVP 路径读取
+  未初始化堆；进程内初始化过 libva 后可能让个别非参考 B 帧重建漂移
+  （独立进程正确；直调 VAAPI 不受影响）。交叉验证的软件参考路径用
+  零填充分配恢复"新进程"确定性（TESTING §软件参考确定性），库本身
+  不做全局 allocator 干预。
+- **门禁**：Intel 直调机 ctest 31/31（含 VAAPI HEVC 编解码回环、
+  HEVC 逐像素交叉验证、EGL P010 导入、soak 与 e2e）；三包 CPack
+  出包与 ldd 无 libav* 检查见 TESTING §6。
