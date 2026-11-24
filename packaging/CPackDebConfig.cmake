@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 # CPack / CPackDeb configuration.
 # Produces: libucodec<N> (runtime, incl. the EGL helper .so) and
-# libucodec-dev (headers + .so symlinks), where <N> = the SONAME major
-# (derived from PROJECT_VERSION_MAJOR below - a 1.0.0 release produces
-# libucodec1 automatically). The static debhelper recipe in debian/
-# needs the routine Debian package rename at a SONAME bump instead.
+# libucodec-dev (headers + .so symlinks), where <N> = the current SONAME
+# major, derived from PROJECT_VERSION_MAJOR below (currently 0). A future
+# major bump is a deliberate release decision and renames the package via
+# the same derivation; the static debhelper recipe in debian/ needs the
+# routine Debian package rename at that point.
 
 set(CPACK_PACKAGE_NAME "ucodec")
 set(CPACK_PACKAGE_VENDOR "ucodec project")

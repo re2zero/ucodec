@@ -19,7 +19,6 @@ debian/files
 debian/substvars
 debian/*.substvars
 debian/libucodec0/
-debian/libucodec-egl0/
 debian/libucodec-dev/
 debian/tmp/
 debian/*.debhelper.log

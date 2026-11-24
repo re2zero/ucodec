@@ -5,15 +5,24 @@
 A hardware-first, software-fallback **H.264/HEVC/VP9/AV1 codec library for Linux**.
 Pure C++17 with a C11 public API, CMake build, deb packaging.
 
+Current release: **0.3.2**. Repository state: `main` only (no other branches,
+tags, or remotes).
+
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0** at your option:
+Dual-licensed under **MIT OR Apache-2.0** at your option for first-party code:
 
 - [LICENSES/MIT.txt](LICENSES/MIT.txt)
 - [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
 
 Every first-party source file carries an SPDX header; full license texts live
 in the `LICENSES/` directory (REUSE style).
+
+**Dependency reality (not legal advice):** the default build links x264/x265,
+which are GPL-2+, so the combined binary is effectively GPL-2+. The planned
+`UCODEC_ENABLE_GPL=OFF` build switch is **not implemented yet**; until it
+lands, do not describe default binaries as MIT/Apache-only. See
+[Compliance](#compliance-summary-engineering-view-not-legal-advice).
 
 ## Architecture
 
@@ -30,8 +39,23 @@ in the `LICENSES/` directory (REUSE style).
 
 The fallback chain is explicit and always reported:
 `ucodec_probe` verifies capabilities once per process (per DRM node
-`vaInitialize` + trial encode/decode), sessions walk **VA-API → NVENC → SW**
-with every hop recorded in `get_path_reason()` — no silent degradation.
+`vaInitialize` + trial encode/decode), sessions walk each codec's ordered
+chain (VA-API → NVENC → SW where offered) with every hop recorded in
+`get_path_reason()` — no silent degradation.
+
+### Current codec matrix
+
+| Codec | Encode | Decode |
+|---|---|---|
+| H.264 | VAAPI 8-bit, NVENC 8-bit, x264 8-bit | VAAPI 8-bit progressive, NVDEC 8/10-bit, OpenH264 8-bit |
+| HEVC | VAAPI Main 8-bit, NVENC 8-bit, x265 8-bit | VAAPI Main/Main10 8/10-bit, NVDEC 8/10-bit, libde265 8/10-bit |
+| VP9 | libvpx 8-bit (no NVENC VP9 encode) | VAAPI P0 8-bit / P2 10-bit, NVDEC 8/10-bit, libvpx 8/10-bit |
+| AV1 | NVENC 8-bit, SVT-AV1 8-bit | NVDEC 8-bit, dav1d 8/10-bit |
+
+Not supported: 10-bit encode, H.264 10-bit, 12-bit, 4:2:2/4:4:4,
+interlaced, VP9 P1/P3, AV1 P1/P2, VA-API VP9/AV1 encode, VA-API AV1 decode.
+Hardware-gated gaps are tracked in [docs/TECH-DEBT.md](docs/TECH-DEBT.md);
+software/API gaps are listed in [docs/API.md](docs/API.md).
 
 ## Tech stack & portability
 
@@ -49,10 +73,8 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
   The library links those codec libraries directly; only libva / libdrm /
   EGL / GLESv2 stay out of the public headers.
 - Capabilities are claimed only where a direct engine exists. VA-API VP9 /
-  AV1 encode and VA-API AV1 decode are not offered (no direct engine); the
-  chain falls through to NVENC / software and the probe reports the
-  capability as 0. Missing shapes and their hardware unlock conditions are
-  tracked in [docs/TECH-DEBT.md](docs/TECH-DEBT.md).
+  AV1 encode and VA-API AV1 decode are not offered; the chain falls through
+  to NVENC / software and the probe reports the capability as 0.
 - libva / libdrm / EGL / GLESv2: runtime dynamic linking; nothing leaks
   into the public headers
 - NVENC/NVDEC: optional build (`-DUCODEC_ENABLE_NVENC=ON`), drivers
@@ -63,8 +85,10 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
 
 | Area | Status |
 |---|---|
-| This library | MIT OR Apache-2.0 |
-| Dependency licenses | libva / libdrm: MIT. libvpx / dav1d / OpenH264 / SVT-AV1: BSD-style. libde265: LGPL-3+. **x264 / x265 are GPL-2+ (commercial licenses available); linking them directly makes the combined binary effectively GPL-2+.** Distributions that need an MIT/Apache-only artifact must build without the x264/x265 engines. |
+| This library (first-party code) | MIT OR Apache-2.0 |
+| Dependency licenses | libva / libdrm: MIT. libvpx / dav1d / OpenH264 / SVT-AV1: BSD-style. libde265: LGPL-3+. **x264 / x265 are GPL-2+; linking them directly makes the default combined binary effectively GPL-2+.** |
+| GPL-free build | **Not available yet.** Planned `UCODEC_ENABLE_GPL=OFF` / `UCODEC_ENABLE_LGPL=OFF` switches; until they land, the default packages are not MIT/Apache-only. |
+| Provenance | Parts of `src/parse/` are described in-source as FFmpeg n6.1 ports/verbatim tables; the SPDX headers currently say MIT OR Apache-2.0. A provenance/license audit is required before claiming a clean-room MIT/Apache relicensing. |
 | Patent pools | H.264: moderate (single pool, ~$0.20/unit with the first 100k units/year free, core patents expiring). HEVC: **high** (three stacked pools, no free-content exemption — do FTO before commercial shipping). AV1: royalty-free pool (AOMedia). MP4 container: low (MPEG-4 Systems patents largely expired — and the library ships no muxer at all). |
 | debs | every binary package ships `/usr/share/doc/<pkg>/copyright` |
 
@@ -72,12 +96,14 @@ with every hop recorded in `get_path_reason()` — no silent degradation.
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # unit + E2E
+cd build && ctest        # 31 tests with GBM/EGL available; hardware legs SKIP honestly
 ```
 
 Gates: default / NVENC+Werror / ASan builds (test count follows the build
 shape); soak long-run stability (fd/RSS drift, double-gated); perf gate
-1080p ≥ 60 FPS.
+1080p ≥ 60 FPS. On NVENC/NVDEC machines run GPU/soak tests **serially**;
+`-jN` can trigger the known NVDEC init latch. See
+[docs/TESTING.md](docs/TESTING.md).
 
 ## Packaging (debs)
 
@@ -101,19 +127,34 @@ Packages: `libucodec0` (runtime: `libucodec.so`, the zero-copy
 `libucodec-egl.so` helper and the `ucodec-probe` CLI) · `libucodec-dev`
 (headers + CMake `find_package(ucodec)` config with imported targets).
 The EGL helper stays a separate `.so` — the core library does not link
-EGL/GLESv2 — but since 0.3.1 it ships in the same runtime package.
+EGL/GLESv2 — and ships in the same runtime package.
 
-Binary package names follow the SONAME major — the `0` in `libucodec0`
-tracks the library major version, like every Debian library. The CPack
-path derives the names automatically from the project version (a 1.0.0
-release produces `libucodec1` with zero packaging-side changes); the
-static debhelper recipe in `debian/` needs the routine Debian package
-rename at a SONAME bump (`control`, `*.install`, changelog).
+Package names follow the SONAME major: current major is **0**, so the
+runtime package is `libucodec0`. A future major bump is a deliberate
+release decision and requires the corresponding Debian rename; this tree
+does not pre-announce a 1.x package name.
+
+## Known limitations (current)
+
+- No 10-bit encode; H.264 10-bit / 12-bit / 4:2:2 / 4:4:4 / interlaced
+  decode outside the current contract.
+- VA-API VP9/AV1 encode and VA-API AV1 decode have no direct engine
+  (TECH-DEBT TD-01/02/03).
+- NVDEC has no DMA-BUF export; mid-stream resolution changes are not
+  supported on NVDEC.
+- PTS caveats on NVDEC B-frames, VP9 show_existing/superframes, OpenH264
+  B-frames, and dav1d multi-frame packets.
+- Encoder has no runtime auto-fallback; no keyframe-request or dynamic
+  bitrate/RC API; no HDR/color metadata surface.
+- Default build links GPL x264/x265; GPL-free build switch not landed.
+- `src/parse/` provenance/license audit not finished.
 
 ## Documents
 
-- [DESIGN](docs/DESIGN.md) — settled design decisions
-- [DESIGN-ENGINES](docs/DESIGN-ENGINES.md) — direct engine contract
+- [DESIGN](docs/DESIGN.md) — current architecture & invariants
+- [DESIGN-ENGINES](docs/DESIGN-ENGINES.md) — current direct-engine contract
 - [TECH-DEBT](docs/TECH-DEBT.md) — hardware-gated capability debt
-- [API](docs/API.md) — public API semantics
-- [TESTING](docs/TESTING.md) — test matrix & gates
+- [API](docs/API.md) — public API semantics & known limitations
+- [TESTING](docs/TESTING.md) — current test matrix, boundary checklist, gates
+- [docs/archive/](docs/archive/) — historical design/batch records (**not
+  current behavior**)

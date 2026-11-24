@@ -1,134 +1,312 @@
-# ucodec 测试矩阵与边界清单 (TESTING.md)
+# ucodec 测试与边界验证（当前门禁）
 
-## 1. 运行方式
+> 状态：**当前有效（2026-11-24，0.3.2）**。
+> 本文件只记录当前测试矩阵、边界清单与通过标准；历史测试计数/旧硬件
+> 矩阵已归档到 [docs/archive/](archive/)，**不作为当前门禁依据**。
+> 目标：每次会话用同一套可复现命令判断“是否真的通过”，避免多轮会话后
+> 把 SKIP、旧结果或环境噪声当成通过。
 
-```bash
-cmake -B build && cmake --build build -j
-cd build && ctest                     # 全部
-ctest -L unit                         # 单元
-ctest -L e2e                          # E2E（E2E-1/2/3/4/5/6/7 + 回退变体 + soak）
-ctest -L perf                         # 1080p 编码性能门禁
-ctest -R fallback                     # 回退状态机三态 + dmabuf-nohw
-ctest -L nvenc                        # NVENC/NVDEC 路径（无硬件自动 SKIP）
-ctest -L dmabuf                       # DMABUF/EGL 路径（VAAPI 机真跑）
-ctest -L soak                         # 长稳门禁（编码侧 soak_encode 2×60s
-                                      #   UCODEC_SOAK_SECS；RA 闭环 soak_ra
-                                      #   2×60s UCODEC_RA_SECS；取证跑均用
-                                      #   600 直接调脚本，≥10min/相）
-```
+## 1. 通过标准（先定义再跑）
 
-调试构建加 ASan：`cmake -B build -DUCODEC_ENABLE_ASAN=ON`（S3 起对
-DMA-BUF/E2E 强制；第三方 teardown 泄漏由 `tests/lsan-suppressions.txt`
-压制，库自身分配必须干净）。
-NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
+- **通过** = 指定构建形态下，目标测试实际执行并满足断言；SKIP 只允许在
+  当前 fleet 确实缺少该硬件/显示时发生，且必须记录原因。
+- **不通过** = 断言失败、超时、崩溃、泄漏门禁失败、或“预期有硬件但测试
+  SKIP”。
+- **假绿禁止**：不得用 `-jN` 并发失败后改口“环境问题”；必须串行复跑并
+  记录两次结果。不得把“0 帧但返回 OK”当通过（见 TD-16 看门狗）。
+- **能力诚实**：没有直调引擎的形状，测试应断言 `UNSUPPORTED`/0 帧/0 能力
+  位，而不是接受“静默软解”或“OK + 0 帧”。
 
-## 2. 单元与机真门禁（项数随构建形状）
+## 2. 构建矩阵
 
-| 项 | 覆盖 | 关键边界 |
+| 形态 | 配置 | 用途 |
 |---|---|---|
-| probe | NULL 参数；结果自洽（有 vaapi 则节点串合法；矩阵恒枚举全部 codec 行且串 NUL 终止，has_vaapi=0 ⇒ vaapi 位全 0；has_nvenc/has_nvdec = 各行位 OR）；last_reason 非空；重复调用稳定（矩阵逐行逐位比对） | 无 /dev/dri、权限不足、驱动损坏（本机即 NVIDIA 无 VAAPI 场景） |
-| api_boundary | create NULL/坏配置（codec/尺寸/fps/bitrate/超限）；NULL/垃圾/已 destroy 句柄的全部入口；帧 NULL data、尺寸不匹配、非法格式；DMABUF+prefer_hw=0 拒绝；encode_dmabuf 的 UNSUPPORTED；**10-bit 面**：P010/YUV420P10 输入到 8-bit 编码器 → `INVALID_ARG`（不截断），两格式的 plane_count 与 FMT_NONE=0 | 全部返回 INVALID_ARG / UNSUPPORTED，不段错误；double destroy 幂等 |
-| fallback_hw_ok | 真实机器状态：路径与 probe 一致；prefer_hw=0 → SW | — |
-| fallback_no_hw | FORCE_NO_HW：probe 全 0；编码/解码回退 SW 且 reason 可查；禁止回退 → NO_DEVICE | 不静默降级 |
-| fallback_hw_fail | FORCE_HW_FAIL（节点在、试编解码失败）：回退 SW 带原因；禁止回退 → HW_FAILED | 硬件可用但试编码失败 |
-| fallback_dmabuf_no_hw | DMABUF 输出 + 无硬件：恒 NO_DEVICE（allow_sw_fallback 两态）；prefer_hw=0 → INVALID_ARG | DMABUF 无 SW 跳语义 |
-| encoder_ram | h264/hevc 往返（30/10 帧解码计数相等、尺寸、格式）；首包关键帧；Annex-B 起始码；低延迟逐帧出包；码率影响输出体积；NV12 输入；超大分辨率拒绝；**S7：录屏 bf=3 语义（dts 严格递增、pts 集合无损、key 位与 NAL 级一致、40 帧解码回环）+ 低延迟 dts==pts 恒等式**；**0.1.3：vp9（libvpx）/av1（SVT-AV1）SW 往返——引擎未编入构建时诚实 SW_FAILED + SKIP** | 空帧、bitrate=0 等（api_boundary） |
-| decoder_ram | 内嵌 5 帧码流精确计数；PTS 透传；截断包不崩溃且会话可用；垃圾包 10 轮不崩溃；size=0/负数；连续错误注入后回退或持续报错（不卡死）；**S7：flapping 会话密度切换（24 错/32 窗触发器；SW-only 机不卡死不切换的诚实形状；VAAPI/NVDEC 机 reason 留痕 "error-density"）**；**0.1.3：四行试探流整包一喂 ≥1 帧（h264 64x64 + hevc/vp9/av1 256x256——钉死 probe trial 的包形状与尺寸规则）**；**0.3.2：x265 直成语料——30 帧 B-pyramid 与 16 帧 Main10 重排尾巴 N/N 帧 + 显示序 PTS 严格递增、1 帧 HEVC EOF；4:2:2-10/4:4:4-10/4:2:0-12 在 Annex-B 首 VCL 与 LP+hvcC create 两形均诚实拒绝（无 "OK+0 帧"），4:2:0-10 hvcC 仍可创建** | 坏包风暴；重排尾巴丢帧；越界形状静默 |
-| dmabuf_output | 链尽语义（NO_DEVICE/HW_FAILED，绝不静默 SW）；NVDEC 拒绝留痕（NVENC 构建真跑）；VAAPI 机真导出：fd 回调内活/回调后死、NV12 描述符（planes/fourcc/stride）、fd 计数不漂移、ram 回调不触发、错误注入不切 SW | 驱动导出形态差异（r600 双 layer 展平） |
-| enc_dmabuf_input | 全机会话形状：SW/NVENC 会话 encode_dmabuf → UNSUPPORTED 且会话仍可用于 RAM；VAAPI 机会话内坏输入三态（INVALID_ARG/UNSUPPORTED）；VAAPI 机内部导入函数输入校验（负 fd/零 stride/尺寸不符 INVALID_ARG，多 object/非 NV12 UNSUPPORTED）+ **decode-export → 导入 → 下载逐字节回路**（导入发生在导出回调内；导出方 fd 关闭后 VA surface 仍有效；fd 计数不漂移） | 导入需 VAAPI 但无需 VCE（r600 可跑）；喂入粒度：直调解码器以 AU 为包单位（Annex-B 契约，DESIGN §3.7） |
-| packet_formats | **0.1.4**：LP 模式回环（SW 编码产物合成 avcC/hvcC + 逐帧 MP4 样本 → 帧数与 Annex-B 等价）；vp9/av1 双模式恒等直通；非法 packet_format/LP 缺 extradata → INVALID_ARG；畸形 extradata → bsf init 只警告（创建通过）、转换期拒绝 → INVALID_ARG + 0 帧 | 机器无关纯 SW 合成 |
-| egl_import | 全非法参数不崩溃；GBM NV12 真导入（fd/texture/image 无泄漏、可重复）；**会话 19：解码 dmabuf → 同 GPU EGL 真门禁**（公共 API DMABUF 直调解码 vp9 8-bit 与 Profile2 10-bit 灰度 → EGL 设备平台 `EGL_PLATFORM_DEVICE_EXT`+`EGL_DRM_RENDER_NODE_FILE_EXT` 匹配 `UCODEC_RENDER_NODE` → `ucodec_egl` 导入 → samplerExternalOES 渲染采样：NV12 对照 RGBA≈128、P010 12/12 导入且 RGBA≈127/128/127、modifier 非零）；无 EGL/GBM/VAAPI/Profile2 全链自动 SKIP | 无头机器；`UCODEC_RENDER_NODE` 指向 decode 节点（设备平台绕开 X 主 GPU 的跨设备导入） |
-| va_h264_host（E5a） | **机器无关 VLD host 门禁**：位读/SPS/PPS 回环（E4 writer 形状 + 裁剪尺寸）；POC type 2 推导 + 滑动窗口；frame_num gap → filler 进 short-ref 且不出队；**x264 语料矩阵**（default/no_b/cavlc/ref4_b3/slices4/crop_h 等九形态：全切片头解析、参考列表构建、48 帧计数、POC 分段单调、pts 排列性）；**JCT-VC/FATE conformance 139 向量**（UCODEC_H264_CONFORMANCE_DIR 暂存，缺席诚实 SKIP）：passed/contract-excluded（场型 PAFF/MBAFF）/pool-limited（32 项 DPB 上限→回退链）三分账，host 层失败恒 0 | 全部无 GPU 可跑；语料由 corpus_gen.h 直调 x264 API 生成 |
-| va_direct_crossval（E5a） | **VAAPI 机真门禁**：直调 va 槽 vs openh264 软解**逐像素+pts 序列一致**（x264 九形态 + 内嵌试探流）；公共 API 回环（编码→直调解码，40 帧计数/pts/NV12）；DMABUF 输出腿（32 帧 fd/plane/尺寸）；h264/hevc dec probe 位来自直调 trial（production 即直调路径）；**E5b hevc 三腿**：直调 va 槽 vs de265 软解逐像素（x265 六形态）、公共 API 回环（x265/x265-via-va 编码→直调解码）、DMABUF 输出腿 | 无 VAAPI 机诚实 SKIP（同其他 crossval 形状） |
-| va_hevc_host（E5b + 0.2.0 放开） | **机器无关 hevc VLD host 门禁**：合成 VPS/SPS/PPS/切片 writer 回环（Main 8-bit 4:2:0）；IP 流/POC 重排窗/缺帧 RPS 别名/IDR 重置/CRA join RASL 跳帧/EOS sequence 语义/SPS 换链/PPS 扩展载荷解析（multilayer/3d/scc 位级镜像 + 截断保留形状 + SPS SCC curr_pic_ref 位形回归）；**x265 语料六形态**（default/no_b/b4_ref4/sao_off/wpp_off/crop_h：全零切片失败、帧数精确、pts 排列性）；**FATE hevc conformance**（UCODEC_HEVC_CONFORMANCE_DIR 暂存，缺席诚实 SKIP）：passed/excluded/failed 三分账（**186 通过 / 排除 2**（EXT_A×2 + TSUNEQBD = 参考实现同拒）——PS_A_VIDYO_3 与 MVHEVCS×4 自排除面翻转，DESIGN-ENGINES §5.13） | 全部无 GPU 可跑；语料由 corpus_gen.h 直调 x265 API 生成 |
-| va_direct_crossval（0.2.0 翻转向量） | **VAAPI 机真门禁（ConformanceFlipVectors）**：14 个翻转向量三分账——直调 vs de265 软解 **逐像素+pts 全绿 13 个**（BUMPING 49 / NUT×2 34 / RPS_C×2 40 / RPS_D×2 68 / SLPPLP×2 33 / TSCL×2 73 / VPSID×2 33 帧；NUT×2 严格次序已在 0.2.0 关闭 §5.13 开口项）；**契约闸 UNSUPPORTED 1 个**（PS_A 的实载荷 PPS 闸）如实报告不计败。0.2.0 记录修正：SLPPLP/TSCL/VPSID 此前路由根因是 PTL 渐进标志（Main10 集 unspecified），非 SPS 扩展标记 | 无 VAAPI/向量缺席诚实 SKIP；UCODEC_HEVC_CONFORMANCE_DIR 挂接 |
-| va_direct_crossval（0.2.0 10-bit） | **VAAPI 机真 10-bit 门禁**：hevc **ConformanceMain10Vectors**（按 SPS 位级发现 profile_idc=2 全集，15 个：11×10-bit + 4×8-bit 声明）直调 vs 软解**逐像素**（P010↔yuv420p10le 跨格式分支 / 8-bit 走 NV12↔YUV420P）；hevc Main10 语料四形态 + DMABUF 腿（`DRM_FORMAT_P010`、2 plane）；vp9 **Profile2** 三形态逐像素 + DMABUF 腿 + `vp92-2-20-10bit-yuv420` conformance 向量 | 无 VAAPI 或驱动无 Main10/P2 profile 诚实 SKIP/UNSUPPORTED 下传；r600（无 10-bit 单元）全腿 SKIP |
-| va_vp9_host（E5c + 0.2.0） | **机器无关 vp9 host 门禁（无参数集家族）**：合成头 writer 回环（Profile0 8-bit 4:2:0）；inter found_ref/lf_delta 携带/show_existing/缺 ref 拒绝/seg 推导（qlookup 值对表）/超帧切分（marker+回显+尺寸场）/坏索引拒绝/整包一帧契约；**10-bit qmul 行**（SegDerivationTenBitQmulRow：dc[1][100]=369 / ac[1][100]=441，8-bit 行不变）；**libvpx 语料六形态**（default/altref/tiles2/lossless/er/odd_size：altref 实证 invisible 帧经 show_existing 交付，交付数=编码帧数）；**FATE vp9-test-vectors conformance**（UCODEC_VP9_CONFORMANCE_DIR 暂存 .ivf，缺席诚实 SKIP）：passed=226/failed=0 形状 | 全部无 GPU 可跑；语料由 corpus_gen.h 直调 libvpx API 生成 |
-| perf_encode_1080p | 1080p 静态 200 帧，x264 单线程（ctest 注入 UCODEC_ENC_THREADS=1） | ≥60 FPS（UCODEC_PERF_MIN_FPS 可调） |
-| nvenc_roundtrip | probe 位与 reason（per-codec 矩阵行）；NVENC h264 编码→NVDEC 解码往返（帧数/尺寸/NV12）；HEVC NVENC 编码→软解验证（试探未过则跳且 reason 留痕 trial/create-fail 两形；0.1.2 起 hevc_cuvid 试探位把过，P600 四试探全 ok 实证）；denied-SW 仍走 NVENC；pts 严格递增 | 无 NVENC 机器/构建自动 SKIP；混合机（VAAPI+NVIDIA）VAAPI 优先断言 |
-| nvenc_crossval（会话 19：NVDEC 10-bit） | **P600 真机 10-bit 门禁**：直调 cuvid vs 直调软解逐像素——`Hevc10DecodePixelExact`（x265 Main10 10 帧 vs de265）与 `Vp9Profile2DecodePixelExact`（libvpx P2 10 帧 vs vpx-vp9），期望 `UCODEC_FMT_P010`（驱动 P016 高位对齐面）+ pts 一致；语料 `bframes=0`（cuvid 显示回调按显示序、时间戳按解码序标注，软解参考同形，见 §5.15）；`OutOfContractChromaIsUnsupported`（x265 4:2:2-10 直调语料 → 公共 API 硬件会话首包 `UNSUPPORTED` 且 0 帧；构建无 4:2:2 时诚实 SKIP） | 无 NVENC/NVDEC 构建或驱动无 10-bit 会话诚实 SKIP；DMABUF 输出仍不支持（E1 follow-up） |
-
-## 3. E2E（tests/e2e/*.sh，ctest 注册）
-
-| 项 | 步骤 | 验收 | 状态 |
-|---|---|---|---|
-| E2E-1 编码闭环 RAM | encode_harness 60 帧 640x360 → MP4（双 ctest 变体：`e2e_encode_ram` 跑默认低延迟形状、`e2e_encode_ram_no_low_latency` 传 `--no-low-latency`——S9 修复前脚本硬编码该参使两变体同形） | ffprobe: h264/640/360；`-count_frames` 帧数=60；文件非零 | ✅ |
-| E2E-2 编码 DMA-BUF | encode_harness --dmabuf 两遍回环：RAM 编码 → dmabuf 解码导出 → encode_dmabuf 二遍编码 | 机器自适应三形皆 PASS：VAAPI+VCE "ok"（二遍流 ffprobe h264/640/360）；VAAPI 无 VCE "unsupported"（24 帧全拒、零包，r600 实测）；无 VAAPI "not-run"（与 probe 一致）；partial/混装恒 FAIL | ✅ S4（r600 全拒 + 本机 not-run）→ **VCE "ok" 形状 2026-11-20 在 iHD 上真机闭环**（uzero 机核显启用，24 帧全吃零拒绝 + `--dmabuf-in` "ok" 90 帧同证） |
-| E2E-3 解码闭环 RAM | player_harness 解复用 → 解码 → 计数/格式/PTS | 帧数=48、640x360、yuv420p、pts 单调 | ✅ |
-| E2E-4 解码 DMABUF+EGL | player_harness --dmabuf --egl：24 帧 640x360 | path=vaapi、frames=24、fourcc=nv12、fd_valid、pts 单调、EGL 导入采样非黑（无 GL 上下文的机器 EGL leg 跳过不算失败） | ✅ S3（r600 真机 24/24 + egl:ok） |
-| E2E-5 回退安全 | E2E_FORCE_NO_HW=1 跑 1/3 | 自动 SW、path=="sw"、输出可解码 | ✅ |
-| E2E-6 录屏场景 | 连续 1080p 编码 MP4：h264 300 帧 + hevc 150 帧（--no-low-latency 录制向参数） | 非零、可播（ffmpeg 解码 null）、codec/尺寸、帧数精确、时长 = 帧数/fps ±0.25s | ✅ S5（双机 SW 路径通过；VAAPI/NVENC 机自动走硬路径）；S7 起 --no-low-latency 带 B 帧（SW 录屏 `has_b_frames=2` 实证、dts mux 门禁原样通过） |
-| soak_encode（E2E-7 编码侧前置） | 两相：continuous（--secs 实时配速 1080p 单会话）+ churn（--churn-secs 进程内 create→encode→flush→destroy 循环）；/proc 采样 fd/VmRSS | fd +4 / RSS +48MiB 窗间漂移（中段基线）；相退出码 0；连续相输出可播且帧数 = 秒×fps 精确 | ✅ S5（ctest 60s/相 + 双机 ≥10min 取证；首版曾以"首段基线"误报 SW x264 暖机 +800MB，窗口语义修正见 DESIGN §3.8） |
-| E2E-7 功能（e2e_ra） | ra_harness 闭环四腿：h264 1080p 5% 丢包+延迟抖动 600 帧；hevc 240 帧干净+延迟；控制端 --dmabuf --egl（机器自适应）；被控端 --dmabuf-in（E2E-2 结构延伸，三形） | 每腿 harness 自断言 + 脚本交叉：丢包注入器必须咬到（≥3 丢）、解码 ≥90%、净尾窗帧数精确/单调/末帧命中、luma 非零、dmabuf fd 活、EGL 非黑 | ✅ S6（本机 not-run 形状真跑） |
-| E2E-7 长稳 ≥10min（soak_ra） | 两相：continuous（--secs 实时配速 RA 闭环，单编码+单解码会话保活，0.1% 丢包+50ms 延迟）+ churn（--churn-secs 完整 RA 轮 create→12 帧→flush→destroy，两端+dmabuf/EGL 生命周期）；双门禁：ra_harness 进程内 /proc/self 采样断言（S5 窗口语义同阈值）+ 脚本外部 /proc 采样同窗同阈 | 两门禁任一 FAIL 即 FAIL；取证跑 UCODEC_RA_SECS=600（≥10min/相，双机已证）；取证必须独占 CPU（NVDEC init 竞争见 DESIGN §3.9） | ✅ S6（本机 24/24 + 10min×2 取证；AMD 机 dmabuf+EGL 全链路取证） |
-| dev 包闭环（e2e_dev_config，S7） | staged `cmake --install` → 消费者项目 `find_package(ucodec REQUIRED)` → 链 `ucodec::ucodec` + `ucodec::ucodec-egl` → 运行（仅装好的头文件 + .so，无源码树）；ASan 树消费者同步带 sanitizer（否则 .so 装载序报错） | config 三件套在位、双导入目标存在、头文件/符号链接/运行全通；config 无 find_dependency（依赖由 .so NEEDED 承载，DESIGN §3.10） | ✅ S7（本机默认/NVENC 树通过；ASan 树随三构建回归） |
-
-## 4. 硬件矩阵
-
-| 机器 | VAAPI | 覆盖 | 状态 |
-|---|---|---|---|
-| 本开发机 (NVIDIA Quadro P600) | 无（va_openDriver -1） | SW 全路径、E2E-5、三态回退；NVENC 构建下 NVENC/NVDEC 全路径（试编解、往返、HEVC、denied-SW、pts 序、E2E 正向 1080p@94.7FPS）；S3：EGL GBM NV12 真导入、DMABUF 链尽语义、NVDEC dmabuf 拒绝留痕；S4：encode_dmabuf 拒绝形状 + E2E-2 not-run 形状；S5：E2E-6 双 codec 1080p SW、soak 60s×2 + NVENC 树 10min×2（连续 18000 帧配速保持 fd 46→46；churn 1953 轮零错误）；**S6：ra_harness RA 闭环全模式 + e2e_ra 四腿（5% 丢包 540+/600 解码、净尾窗精确、dmabuf/dmabuf-in not-run 形状）+ soak_ra 60s×2 双门禁；10min×2 取证双树全过：默认树连续 18000 帧 wall=600.0s 配速精确、17984 解码、fd 14→14、RSS +1.3MB 窗间、churn 5104 轮完整 RA 零错误；NVENC 树连续 NVENC→NVDEC 18000 帧 600.0s、fd 67→67、RSS 平、churn 1595 轮 latch 65%（报告项，桌面抖动敏感、方差 0.1~65%）真错误 0、fd 67→64、RSS 反降——锁死轮零泄漏坐实；NVDEC init 竞争与 monitor 竞态两案定性见 §3.9**；默认/ASan 终版 24/24；NVENC+Werror 健康窗 24/24×2 + 终版 e2e_ra/soak_ra 10min×2 PASS，**当日 ~万次 cuvid 会话后机器驱动态劣化：e2e_ra 稳定红（leg3 锁死零解码）+ soak churn 红（cuvid 失败打开路径 +260KB/轮上游泄漏被进程内 monitor 抓获）——重启预期复位，下会话验证** → **S7 重启复位坐实**（e2e_ra 11.1s / soak_ra 124.4s 双绿 + churn 探针 98 轮 1176 帧全解 latch=0/errors=0、fd 67→64、RSS 反降——与 S6 健康窗签名逐位一致，劣化窗 latch 65% → 0% 复位）；perf 156.1FPS；cpack 3 deb 不变；**S7：B 帧 dts/key 回调 + 密度回退 + find_package 闭环（NVDEC 路径密度切换随 NVENC 树全绿、e2e_dev_config 三树通过、`+nvenc` deb 出包）** | ✅ S1-S7 本机验证 |
-| AMD 机 uzero-PC（Radeon HD 6450/CAICOS，Mesa r600 24.3） | 有（va 1.22） | VAAPI 正向：vaInitialize、h264 UVD 硬解；编码缺失回退（无 VCE → SW 带原因）；HEVC 试解正确报不支持；连续错误在线切换 PASSED；S3：**DMABUF 导出真跑**（E2E-4 24/24）+ **EGL 导入闭环**；S4：**DMABUF 导入真跑**（逐字节回路）+ E2E-2 全拒形状；S5：E2E-6 双 codec SW、soak 60s×2 + 10min×2（fd 4→4；churn 1701 轮零错误）；**S6：ra_harness 控制端 dmabuf+EGL 全链路真跑 + e2e_ra 四腿（leg3 dmabuf ok + EGL 采样非黑、leg4 dmabuf-in unsupported 90/90 全拒）+ soak_ra 60s×2 与 10min×2 双门禁全 PASS（终版）：连续相 17984 解码 wall=600.0、fd 13→12、RSS 133372→133380kB 平、egl_import_failures=0（[331,841] 定案为合成内容亚黑像素非驱动问题）；churn 1036 轮 **12432 帧全解零错误**（VAAPI init 同步无 cuvid 式竞争）、VA 上下文+EGLImage 生命周期 fd/RSS 全平、egl_black_samples 128/414 → **S9 同机同 GPU 复现关账**（churn 黑非内容：轮内 fill 0..11 采样 luma 恒 197/203 数学排除；重启后复现率 1.5%（600s 7/458）vs 当日 31%，当驱动态渲染伪影、库面无涉；连续相 [331,841] 内容亚黑逐点复现，基值实为 192）**；默认（终版）/ASan 构建 ctest 24/24 双绿；**S7：B 帧/EGL 全链路下 e2e_ra 四腿 + soak_ra 60s×2 复绿；**密度回退真机切换 PASSED**（r600 对内嵌码流 UVD 静默丢帧的形状 24 错+8 好恰踩中"OK 时刻越线"评估缺口——统一每结果评估后 VAAPI→SW 切换、reason "error-density>=24/32" 留痕）；终版 25/25 | ✅ S2-S7 远程验证（2026-11-19，S7 树 ~/ucodec-s7/） |
-| Intel 核显（iHD，uzero 机核显 BIOS 启用，Comet Lake UHD 630 + i7-10700） | 有（va 1.22 / iHD 24.2.2；**i965 2.4.1 在此代 vaInitialize 直接失败**——单驱动形态） | **VCE 正向全链路首次真机（2026-11-20，S1 累积债闭环）**：probe 双 codec 编解码位全 1（va_driver="Intel iHD driver for Intel(R) Gen Graphics - 24.2.2 ()"——截断形态确认）；**E2E-2 "ok"**（24 帧手造映射帧 VCE 全吃零拒绝）+ **ra_harness --dmabuf-in "ok"**（90 帧导出→喂入→VCE 零拷贝 RA 闭环首次真机）；E2E-6 VCE 1080p 录屏（h264+hevc，bf=0 修订后）+ soak_encode 60s×2（连续+churn fd/RSS 门禁）全绿；dmabuf 双单测真跑（NV12/2 平面公共形态）；**iHD VCE B 帧实证修订**：bf=3 open 照收、运行期首个 B 帧编码失败（h264/hevc 同形、~第 4 帧）——创建期回退链覆盖不到的第三种失败形态 → VAAPI 双 codec bf=0（DESIGN §3.10 修订）；**解码 dmabuf 导出长跑**：1797 帧导出 fd 13→13、RSS 平、monitor ok（soak_ra 相 1）；**拓扑边界**：显示 GPU（r600 Caicos）≠ VAAPI GPU（iHD）时 r600 老驱动 EGL 跨设备导入 1797/1797 全拒——双卡机结构性，单卡 Intel 部署（核显即显示）不适用；**多节点语义确认**：probe first-wins 默认仍选 renderD128（r600），Intel 节点经 UCODEC_RENDER_NODE 选入——能力感知节点选择记为评估债 | ⚠️ 默认 r600 节点 25/25 不受影响；**Intel 节点 22/25**（3 项红均为跨设备 EGL 拓扑：E2E-4/e2e_ra leg3/soak_ra 的 EGL 采样门禁）——VCE 编码侧与 dmabuf 导出侧全绿 ✅（2026-11-20） |
-| NVIDIA + NVENC/NVDEC | 可选 | S2 路径；S3 dmabuf 拒绝路径（NVENC 构建） | ✅ 同本开发机（P600） |
-
-> 注：连续错误在线切换（VAAPI→SW）的状态机由
-> `UCODEC_INJECT_DECODE_ERRORS` 驱动验证；S2 已在 AMD VAAPI 机上
-> 实测真切换通过；S7 密度触发器（24/32 窗）在同一机器族实测
-> （VAAPI/NVDEC 双路径，DESIGN §3.10）。AMD CAICOS 机的 va_driver 字段被 64 字节截断
-> （Mesa vendor string 很长，如 "Mesa Gallium driver 24.3.0-1deepin10
-> for AMD CAICOS (DRM 2.50.0"）——显示性问题，不改变能力位。
-
-## 5. 边界安全专项（S3 起加强）
-
-- ASan 门禁（`-DUCODEC_ENABLE_ASAN=ON` Debug 构建，ctest 全绿为准）：
-  DMA-BUF fd 生命周期、EGLImage/texture 释放、probe 的 libva 上下文
-  （S3 抓到并修复失败路径 880B/节点泄漏）。第三方 teardown 泄漏
-  （x265/libdbus/Mesa VA 驱动）由 `tests/lsan-suppressions.txt` 精确
-  压制，ucodec 自身分配零容忍。
-- 下载门禁：RAM 模式统一走直调 VA 下载路径（vaDeriveImage/
-  vaGetImage），DMABUF 回调作用域内置 forbidden 标志——Debug 断言、
-  Release 拒绝（EPERM），杜绝"DMABUF 模式静默下载"。
-- 连续坏包风暴（decoder_ram 已含）达阈值切路径，不崩溃不无限重试。
-
-### 软件参考确定性（libde265 1.0.16）
-
-libde265 在部分 B 帧的时域 MVP 路径读取未初始化堆。新进程里这些
-字节是零页，输出正确；同一进程若已创建过 VAAPI 会话，libva/iHD
-释放的堆块被 libde265 复用后，个别**非参考 B 帧**的重建会漂移
-（实测 E5b 320x240 语料 40 帧中 3 帧，逐像素差值 19-27；直调 VAAPI
-解码与 FFmpeg 原生解码一致，不受影响）。这是库外缺陷，公开 API
-无法定位或修补其内部 MV 元数据。
-
-测试对策（`tests/unit/crossval_util.h` 的 `HeapFillScope`）：软件参考
-解码期间调用 `mallopt(M_PERTURB, 255)`，让 libde265 的新分配清零，
-复现"新进程"的确定输出；解码结束恢复原值。仅测试进程、仅参考腿，
-不改变被测直调引擎，也不在库运行时改全局 allocator。生产侧的
-已知限制记录于 API.md 解码器章节。
-
-## 6. 打包验证
+| `build-all` | `UCODEC_WERROR=ON`，NVENC=OFF | 默认门禁；软件全路径 + VAAPI 已有硬件时 |
+| `build-nv` | `UCODEC_WERROR=ON`，`UCODEC_ENABLE_NVENC=ON` | NVENC/NVDEC 门禁（P600） |
+| `build-asan` | `UCODEC_ENABLE_ASAN=ON`，Debug | 内存/句柄/fd 生命周期 |
+| `build-nogpl`（待落地） | `UCODEC_ENABLE_GPL=OFF` | GPL-free 产物（TD-17） |
 
 ```bash
-cd build && cpack
-dpkg-deb -c libucodec0_*.deb     # libucodec.so.0.3.2 + so.0
-                                  # + libucodec-egl.so.0.3.2 + so.0
-                                  # + ucodec-probe
-dpkg-deb -c libucodec-dev_*.deb  # ucodec.h + ucodec_egl.h + 两个 so 链接
-                                  # + lib/cmake/ucodec/ 三件套（S7）
-dpkg -i libucodec0_*.deb libucodec-dev_*.deb  # 需 root
+cmake -B build-all -DUCODEC_WERROR=ON
+cmake --build build-all -j
+ctest --test-dir build-all --output-on-failure
+
+cmake -B build-nv -DUCODEC_WERROR=ON -DUCODEC_ENABLE_NVENC=ON
+cmake --build build-nv -j
+ctest --test-dir build-nv --output-on-failure   # GPU/soak 串行
+
+cmake -B build-asan -DUCODEC_ENABLE_ASAN=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-asan -j
+ctest --test-dir build-asan --output-on-failure
 ```
 
-无 root 环境等价验证（S1 会话采用）：`dpkg-deb -x` 抽取两包 → 编译
-纯 C 程序链接 `-lucodec` → 运行 probe + encoder create 回退 → 运行
-抽取出的 `ucodec-probe`。S7 起改用更强的 `e2e_dev_config` ctest：
-staged install + `find_package(ucodec)` 消费者全闭环（含 ASan 树）。
+## 3. 测试分层
 
-NVENC 构建出包：`cd build-nvenc && cpack`——依赖同默认构建
-（nvenc/cuvid 直调引擎运行时 dlopen 驱动库，无额外 NEEDED）。S7 起版本
-带 `+nvenc` 后缀（如 `0.3.2+nvenc`）：默认与 NVENC 两套 deb 可同目录
-共存不混淆，dpkg 升级序 `0.3.1 < 0.3.2+nvenc`（DESIGN §3.10）。
+| 层 | 目的 | 示例 |
+|---|---|---|
+| 单元 | 公共 API 语义、配置校验、句柄安全 | `probe`、`api_boundary`、`format_map` |
+| 主机层 | 解析/DPB/参数缓冲，无 GPU | `va_h264_host`、`va_hevc_host`、`va_vp9_host` |
+| 交叉验证 | 直调引擎 vs 软件参考，逐像素/PTS | `va_direct_crossval`、`nvenc_crossval` |
+| E2E | 公共 API 闭环、dmabuf/EGL、录屏/RA | `e2e_*` |
+| 长稳 | fd/RSS 漂移、会话 churn | `soak_encode`、`soak_ra` |
+| 性能 | 1080p 编码吞吐 | `perf_encode_1080p` |
+| 打包/ABI | CPack/deb、find_package、NEEDED | `e2e_dev_config` + 手工检查 |
+| 安全（待补） | 解析器 fuzz、恶意流 | TD-19 |
 
-`ldd libucodec.so` 必须只出现 libva/libdrm 与直调编解码库
-（libx264/libx265/libvpx/libdav1d/libde265/libopenh264/libSvtAv1Enc），
-不得出现 EGL/GLESv2 或任何 `libavcodec/libavformat/libavutil`；
-`ldd libucodec-egl.so` 才出现 EGL/GLESv2。
+## 4. 当前 ctest 清单（32 项）
+
+> 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 31 项）。
+> 注意两种不同的“跳过”形状：
+>
+> - **CTest SKIP**：仅 `e2e_decode_dmabuf_egl`（`SKIP_RETURN_CODE=77`），
+>   ctest 汇总显示 Skipped；
+> - **gtest 自跳过**：unit 测试用 `GTEST_SKIP()` 退出 0，ctest 仍报
+>   Passed，只能从 `--output-on-failure` 日志看到原因。
+>
+> 所以“ctest 全绿”不等于硬件腿都跑过；预期有硬件的取证跑必须核对日志里
+> 的 SKIP 行，或直接设 `UCODEC_REQUIRE_HW`（见 §4.1）让缺失硬件变红。
+
+### 4.1 GPU 串行与硬件门禁
+
+**GPU/soak 串行（ctest 资源锁）**：所有可能打开设备会话的测试——`probe`、
+`decoder_ram`、`nvenc_roundtrip`、`dmabuf_output`、`fallback_*`、
+`va_direct_crossval`、`nvenc_crossval`、`perf_encode_1080p`、`egl_import`，
+以及全部编码/解码类 `e2e_*` 与 `soak_encode`/`soak_ra`——都带
+`RESOURCE_LOCK "gpu"`。`ctest -jN` 因此不会同时驱动两个硬件会话（NVDEC
+并发 latch 是已定性的测试环境伪影，见 TD-16）。**串行仍红即真实失败**，
+不得记成“环境问题”。
+
+**`UCODEC_REQUIRE_HW`（硬件必须在位）**：默认不设 = 无硬件时诚实 SKIP。
+CI/取证跑用值声明该 runner 应有的硬件：
+
+| 值 | 语义 |
+|---|---|
+| `1` / `all` | 所有硬件族必须在位 |
+| `va` | VAAPI 必须在位（dmabuf 输出腿同样要求） |
+| `nv` | NVENC/NVDEC 必须在位 |
+| `egl`（别名 `dmabuf`） | EGL/GBM 显示与 dma-buf import 必须在位 |
+| 逗号列表（如 `va,egl`） | 列出的族必须在位 |
+
+命中的缺失硬件从 SKIP 变为 **FAIL**（gtest 腿经 `UC_SKIP_NO_HW` 宏；
+`e2e_decode_dmabuf_egl` 在脚本内检查）。示例：
+
+```bash
+# Intel 节点：VAAPI 与 EGL 必须真跑，NV 腿允许诚实 SKIP
+UCODEC_REQUIRE_HW=va,egl ctest --test-dir build --output-on-failure
+# P600：NVENC/NVDEC 必须真跑
+UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
+# 研发机：不设变量，无硬件形态保持诚实 SKIP
+```
+
+"引擎/语料不可用（构建或外部语料缺失）"类 SKIP 不归硬件门禁管；它们是
+构建矩阵问题，应在 CI 构建阶段解决。
+
+| # | 名称 | 层 | 硬件要求 | 期望 |
+|---|---|---|---|---|
+| 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
+| 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态 |
+| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key |
+| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝 |
+| 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；无硬件 SKIP |
+| 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期 |
+| 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
+| 8 | `format_map` | unit | 无 | plane_count/格式映射 |
+| 9-12 | `fallback_hw_ok/no_hw/hw_fail/dmabuf_no_hw` | unit | 视形态 | 三态回退/禁止回退/DMABUF 无 SW |
+| 13 | `va_h264_host` | host | 无 | SPS/PPS/DPB/切片解析 + 语料 |
+| 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
+| 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料 |
+| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf |
+| 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS |
+| 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
+| 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
+| 20 | `e2e_encode_ram` | e2e | 无 | 编码→容器→可播；帧数精确 |
+| 21 | `e2e_encode_ram_no_low_latency` | e2e | 无 | 录屏 B 帧形态 |
+| 22 | `e2e_decode_ram` | e2e | 无 | 解复用→解码→帧数/PTS |
+| 23 | `e2e_fallback_no_hw_encode` | e2e | 无（强制） | 无硬件回退 SW |
+| 24 | `e2e_fallback_no_hw_decode` | e2e | 无（强制） | 无硬件回退 SW |
+| 25 | `e2e_decode_dmabuf_egl` | e2e | VAAPI+EGL | 24 帧 dmabuf+EGL；无硬件 SKIP |
+| 26 | `e2e_encode_dmabuf` | e2e | 视机器 | ok/unsupported/not-run 三诚形状 |
+| 27 | `e2e_record_1080p` | e2e | 无 | 1080p h264/hevc 录制；帧数/时长 |
+| 28 | `soak_encode` | soak | 无 | 2×60s 连续/churn；fd/RSS 门禁 |
+| 29 | `soak_encode_av1` | soak | 无 | AV1 640x360 连续相 30s；fd/RSS 门禁（churn 相略，见下） |
+| 30 | `e2e_ra` | e2e | 无 | RA 闭环丢包/延迟/EGL 四腿 |
+| 31 | `soak_ra` | soak | 无（GPU 机更强） | 2×60s RA 闭环；双门禁 |
+| 32 | `e2e_dev_config` | e2e | 无 | staged install + find_package 消费者 |
+
+`encoder_ram` 内含 `Av1InputRetentionBounded`（SVT-AV1 输入保留回归门禁）：600 帧
+warmup 后 1800 帧窗口 RSS 增长必须 ≤16 MiB；ASan 构建跳过断言（quarantine
+保留已释放缓冲），只保留编码/生命周期检查。`soak_encode_av1` 只跑连续相：
+libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释放的池，churn
+相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
+逐帧/逐提交保留由上面的单会话门禁精确覆盖。
+
+**当前基线（2026-11-24 审查实测）**
+
+- `build-all`：32/32 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
+  （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
+  等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
+  未编入时 `nvenc_*` 同样自跳过。
+- `build-nv` 串行：32/32；`-j2` 时 `soak_ra` 可复现失败
+  （`delivered=1797, decoded=0, decode_errors=1`，串行通过）——
+  GPU/soak 测试已带 `RESOURCE_LOCK "gpu"`（§4.1），无输出看门狗见 TD-16。
+- ASan：本次审查未重跑，不引用旧计数；任何修复后必须重跑并记录当前结果。
+
+## 5. 边界验证清单（必须覆盖）
+
+> “现状”列：✅ 已有测试；⚠️ 部分覆盖；❌ 尚无覆盖（对应 TECH-DEBT 的 TD 行）。
+
+### 5.1 API 参数与句柄
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| NULL 参数、NULL 回调、NULL 帧 | ✅ | 返回 `INVALID_ARG`，不崩 |
+| 非法/已 destroy/垃圾 handle | ✅ | `INVALID_ARG`；double destroy 幂等 |
+| 非法 codec/别名大小写 | ✅ | 规范名/标准 tag 接受，未知拒绝 |
+| 非法 `packet_format` | ✅ | `INVALID_ARG` |
+| 非法 `output` 枚举（非 RAM/DMABUF） | ❌ | 必须 `INVALID_ARG`（TD-23） |
+| width/height/fps/bitrate 边界 | ✅ | 0/负/超限拒绝 |
+| P010/YUV420P10 到 8-bit 编码器 | ✅ | `INVALID_ARG`，不静默截断 |
+| 解码尺寸上限（恶意超大 SPS） | ❌ | 产品级上限 + `UNSUPPORTED`（TD-23） |
+
+### 5.2 帧、包与格式
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| NULL data / size≤0 | ✅ | `INVALID_ARG` |
+| 截断包/垃圾包/坏 NAL | ✅ | 计数/报错/回退，不崩 |
+| 一个 AU 拆多包、多个 AU 一包 | ⚠️ | 明确契约并测试 |
+| LP 会话缺 extradata / 畸形 avcC/hvcC | ✅ | create/转换期明确错误 |
+| VP9 超帧/多帧包 PTS | ❌ | 固定规则并测试（TD-14） |
+| 平面数/stride/linesize 越界 | ⚠️ | 校验并拒绝 |
+| NV12/NV16/P010/YUV420P10 布局 | ✅ | plane_count/字节布局正确 |
+| 奇数尺寸/偶数要求 | ⚠️ | 各引擎明确接受/拒绝 |
+
+### 5.3 码流与解析
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| H.264 SPS/PPS 截断/越界/场编码 | ✅ | 拒绝或明确 UNSUPPORTED |
+| HEVC VPS/SPS/PPS 扩展/多层/截断 | ✅ | 契约分账；不静默错读 |
+| VP9 未压缩头/坏 ref/坏超帧索引 | ✅ | 拒绝/回退 |
+| 参数集重发/乱序/缺失 | ⚠️ | 逐 NAL 错误、可恢复 |
+| 恶意超大 dimension/CTU/DPB | ❌ | 上限 + 资源保护 |
+| fuzz 随机/变异输入 | ❌ | libFuzzer 目标（TD-19） |
+
+### 5.4 回退与错误
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| 无硬件/强制无硬件/硬件损坏 | ✅ | SW/NO_DEVICE/HW_FAILED 三态 |
+| 禁止 SW 回退 | ✅ | 只封 SW，不封 hw→hw |
+| DMABUF 输出无 SW 跳 | ✅ | HW_FAILED/NO_DEVICE |
+| 连续错误/错误密度回退 | ✅ | 切换 reason/路径可见 |
+| 硬件首包 `UNSUPPORTED` | ⚠️ | 链继续到下一引擎（TD-21） |
+| “OK + 连续 0 帧”静默会话 | ❌ | 看门狗回退/报错（TD-16） |
+| 编码器运行期硬件失败 | ❌ | SW 重建/明确 HW_FAILED（TD-12） |
+| 错误注入不误伤坏输入 | ✅ | 转换期 `INVALID_ARG` 不进健康计数 |
+
+### 5.5 资源与生命周期
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| 回调后帧/包指针失效 | ✅ | 契约明确，测试不越界 |
+| DMABUF fd 回调后失效/不可 close | ✅ | fd 计数不漂移 |
+| 多会话/重复 create-destroy | ✅ | fd/RSS 不漂移 |
+| 长稳 10min+ 连续/churn | ✅ | fd/RSS 门限 |
+| 并发多会话/多线程同 handle | ❌ | 明确“同 handle 不并发”并测试 |
+| 线程泄漏/驱动映射泄漏 | ⚠️ | soak + ASan/LSan |
+
+### 5.6 硬件与驱动差异
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| 无 /dev/dri、权限不足 | ✅ | probe 位 0，不崩 |
+| 多 VAAPI 节点 first-wins | ⚠️ | 能力感知/每会话节点（TD-22） |
+| r600 双 layer / iHD 单 layer | ✅ | 展平正确 |
+| P010 R16+GR1616 / 单层 P010 | ✅ | 两种导出都识别 |
+| 驱动缺 profile（Main10/P2/AV1） | ⚠️ | 链继续（TD-21） |
+| NVDEC 并发 latch | ⚠️ | 串行门禁 + 看门狗 |
+| 跨设备 EGL（显示 GPU≠解码 GPU） | ⚠️ | 诚实 SKIP/明确失败 |
+
+### 5.7 编码行为
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| 首包关键帧、key 标志 | ✅ | 与 NAL 级一致 |
+| 低延迟 dts==pts | ✅ | 恒等式 |
+| 录屏 B 帧 dts/pts/key | ✅ | 解码回环无损 |
+| 码率影响输出体积 | ✅ | 窗口级断言 |
+| 关键帧请求 | ❌ | 全引擎（TD-11） |
+| 动态码率/RC 重配 | ❌ | 全引擎（TD-11） |
+| 10-bit 输入/输出 | ❌ | x265/SVT 先行（TD-10） |
+| 奇数尺寸/最小尺寸 | ⚠️ | 各引擎明确拒绝 |
+
+### 5.8 打包与 ABI
+
+| 用例 | 现状 | 目标 |
+|---|---|---|
+| CPack 默认/NVENC 出包 | ✅ | 包名/内容/Depends 正确 |
+| `find_package(ucodec)` 消费者 | ✅ | 双导入目标运行 |
+| `readelf` 无 libav/EGL 边界 | ✅ | 核心库无 EGL、无 libav |
+| pkg-config 消费者 | ❌ | 安装 `.pc`（TD-18） |
+| 导出符号只含公共 C API | ❌ | 隐藏内部 C++ 符号（TD-18） |
+| debian/autopkgtest | ❌ | 打包时跑 smoke（TD-24） |
+
+## 6. 硬件矩阵（当前 fleet）
+
+| 机器 | 能力 | 覆盖 | 注意 |
+|---|---|---|---|
+| 本机 P600 | NVENC/NVDEC，无 VAAPI | NVENC/NVDEC 回退/交叉验证/soak；SW 全路径 | 天然无 VAAPI；GPU/soak 串行 |
+| Intel iHD CML UHD630 | VAAPI 编解码，VP9/HEVC 10-bit 解码 | VA 直调、10-bit、dmabuf/EGL、VCE 编码 | 跨设备 EGL 需 `EGL_PLATFORM_DEVICE_EXT` |
+| AMD r600 CAICOS | VAAPI h264 解码；无 VCE/HEVC | VA 解码、dmabuf 导出/导入、SW 回退 | 无 10-bit/HEVC/VP9 硬解；EGL 跨设备限制 |
+
+远程节点使用前先确认 `vainfo`/`nvidia-smi` 与驱动版本，并记录到会话
+HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。
+
+## 7. 运行规则
+
+1. **GPU/soak 可用 `-jN`（资源锁保证串行）**：设备类测试共享
+   `RESOURCE_LOCK "gpu"`，并行只并行纯软件测试；串行复跑仍是失败定案
+   的唯一依据。
+2. **预期硬件必须严格**：CI/取证跑按 §4.1 设置 `UCODEC_REQUIRE_HW`
+   （`va`/`nv`/`egl` 或其列表），硬件腿 SKIP 视为失败。
+3. **环境覆盖**：`UCODEC_RENDER_NODE`、`LIBVA_DRIVER_NAME=iHD`、
+   `UCODEC_FORCE_NO_HW`、`UCODEC_FORCE_HW_FAIL`、`UCODEC_INJECT_*`、
+   `UCODEC_LOG` 按测试需要设置；不要用环境变量掩盖真实失败。
+4. **长稳**：ctest 默认 60s/相；取证跑用 `UCODEC_SOAK_SECS=600` /
+   `UCODEC_RA_SECS=600`，≥10min/相，独占 CPU。
+5. **结果记录**：每个会话记录构建形态、命令、测试数、SKIP 原因、硬件
+   节点、commit。当前节不写历史计数。
+
+## 8. 证据与会话记录
+
+每个会话在 `HANDOFF-ucodec.md` 顶部新增一节，至少包含：
+
+```text
+构建形态: build-all / build-nv / build-asan / build-nogpl
+命令:     <exact commands>
+结果:     x/32 + SKIP 列表 + 真机节点
+新增/修改测试: <names>
+未覆盖边界: <list + 目标 TD>
+下会话入口: <first command>
+```
+
+**禁止**：把“旧版本 31/31”或“上次机器通过”当本次证据；每会话重跑目标
+门禁并记录。
+
+## 9. 发布前门禁（当前）
+
+- [ ] `build-all` Werror 全量 ctest 通过（硬件 SKIP 有原因）。
+- [ ] `build-nv` 串行全量通过；GPU/soak 无假绿。
+- [ ] `build-asan` 全量通过（或目标子集 + 说明）。
+- [ ] `e2e_dev_config` 通过；`readelf -d` 核心库无 libav/EGL。
+- [ ] CPack 默认/NVENC 双包内容/Depends 正确。
+- [ ] 目标 TD 的边界测试通过；新增失败测试先红后绿。
+- [ ] 文档（API/DESIGN/DESIGN-ENGINES/TECH-DEBT/README）与代码一致。
+- [ ] 版本号/发布批次由用户拍板；不自动 bump。
+
+## 10. 历史
+
+旧测试矩阵、旧版本计数、旧硬件结果已归档到
+[docs/archive/TESTING-2026-11-24.md](archive/TESTING-2026-11-24.md)，
+仅用于追溯，不作为当前门禁。
