@@ -6,10 +6,21 @@
 #include "test_util.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define UCODEC_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define UCODEC_TEST_ASAN 1
+#endif
+#endif
 
 using namespace ucodec_test;
 
@@ -40,6 +51,27 @@ int encode_n(ucodec_encoder* e, ucodec_test::YuvFrame* yuv, int n,
         if (st != UCODEC_OK) return st;
     }
     return ucodec_encoder_flush(e, PacketSink::cb, sink);
+}
+
+/* Packet bytes only - no per-packet copies, so the RSS reading is not
+ * polluted by the test's own retention. */
+void count_bytes(const uint8_t*, int size, int64_t, int64_t, int, void* user) {
+    *static_cast<long long*>(user) += size;
+}
+
+long rss_kb() {
+    FILE* f = std::fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    long kb = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "VmRSS:", 6) == 0) {
+            std::sscanf(line + 6, "%ld", &kb);
+            break;
+        }
+    }
+    std::fclose(f);
+    return kb;
 }
 
 } // namespace
@@ -176,6 +208,54 @@ TEST(EncoderRam, Av1RoundTrip) {
     /* SVT-AV1 low-latency preset 10: fast enough for a unit-test budget
      * at 320x240. */
     ModernSwRoundTrip("av1", 6);
+}
+
+TEST(EncoderRam, Av1InputRetentionBounded) {
+    /* SVT-AV1 input-retention gate: svt_av1_enc_send_picture() copies the planes into the
+     * library's own buffers before returning (SVT-AV1 1.7
+     * EbEncHandle.c: copy_input_buffer), so the engine must not retain
+     * submitted frames. The pre-fix engine kept one 320x240 frame
+     * (~115 kB) per submit until flush: +207 MB over the 1800-frame
+     * window below. The window starts after a 600-frame warmup so
+     * libSVT's fixed pools and rate-control tables are already
+     * resident; the fixed engine measured +16 kB over the window. */
+    constexpr int kWidth = 320, kHeight = 240;
+    constexpr int kWarmup = 600, kChecked = 1800; /* 60 s at 30 fps */
+    constexpr long kToleranceKb = 16 * 1024;      /* 16 MiB */
+
+    ucodec_encoder* e = make_enc("av1", kWidth, kHeight, 8000000);
+    if (!e) GTEST_SKIP() << "av1 SW encoder not in build";
+
+    YuvFrame yuv;
+    yuv.alloc(kWidth, kHeight);
+    long long bytes = 0;
+    for (int i = 0; i < kWarmup; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, count_bytes, &bytes));
+    }
+    const long rss_warm = rss_kb();
+    ASSERT_GE(rss_warm, 0) << "cannot read /proc/self/status";
+    for (int i = kWarmup; i < kWarmup + kChecked; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, count_bytes, &bytes));
+    }
+    const long rss_end = rss_kb();
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_flush(e, count_bytes, &bytes));
+    ucodec_encoder_destroy(e);
+
+#if defined(UCODEC_TEST_ASAN)
+    (void)rss_end;
+    (void)kToleranceKb;
+    GTEST_LOG_(INFO) << "RSS gate is release-only (ASan quarantine keeps "
+                        "freed buffers resident)";
+#else
+    EXPECT_GT(bytes, 0) << "encoder produced no packets";
+    EXPECT_LE(rss_end - rss_warm, kToleranceKb)
+        << "SVT-AV1 RSS grew " << (rss_end - rss_warm) << " kB over "
+        << kChecked << " frames - submitted input is being retained?";
+#endif
 }
 
 TEST(EncoderRam, LowLatencyDeliversImmediately) {

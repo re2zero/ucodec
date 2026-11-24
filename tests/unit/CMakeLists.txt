@@ -151,6 +151,21 @@ if(TARGET uc-test-egl)
     set_tests_properties(egl_import PROPERTIES LABELS "unit;dmabuf")
 endif()
 
+# GPU serialization: every test that can open a device session (probe
+# trials, VAAPI/NVDEC legs, dma-buf/EGL imports, encode perf which prefers
+# hardware) takes the same resource lock, so `ctest -jN` never drives two
+# hardware sessions at once. Concurrent NVDEC sessions are a documented
+# latch artifact (TESTING.md "GPU tests must be serial"), not a product
+# bug; a serial failure stays a real failure.
+set(_gpu_unit_tests
+    probe decoder_ram nvenc_roundtrip dmabuf_output
+    fallback_hw_ok fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
+    va_direct_crossval nvenc_crossval perf_encode_1080p)
+set_tests_properties(${_gpu_unit_tests} PROPERTIES RESOURCE_LOCK gpu)
+if(TARGET uc-test-egl)
+    set_tests_properties(egl_import PROPERTIES RESOURCE_LOCK gpu)
+endif()
+
 # x264 single-thread baseline per the S1 gate
 set_tests_properties(perf_encode_1080p PROPERTIES
     ENVIRONMENT "UCODEC_ENC_THREADS=1")

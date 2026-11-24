@@ -16,6 +16,16 @@ trap 'rm -rf "$WORK"' EXIT
 OUT="$WORK/e2e4.ivf"
 
 if ! "$PRB" 2>/dev/null | grep -q '"has_vaapi": 1'; then
+    # UCODEC_REQUIRE_HW ("1"/"all", or a list containing "va") declares the
+    # runner to have the device: a missing VAAPI is then a broken runner,
+    # not an honest skip (TESTING.md "hardware gate").
+    case ",${UCODEC_REQUIRE_HW:-0}," in
+        ,1,*|,all,*|*,va,*)
+            echo "FAIL: UCODEC_REQUIRE_HW requires va but no VAAPI here" \
+                 "(dmabuf decode output is VAAPI-only)"
+            exit 1
+            ;;
+    esac
     echo "SKIP: no VAAPI here (dmabuf decode output is VAAPI-only in S3)"
     exit 77
 fi

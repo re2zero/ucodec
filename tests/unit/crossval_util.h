@@ -298,8 +298,15 @@ inline void dump_streams(const std::vector<Packet>& direct,
 inline void compare_packets(const std::vector<Packet>& direct,
                             const std::vector<Packet>& ff,
                             const char* shape) {
-    if (direct.empty() || ff.empty())
-        GTEST_SKIP() << shape << ": engine(s) unavailable (build/machine)";
+    /* An empty side is a hard failure, never a skip: the software
+     * engines are build dependencies (0.3.0) and the caller already
+     * gated the hardware side, so "no packets" means the leg under
+     * test broke. (The old skip hid a real engine bug behind a green
+     * suite; TESTING.md: "不把 SKIP 当通过".) */
+    ASSERT_FALSE(direct.empty())
+        << shape << ": engine under test produced no packets";
+    ASSERT_FALSE(ff.empty())
+        << shape << ": reference engine produced no packets";
     ASSERT_EQ(direct.size(), ff.size())
         << shape << ": packet count differs (direct=" << direct.size()
         << " ff=" << ff.size() << ")";
@@ -323,8 +330,12 @@ inline void compare_packets(const std::vector<Packet>& direct,
 inline void compare_frames(const std::vector<FrameSink::Frame>& direct,
                            const std::vector<FrameSink::Frame>& ff,
                            const char* shape = "") {
-    if (direct.empty() || ff.empty())
-        GTEST_SKIP() << "engine(s) unavailable (build/machine)";
+    /* Same rule as compare_packets: a missing side is a failure of the
+     * leg, not a skip. */
+    ASSERT_FALSE(direct.empty())
+        << shape << ": engine under test produced no frames";
+    ASSERT_FALSE(ff.empty())
+        << shape << ": reference engine produced no frames";
     ASSERT_EQ(direct.size(), ff.size())
         << shape << " frame count differs (direct=" << direct.size()
         << " ff=" << ff.size() << ")";

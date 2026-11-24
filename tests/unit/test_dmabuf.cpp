@@ -128,7 +128,7 @@ TEST(DmabufOutput, NoHwChainFailsWithHonestCode) {
 }
 
 TEST(DmabufOutput, NvdecRefusalRecorded) {
-    if (!nvdec_available()) GTEST_SKIP() << "no NVDEC on this machine/build";
+    if (!nvdec_available()) UC_SKIP_NO_HW("nv", "no NVDEC on this machine/build");
     if (vaapi_available()) GTEST_SKIP() << "VAAPI answers first; nothing to refuse";
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
@@ -142,7 +142,7 @@ TEST(DmabufOutput, NvdecRefusalRecorded) {
 }
 
 TEST(DmabufOutput, ExportRoundtripOnVaapi) {
-    if (!vaapi_available()) GTEST_SKIP() << "no VAAPI on this machine";
+    if (!vaapi_available()) UC_SKIP_NO_HW("va", "no VAAPI on this machine");
 
     const int fds_session_start = open_fd_count();
     ucodec_dec_config c = dmabuf_cfg("h264");
@@ -195,7 +195,7 @@ TEST(DmabufOutput, ExportRoundtripOnVaapi) {
 }
 
 TEST(DmabufOutput, InjectedErrorsNeverSwitchToSw) {
-    if (!vaapi_available()) GTEST_SKIP() << "no VAAPI on this machine";
+    if (!vaapi_available()) UC_SKIP_NO_HW("va", "no VAAPI on this machine");
     ::setenv("UCODEC_INJECT_DECODE_ERRORS", "3", 1);
 
     ucodec_dec_config c = dmabuf_cfg("h264");

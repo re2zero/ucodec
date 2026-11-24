@@ -163,10 +163,10 @@ TEST(EglImport, InvalidArgsNeverCrash) {
 
 TEST(EglImport, GbmNv12Roundtrip) {
     GlCtx* c = gl();
-    if (!c) GTEST_SKIP() << "no EGL/GLES2 display on this machine";
+    if (!c) UC_SKIP_NO_HW("egl", "no EGL/GLES2 display on this machine");
     GbmBo g;
     if (!g.alloc_nv12(64, 64))
-        GTEST_SKIP() << "GBM cannot allocate NV12 here (driver/headless)";
+        UC_SKIP_NO_HW("egl", "GBM cannot allocate NV12 here (driver/headless)");
 
     const ucodec_dmabuf_frame f = bo_frame(g, 64, 64);
     const int fds_before = open_fd_count();
@@ -459,9 +459,9 @@ TEST(EglImport, DecodedDmabufP010AndNv12OnDecodeGpu) {
         if (std::strcmp(probe.codec_caps[i].codec, "vp9") == 0)
             vp9_dec = probe.codec_caps[i].vaapi_dec == 1;
     }
-    if (!vp9_dec) GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
+    if (!vp9_dec) UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
     const std::string node = probe.render_node;
-    if (node.empty()) GTEST_SKIP() << "probe selected no render node";
+    if (node.empty()) UC_SKIP_NO_HW("va", "probe selected no render node");
 
     const bool forced = ::getenv("UCODEC_RENDER_NODE") != nullptr;
     /* Process-lifetime display/context (same rationale as GlCtx above):
@@ -472,16 +472,17 @@ TEST(EglImport, DecodedDmabufP010AndNv12OnDecodeGpu) {
     if (s_dpy == EGL_NO_DISPLAY) s_dpy = display_for_render_node(node);
     if (s_dpy == EGL_NO_DISPLAY) {
         if (forced)
-            GTEST_SKIP() << "no EGL device for the forced node " << node;
+            UC_SKIP_NO_HW("egl", "no EGL device for the forced node " << node);
         if (GlCtx* c = gl()) s_dpy = c->dpy; /* X display fallback */
     }
     const EGLDisplay dpy = s_dpy;
-    if (dpy == EGL_NO_DISPLAY) GTEST_SKIP() << "no EGL display";
+    if (dpy == EGL_NO_DISPLAY) UC_SKIP_NO_HW("egl", "no EGL display");
     if (!egl_ext(dpy, "EGL_EXT_image_dma_buf_import"))
-        GTEST_SKIP() << "display lacks EGL_EXT_image_dma_buf_import";
+        UC_SKIP_NO_HW("egl", "display lacks EGL_EXT_image_dma_buf_import");
 
     static SampleGl gl_ctx;
-    if (!gl_ctx.init(dpy)) GTEST_SKIP() << "no GLES2 context/FBO for sampling";
+    if (!gl_ctx.init(dpy))
+        UC_SKIP_NO_HW("egl", "no GLES2 context/FBO for sampling");
 
     /* NV12 control: proves the harness (decode -> dmabuf -> EGL) itself. */
     const std::string nv12_path = vp9_gray_ivf(false);
@@ -505,8 +506,8 @@ TEST(EglImport, DecodedDmabufP010AndNv12OnDecodeGpu) {
     const ImportStats p010 =
         decode_and_import(dpy, &gl_ctx, read_all(p010_path));
     if (p010.frames == 0)
-        GTEST_SKIP() << "no 10-bit decode session on this driver "
-                        "(VP9 Profile2)";
+        UC_SKIP_NO_HW("va", "no 10-bit decode session on this driver "
+                            "(VP9 Profile2)");
     EXPECT_EQ(DRM_FORMAT_P010, p010.fourcc);
     EXPECT_EQ(2, p010.planes);
     EXPECT_EQ(0, p010.fail)

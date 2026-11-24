@@ -73,7 +73,7 @@ const std::vector<uint8_t>& vp9p2_corpus() {
 
 TEST(CuvidCrossval, Hevc10DecodePixelExact) {
     if (!nvdec_available("hevc"))
-        GTEST_SKIP() << "no NVDEC hevc on this machine/build";
+        UC_SKIP_NO_HW("nv", "no NVDEC hevc on this machine/build");
     const std::vector<uint8_t>& stream = hevc10_corpus();
     if (stream.empty()) GTEST_SKIP() << "x265 10-bit encode unavailable";
 
@@ -84,8 +84,8 @@ TEST(CuvidCrossval, Hevc10DecodePixelExact) {
         decode_with("de265", "hevc", stream.data(),
                     static_cast<unsigned>(stream.size()));
     if (direct.empty())
-        GTEST_SKIP() << "direct NVDEC has no 10-bit session on this "
-                        "machine/driver";
+        UC_SKIP_NO_HW("nv", "direct NVDEC has no 10-bit session on this "
+                             "machine/driver");
     ASSERT_FALSE(ref.empty()) << "software hevc reference missing";
     ASSERT_FALSE(direct.front().format == UCODEC_FMT_NONE);
     EXPECT_EQ(UCODEC_FMT_P010, direct.front().format)
@@ -95,7 +95,7 @@ TEST(CuvidCrossval, Hevc10DecodePixelExact) {
 
 TEST(CuvidCrossval, Vp9Profile2DecodePixelExact) {
     if (!nvdec_available("vp9"))
-        GTEST_SKIP() << "no NVDEC vp9 on this machine/build";
+        UC_SKIP_NO_HW("nv", "no NVDEC vp9 on this machine/build");
     const std::vector<uint8_t>& stream = vp9p2_corpus();
     if (stream.empty()) GTEST_SKIP() << "libvpx 10-bit encode unavailable";
 
@@ -106,8 +106,8 @@ TEST(CuvidCrossval, Vp9Profile2DecodePixelExact) {
         decode_with("vpx-vp9", "vp9", stream.data(),
                     static_cast<unsigned>(stream.size()));
     if (direct.empty())
-        GTEST_SKIP() << "direct NVDEC has no VP9 Profile2 session on this "
-                        "machine/driver";
+        UC_SKIP_NO_HW("nv", "direct NVDEC has no VP9 Profile2 session on "
+                             "this machine/driver");
     ASSERT_FALSE(ref.empty()) << "software vp9 reference missing";
     EXPECT_EQ(UCODEC_FMT_P010, direct.front().format)
         << "10-bit NVDEC must deliver the P010 public face";
@@ -118,7 +118,7 @@ TEST(CuvidCrossval, Vp9Profile2DecodePixelExact) {
  * public API (hardware-only session), never a silent zero-frame success. */
 TEST(CuvidCrossval, OutOfContractChromaIsUnsupported) {
     if (!nvdec_available("hevc"))
-        GTEST_SKIP() << "no NVDEC hevc on this machine/build";
+        UC_SKIP_NO_HW("nv", "no NVDEC hevc on this machine/build");
     char tmp[] = "/tmp/uc-nv-422-XXXXXX";
     if (!::mkdtemp(tmp)) GTEST_SKIP() << "mkdtemp failed";
     const std::string path = std::string(tmp) + "/p422_10.hevc";
@@ -136,10 +136,10 @@ TEST(CuvidCrossval, OutOfContractChromaIsUnsupported) {
     cfg.output = UCODEC_OUTPUT_RAM;
     ucodec_decoder* dec = nullptr;
     if (ucodec_decoder_create(&cfg, &dec) != UCODEC_OK)
-        GTEST_SKIP() << "no hardware decode session on this machine";
+        UC_SKIP_NO_HW("nv", "no hardware decode session on this machine");
     if (ucodec_decoder_get_path(dec) != UCODEC_PATH_NVDEC) {
         ucodec_decoder_destroy(dec);
-        GTEST_SKIP() << "direct NVDEC did not own the session";
+        UC_SKIP_NO_HW("nv", "direct NVDEC did not own the session");
     }
     struct Counter {
         int frames = 0;

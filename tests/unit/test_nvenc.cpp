@@ -73,7 +73,7 @@ std::vector<Packet> encode_n(const ucodec_enc_config& cfg, int n,
 } // namespace
 
 TEST(Nvenc, ProbeBitsAndReason) {
-    if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
     EXPECT_EQ(1, r.has_nvenc);
@@ -82,7 +82,7 @@ TEST(Nvenc, ProbeBitsAndReason) {
 }
 
 TEST(Nvenc, H264RoundtripNvencToNvdec) {
-    if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
     const ucodec_codec_caps* h264 = caps_for(r, "h264");
@@ -102,7 +102,7 @@ TEST(Nvenc, H264RoundtripNvencToNvdec) {
     EXPECT_TRUE(has_startcode(packets.front().bytes.data(),
                               packets.front().bytes.size()));
 
-    if (!h264->nvdec) GTEST_SKIP() << "no NVDEC for roundtrip";
+    if (!h264->nvdec) UC_SKIP_NO_HW("nv", "no NVDEC for roundtrip");
     ucodec_dec_config dc{};
     dc.codec = "h264";
     dc.prefer_hw = 1;
@@ -131,7 +131,7 @@ TEST(Nvenc, H264RoundtripNvencToNvdec) {
 }
 
 TEST(Nvenc, HevcEncodesValidStream) {
-    if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
     const ucodec_codec_caps* hevc = caps_for(r, "hevc");
@@ -154,7 +154,7 @@ TEST(Nvenc, HevcEncodesValidStream) {
                     reason.find("nvenc session create failed") !=
                         std::string::npos)
             << reason;
-        GTEST_SKIP() << "GPU lacks HEVC NVENC (recorded in path_reason)";
+        UC_SKIP_NO_HW("nv", "GPU lacks HEVC NVENC (recorded in path_reason)");
     }
     ASSERT_GE(packets.size(), 10u);
     EXPECT_TRUE(has_startcode(packets.front().bytes.data(),
@@ -179,7 +179,7 @@ TEST(Nvenc, HevcEncodesValidStream) {
 }
 
 TEST(Nvenc, DeniedSwStillAllowsNvenc) {
-    if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
     const ucodec_codec_caps* h264 = caps_for(r, "h264");
@@ -198,7 +198,7 @@ TEST(Nvenc, DeniedSwStillAllowsNvenc) {
 }
 
 TEST(Nvenc, PtsOrderPreserved) {
-    if (!nvenc_available()) GTEST_SKIP() << "no NVENC on this machine/build";
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
     const ucodec_codec_caps* h264 = caps_for(r, "h264");

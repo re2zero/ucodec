@@ -49,6 +49,16 @@ add_test(NAME soak_encode
     COMMAND bash ${E2E_SCRIPTS_DIR}/run_soak_encode.sh
         $<TARGET_FILE:ucodec-encode-harness>
         $<TARGET_FILE:ucodec-player-harness>)
+# AV1 software encode soak (companion of the SVT retention gate): same driver, smaller
+# frames and a shorter window (30 s) so ctest stays cheap; the 2 s
+# sampling cadence still yields 15 samples. Continuous phase only: the
+# churn phase would gate libSVT's per-handle pool + allocator caching
+# (see the script header); per-submit retention is gated tightly by
+# EncoderRam.Av1InputRetentionBounded.
+add_test(NAME soak_encode_av1
+    COMMAND bash ${E2E_SCRIPTS_DIR}/run_soak_encode.sh
+        $<TARGET_FILE:ucodec-encode-harness>
+        $<TARGET_FILE:ucodec-player-harness>)
 # E2E-7 functional legs (S6): RA closed loop, loss/delay injection,
 # machine-adaptive dmabuf/EGL shapes.
 add_test(NAME e2e_ra
@@ -84,7 +94,22 @@ set_tests_properties(e2e_dev_config PROPERTIES LABELS "e2e")
 # ASan slows encoding below realtime on weak machines, stretching the
 # paced phase; the timeout covers 2 phases at ~3x stretch plus decode.
 set_tests_properties(soak_encode PROPERTIES LABELS "e2e;soak" TIMEOUT 900)
+set_tests_properties(soak_encode_av1 PROPERTIES
+    LABELS "e2e;soak"
+    ENVIRONMENT "UCODEC_SOAK_CODEC=av1;UCODEC_SOAK_W=640;UCODEC_SOAK_H=360;UCODEC_SOAK_SECS=30;UCODEC_SOAK_SKIP_CHURN=1"
+    TIMEOUT 900)
 set_tests_properties(soak_ra PROPERTIES LABELS "e2e;soak" TIMEOUT 900)
+
+# GPU serialization (same lock as the unit suite): every driver below opens
+# encoder/decoder sessions - hardware when the machine has it - and the
+# soak legs need a stable device for their whole window. `ctest -jN` must
+# not interleave them; a serial failure is a real failure.
+set_tests_properties(
+    e2e_encode_ram e2e_encode_ram_no_low_latency e2e_decode_ram
+    e2e_fallback_no_hw_encode e2e_fallback_no_hw_decode
+    e2e_decode_dmabuf_egl e2e_encode_dmabuf e2e_record_1080p
+    soak_encode soak_encode_av1 e2e_ra soak_ra
+    PROPERTIES RESOURCE_LOCK gpu)
 
 if(UCODEC_ENABLE_ASAN)
     set(_lsan_env
@@ -93,6 +118,9 @@ if(UCODEC_ENABLE_ASAN)
         e2e_decode_ram e2e_decode_dmabuf_egl e2e_encode_dmabuf
         e2e_record_1080p soak_encode e2e_ra soak_ra
         PROPERTIES ENVIRONMENT "${_lsan_env}")
+    # The AV1 soak keeps its codec/size selector and adds the suppressions.
+    set_tests_properties(soak_encode_av1 PROPERTIES ENVIRONMENT
+        "UCODEC_SOAK_CODEC=av1;UCODEC_SOAK_W=640;UCODEC_SOAK_H=360;UCODEC_SOAK_SECS=30;UCODEC_SOAK_SKIP_CHURN=1;${_lsan_env}")
     # The dev-config consumer links the staged (ASan) .so and needs the
     # same suppressions; the script itself adds matching C/LD flags.
     set_tests_properties(e2e_dev_config

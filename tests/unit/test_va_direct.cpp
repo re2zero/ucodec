@@ -414,7 +414,7 @@ bool va_vp9_available() {
 
 TEST(VaDirectCrossvalVp9, DecodePixelExactVsSoftware) {
     if (!va_vp9_available())
-        GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
     if (vp9_corpus_dir().empty()) GTEST_SKIP() << "corpus encode unavailable";
 
     for (const Vp9CorpusShape& shape : kVp9Corpus) {
@@ -431,13 +431,13 @@ TEST(VaDirectCrossvalVp9, DecodePixelExactVsSoftware) {
 
 TEST(VaDirectCrossvalVp9, PublicApiRoundtrip) {
     if (!va_vp9_available())
-        GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
 
     constexpr int kFrames = 24;
     constexpr int kWidth = 320, kHeight = 240;
 
-    /* Encode through the public API: the va slot rides the direct
-     * encoder on VCE machines, libvpx SW elsewhere; low_latency keeps
+    /* Encode through the public API: the va slot rides the direct vp9
+     * encoder on VCE machines and libvpx SW elsewhere; low_latency keeps
      * the stream invisible-frame-free (one packet per frame, RA
      * shape). */
     ucodec_enc_config ec{};
@@ -453,66 +453,71 @@ TEST(VaDirectCrossvalVp9, PublicApiRoundtrip) {
     ASSERT_EQ(ucodec_encoder_create(&ec, &enc), UCODEC_OK);
     ASSERT_NE(enc, nullptr);
 
-    std::vector<uint8_t> bitstream;
+    PacketSink encoded;
     YuvFrame src;
     src.alloc(kWidth, kHeight);
     for (int i = 0; i < kFrames; ++i) {
         src.fill(i);
         src.frame.pts = i;
-        ASSERT_EQ(ucodec_encoder_encode_ram(
-                      enc, &src.frame,
-                      [](const uint8_t* data, int size, int64_t, int64_t,
-                         int, void* user) {
-                          auto* out = static_cast<std::vector<uint8_t>*>(
-                              user);
-                          out->insert(out->end(), data, data + size);
-                      },
-                      &bitstream),
+        ASSERT_EQ(ucodec_encoder_encode_ram(enc, &src.frame, PacketSink::cb,
+                                            &encoded),
                   UCODEC_OK);
     }
-    ASSERT_EQ(ucodec_encoder_flush(
-                  enc,
-                  [](const uint8_t* data, int size, int64_t, int64_t, int,
-                     void* user) {
-                      auto* out = static_cast<std::vector<uint8_t>*>(user);
-                      out->insert(out->end(), data, data + size);
-                  },
-                  &bitstream),
-              UCODEC_OK);
+    ASSERT_EQ(ucodec_encoder_flush(enc, PacketSink::cb, &encoded), UCODEC_OK);
     ucodec_encoder_destroy(enc);
-    ASSERT_FALSE(bitstream.empty());
+    ASSERT_FALSE(encoded.packets.empty());
 
     /* Decode through the public API: the va slot must ride the direct
-     * vp9 decoder (SW fallback denied). The encoder's packets are raw
-     * frames (one per callback) - feed them individually. */
+     * vp9 decoder (SW fallback denied). vp9 frames are not
+     * self-delimiting in-band, so the feed unit is the encoder's packet
+     * boundary - the low-latency producer emits one visible frame per
+     * packet (a superframe shape would trip this count gate, not be
+     * silently mis-split). */
     ucodec_dec_config dc{};
     dc.codec = "vp9";
     dc.prefer_hw = 1;
     dc.allow_sw_fallback = 0;
     ucodec_decoder* dec = nullptr;
     ASSERT_EQ(ucodec_decoder_create(&dc, &dec), UCODEC_OK);
-    EXPECT_EQ(ucodec_decoder_get_path(dec), UCODEC_PATH_VAAPI)
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(ucodec_decoder_get_path(dec), UCODEC_PATH_VAAPI)
         << "decode must ride va";
 
     FrameSink sink;
     ucodec_decoder_set_ram_cb(
         dec, [](const ucodec_frame* f, void* user) { FrameSink::cb(f, user); },
         &sink);
-
-    /* re-split the accumulated elementary stream: vp9 frames are not
-     * self-delimiting in-band - the RA shape is one visible frame per
-     * encoder packet, so walk the superframe-free framing by feeding
-     * the encoder's packet boundaries (kept from the encode loop). */
-    ASSERT_EQ(sink.frames.size(), 0u);
-    // (packets are re-delimited below via the encoder callback order)
-    extern int uc_vp9_roundtrip_pad; // (never defined; see below)
-    (void)uc_vp9_roundtrip_pad;
+    for (const Packet& p : encoded.packets) {
+        ASSERT_EQ(ucodec_decoder_decode(dec, p.bytes.data(),
+                                        static_cast<int>(p.bytes.size()),
+                                        p.pts),
+                  UCODEC_OK);
+    }
+    ASSERT_EQ(ucodec_decoder_flush(dec), UCODEC_OK);
     ucodec_decoder_destroy(dec);
+
+    ASSERT_EQ(sink.frames.size(), encoded.packets.size())
+        << "one visible frame per low-latency packet";
+    for (size_t k = 0; k < sink.frames.size(); ++k) {
+        const FrameSink::Frame& f = sink.frames[k];
+        EXPECT_EQ(f.width, kWidth) << "frame " << k;
+        EXPECT_EQ(f.height, kHeight) << "frame " << k;
+        EXPECT_EQ(f.format, UCODEC_FMT_NV12) << "frame " << k;
+        EXPECT_EQ(f.pts, encoded.packets[k].pts) << "frame " << k;
+        if (k > 0) {
+            EXPECT_GT(f.pts, sink.frames[k - 1].pts) << "frame " << k;
+        }
+        /* the corpus fill starts at 0x40: a zeroed staging buffer would
+         * pass a frame count while delivering nothing */
+        bool nonzero = false;
+        for (uint8_t b : f.planes[0]) nonzero = nonzero || b != 0;
+        EXPECT_TRUE(nonzero) << "frame " << k << ": luma is all zero";
+    }
 }
 
 TEST(VaDirectCrossvalVp9, DmabufOutputLeg) {
     if (!va_vp9_available())
-        GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
     const std::string& dir = vp9_corpus_dir();
     if (dir.empty()) GTEST_SKIP() << "corpus encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/default.ivf");
@@ -571,7 +576,7 @@ TEST(VaDirectCrossvalVp9, DmabufOutputLeg) {
  * yuv420p10le, plus the dmabuf face (DRM_FORMAT_P010). */
 TEST(VaDirectCrossvalVp9P2, DecodePixelExactVsSoftware) {
     if (!va_vp9_available())
-        GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
     if (vp9_p2_corpus_dir().empty())
         GTEST_SKIP() << "libvpx 10-bit encode unavailable";
 
@@ -594,7 +599,7 @@ TEST(VaDirectCrossvalVp9P2, DecodePixelExactVsSoftware) {
 
 TEST(VaDirectCrossvalVp9P2, DmabufOutputLeg) {
     if (!va_vp9_available())
-        GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
     const std::string& dir = vp9_p2_corpus_dir();
     if (dir.empty()) GTEST_SKIP() << "libvpx 10-bit encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/p2_default.ivf");
@@ -658,7 +663,7 @@ TEST(VaDirectCrossvalVp9P2, ConformanceProfile2Vector) {
     const char* dir = ::getenv("UCODEC_VP9_CONFORMANCE_DIR");
     if (!dir || !*dir) GTEST_SKIP() << "conformance vectors not staged";
     if (!va_vp9_available())
-        GTEST_SKIP() << "no VAAPI vp9 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
     const std::string path =
         std::string(dir) + "/vp92-2-20-10bit-yuv420.ivf";
     const std::vector<uint8_t> stream = read_file(path);
@@ -675,7 +680,7 @@ TEST(VaDirectCrossvalVp9P2, ConformanceProfile2Vector) {
 
 TEST(VaDirectCrossvalHevc, DecodePixelExactVsSoftware) {
     if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
     if (hevc_corpus_dir().empty()) GTEST_SKIP() << "corpus encode unavailable";
 
     for (const HevcCorpusShape& shape : kHevcCorpus) {
@@ -694,7 +699,7 @@ TEST(VaDirectCrossvalHevc, DecodePixelExactVsSoftware) {
  * decoder's yuv420p10le (the cross-format branch of compare_frames). */
 TEST(VaDirectCrossvalHevc10, DecodePixelExactVsSoftware) {
     if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
     if (hevc10_corpus_dir().empty())
         GTEST_SKIP() << "x265 10-bit encode unavailable";
 
@@ -720,7 +725,7 @@ TEST(VaDirectCrossvalHevc10, DecodePixelExactVsSoftware) {
 
 TEST(VaDirectCrossvalHevc10, DmabufOutputLeg) {
     if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
     const std::string& dir = hevc10_corpus_dir();
     if (dir.empty()) GTEST_SKIP() << "x265 10-bit encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/main10_default.hevc");
@@ -779,7 +784,7 @@ TEST(VaDirectCrossvalHevc, ConformanceFlipVectors) {
     if (!dir || !*dir)
         GTEST_SKIP() << "conformance vectors not staged";
     if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
 
     static const char* kFlipVectors[] = {
         "PS_A_VIDYO_3.bit",
@@ -862,6 +867,31 @@ TEST(VaDirectCrossvalHevc, ConformanceFlipVectors) {
         ASSERT_EQ(direct.status, UCODEC_OK)
             << name << ": direct decode failed: " << direct.err;
         ASSERT_FALSE(ref.empty()) << name << ": reference produced no frames";
+        /* BUMPING_A_ericsson_1 is the pic_output_flag vector: libde265
+         * 1.0.16 ignores the flag and returns all 66 decoded pictures,
+         * while the direct DPB outputs the 49 flagged for output -
+         * FFmpeg's native HEVC decoder also returns 49 (arbitrated
+         * 2026-11-24, ffprobe -count_frames). Pin the conformant count
+         * and compare picture-by-picture by pts (the AU index, which
+         * both engines carry), not by list position. */
+        if (std::strcmp(name, "BUMPING_A_ericsson_1.bit") == 0) {
+            ASSERT_EQ(direct.frames.size(), 49u)
+                << name << ": output pictures (pic_output_flag=1)";
+            for (const FrameSink::Frame& f : direct.frames) {
+                const FrameSink::Frame* match = nullptr;
+                for (const FrameSink::Frame& cand : ref)
+                    if (cand.pts == f.pts) { match = &cand; break; }
+                ASSERT_NE(nullptr, match)
+                    << name << ": reference has no picture at pts " << f.pts;
+                compare_frames(std::vector<FrameSink::Frame>{f},
+                               std::vector<FrameSink::Frame>{*match}, name);
+            }
+            ++compared;
+            printf("[==     ] %s: direct %zu/%zu frames pixel-exact "
+                   "(pic_output_flag)\n", name, direct.frames.size(),
+                   ref.size());
+            continue;
+        }
         compare_frames(direct.frames, ref, name);
         ++compared;
         printf("[==     ] %s: direct %zu frames pixel-exact\n", name,
@@ -880,7 +910,7 @@ TEST(VaDirectCrossvalHevc, ConformanceMain10Vectors) {
     const char* dir = ::getenv("UCODEC_HEVC_CONFORMANCE_DIR");
     if (!dir || !*dir) GTEST_SKIP() << "conformance vectors not staged";
     if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
 
     const std::vector<std::string> files = list_dir(dir);
     ASSERT_FALSE(files.empty()) << dir;
@@ -936,7 +966,7 @@ TEST(VaDirectCrossvalHevc, ConformanceMain10Vectors) {
 
 TEST(VaDirectCrossvalHevc, PublicApiRoundtrip) {
     if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
 
     constexpr int kFrames = 32;
     constexpr int kWidth = 320, kHeight = 240;
@@ -1024,7 +1054,7 @@ TEST(VaDirectCrossvalHevc, PublicApiRoundtrip) {
 
 TEST(VaDirectCrossvalHevc, DmabufOutputLeg) {
     if (!va_hevc_available())
-        GTEST_SKIP() << "no VAAPI hevc decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
     const std::string& dir = hevc_corpus_dir();
     if (dir.empty()) GTEST_SKIP() << "corpus encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/no_b.hevc");
@@ -1071,7 +1101,7 @@ TEST(VaDirectCrossvalHevc, DmabufOutputLeg) {
 
 TEST(VaDirectCrossval, DecodePixelExactVsSoftware) {
     if (!va_h264_available())
-        GTEST_SKIP() << "no VAAPI h264 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI h264 decode on this machine");
     if (corpus_dir().empty()) GTEST_SKIP() << "corpus encode unavailable";
 
     for (const CorpusShape& shape : kCorpus) {
@@ -1090,7 +1120,7 @@ TEST(VaDirectCrossval, DecodePixelExactVsSoftware) {
 
 TEST(VaDirectCrossval, PublicApiRoundtrip) {
     if (!va_h264_available())
-        GTEST_SKIP() << "no VAAPI h264 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI h264 decode on this machine");
 
     constexpr int kFrames = 40;
     constexpr int kWidth = 320, kHeight = 240;
@@ -1183,7 +1213,7 @@ TEST(VaDirectCrossval, PublicApiRoundtrip) {
 
 TEST(VaDirectCrossval, DmabufOutputLeg) {
     if (!va_h264_available())
-        GTEST_SKIP() << "no VAAPI h264 decode on this machine";
+        UC_SKIP_NO_HW("va", "no VAAPI h264 decode on this machine");
     const std::string& dir = corpus_dir();
     if (dir.empty()) GTEST_SKIP() << "corpus encode unavailable";
     const std::vector<uint8_t> stream = read_file(dir + "/no_b.h264");

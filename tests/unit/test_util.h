@@ -8,8 +8,10 @@
 #include "ucodec/ucodec.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <gtest/gtest.h>
 #include <vector>
 
 namespace ucodec_test {
@@ -153,6 +155,44 @@ inline bool packet_is_keyframe_h264(const uint8_t* p, size_t n) {
  * them up (they live in ucodec::testvec). */
 namespace testvec = ::ucodec::testvec;
 
+/* -------- hardware-presence gate -------- */
+/* Hardware legs self-skip on machines that lack the device (the honest
+ * shape documented in TESTING.md). A runner that is expected to provide
+ * the hardware sets UCODEC_REQUIRE_HW to "1"/"all", or to a comma list
+ * of families ("va", "nv", "egl"): a missing device then fails the leg
+ * instead of silently shrinking the green count. "dmabuf" is an alias
+ * for "egl" (the dma-buf import surface needs an EGL/GLES stack). */
+inline bool hw_required(const char* family) {
+    const char* env = ::getenv("UCODEC_REQUIRE_HW");
+    if (!env || !*env || std::strcmp(env, "0") == 0) return false;
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "all") == 0)
+        return true;
+    const char* want =
+        std::strcmp(family, "dmabuf") == 0 ? "egl" : family;
+    const size_t wlen = std::strlen(want);
+    for (const char* p = env; *p;) {
+        const char* comma = std::strchr(p, ',');
+        const size_t n =
+            comma ? static_cast<size_t>(comma - p) : std::strlen(p);
+        if (n == wlen && std::strncmp(p, want, n) == 0) return true;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return false;
+}
+
 } // namespace ucodec_test
+
+/* Use inside a test body only (GTEST_SKIP/GTEST_FAIL return from the
+ * enclosing function): skips the honest way, or fails loud when the
+ * runner is declared to have the hardware. */
+#define UC_SKIP_NO_HW(family, msg)                                          \
+    do {                                                                    \
+        if (::ucodec_test::hw_required(family))                             \
+            GTEST_FAIL() << "UCODEC_REQUIRE_HW requires '" << (family)      \
+                         << "' but it is unavailable: " << msg;             \
+        else                                                                \
+            GTEST_SKIP() << msg;                                            \
+    } while (0)
 
 #endif

@@ -19,11 +19,23 @@
 # encode+decode loop is E2E-7 (S6, ra_harness).
 #
 # Duration: UCODEC_SOAK_SECS (default 60) is per-phase wall time.
+# Codec/size: UCODEC_SOAK_CODEC (h264 default; av1 exercises the SVT-AV1
+# software engine) and UCODEC_SOAK_W/UCODEC_SOAK_H (1920x1080 default).
+# Phases: UCODEC_SOAK_SKIP_CHURN=1 runs only the continuous phase - used by
+# the AV1 variant because libSVT preallocates its picture pool per handle
+# (hundreds of MB at the RA preset) and the C allocator retains freed
+# pools, so a session-churn RSS window would gate allocator caching rather
+# than engine leaks; SVT per-frame retention is gated by
+# EncoderRam.Av1InputRetentionBounded.
 set -euo pipefail
 
 BIN="${1:?usage: run_soak_encode.sh <encode_harness> <player_harness>}"
 PLY="${2:?usage: run_soak_encode.sh <encode_harness> <player_harness>}"
 SECS="${UCODEC_SOAK_SECS:-60}"
+CODEC="${UCODEC_SOAK_CODEC:-h264}"
+WIDTH="${UCODEC_SOAK_W:-1920}"
+HEIGHT="${UCODEC_SOAK_H:-1080}"
+SKIP_CHURN="${UCODEC_SOAK_SKIP_CHURN:-0}"
 FPS=30
 FD_TOL=4            # fds: per-session resources must return to baseline
 RSS_TOL_KB=49152    # 48 MiB: absorbs allocator jitter, catches monotonic growth
@@ -88,20 +100,31 @@ analyze() {
     fi
 }
 
-echo "soak: phase 1/2 continuous ${SECS}s 1080p@${FPS} (recorder fidelity)"
-run_phase "$WORK/cont.log" "$BIN" -o "$OUT" -w 1920 -h 1080 -f "$FPS" \
-    -c h264 --no-low-latency --secs "$SECS"
+echo "soak: phase 1/2 continuous ${SECS}s ${WIDTH}x${HEIGHT}@${FPS} " \
+     "${CODEC} (recorder fidelity)"
+run_phase "$WORK/cont.log" "$BIN" -o "$OUT" -w "$WIDTH" -h "$HEIGHT" -f "$FPS" \
+    -c "$CODEC" --no-low-latency --secs "$SECS"
 analyze "$WORK/cont.log" continuous
 
 [[ -s "$OUT" ]] || { echo "FAIL: soak output empty"; exit 1; }
 expected=$(( SECS * FPS ))
-"$PLY" -i "$OUT" --expect-frames "$expected" --expect-w 1920 --expect-h 1080 \
-    > /dev/null \
+"$PLY" -i "$OUT" --expect-frames "$expected" --expect-w "$WIDTH" \
+    --expect-h "$HEIGHT" > /dev/null \
     || { echo "FAIL: soak output decode/count gate failed"; exit 1; }
 
 echo "soak: phase 2/2 session churn ${SECS}s (leak hunting)"
-run_phase "$WORK/churn.log" "$BIN" --churn-secs "$SECS" -w 1920 -h 1080 \
-    -f "$FPS" -c h264 --no-low-latency
-analyze "$WORK/churn.log" churn
+if [[ "$SKIP_CHURN" == "1" ]]; then
+    echo "soak: churn phase skipped (UCODEC_SOAK_SKIP_CHURN=1)"
+else
+    run_phase "$WORK/churn.log" "$BIN" --churn-secs "$SECS" -w "$WIDTH" -h "$HEIGHT" \
+        -f "$FPS" -c "$CODEC" --no-low-latency
+    analyze "$WORK/churn.log" churn
+fi
 
-echo "E2E-7 precursor (encode soak) OK: ${SECS}s x2 phases, fd/RSS flat"
+if [[ "$SKIP_CHURN" == "1" ]]; then
+    echo "E2E-7 precursor (encode soak, ${CODEC}) OK: ${SECS}s continuous, " \
+         "fd/RSS flat"
+else
+    echo "E2E-7 precursor (encode soak, ${CODEC}) OK: ${SECS}s x2 phases, " \
+         "fd/RSS flat"
+fi

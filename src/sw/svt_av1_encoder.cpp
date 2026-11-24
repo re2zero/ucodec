@@ -5,10 +5,12 @@
  * chain). Input is 8-bit YUV420P; output is the low-overhead OBU stream
  * the encoder produces, delivered verbatim.
  *
- * The submitted picture is copied into an owned buffer because the SVT
- * input header references application memory; the copies are retained
- * until flush so the encoder can reorder/reference safely. (SVT does not
- * expose an input-buffer release callback in the 1.7 API.) */
+ * Input lifetime: svt_av1_enc_send_picture() copies the application
+ * planes into the library's own picture buffers before it returns
+ * (EbEncHandle.c: copy_input_buffer -> copy_frame_buffer, SVT-AV1 1.7).
+ * There is no input-buffer release callback because no retention is
+ * required: the staging buffer can be released as soon as send returns,
+ * which keeps the engine's RSS flat over long encodes. */
 #include "../encode/encoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -19,7 +21,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -164,7 +165,8 @@ public:
             return fail(nullptr, UCODEC_ERR_SW_FAILED,
                         "svt_av1_enc_send_picture failed");
         }
-        owned_.push_back(std::move(pending));
+        /* The library copied the planes inside send_picture; the staging
+         * buffer dies with `pending` at the end of this call. */
         return drain(cb, user, false);
     }
 
@@ -178,9 +180,7 @@ public:
         if (svt_av1_enc_send_picture(enc_, &eos) != EB_ErrorNone)
             return fail(nullptr, UCODEC_ERR_SW_FAILED,
                         "svt_av1_enc_send_picture(EOS) failed");
-        const ucodec_status st = drain(cb, user, true);
-        owned_.clear();
-        return st;
+        return drain(cb, user, true);
     }
 
     ucodec_path path() const override { return UCODEC_PATH_SW; }
@@ -235,7 +235,6 @@ private:
     EncConfig cfg_;
     const CodecDesc* desc_ = nullptr;
     EbComponentType* enc_ = nullptr;
-    std::deque<std::unique_ptr<Pending>> owned_;
     std::string err_;
 };
 
