@@ -25,11 +25,11 @@ const char* const kX264Ll[] = {"preset", "veryfast", "tune", "zerolatency",
 const char* const kX264Rec[] = {"preset", "medium", nullptr};
 const char* const kX265Ll[] = {"preset", "ultrafast", "tune", "zerolatency",
                                nullptr};
-/* b-pyramid=0: libde265 1.0.16 drops the final B-pyramid B-frame on
- * end-of-stream. Our own streams stay frame-exact with it off; hardware
- * VAAPI/NVDEC still decodes external B-pyramid streams in full. */
-const char* const kX265Rec[] = {"preset", "medium", "b-pyramid", "0",
-                                nullptr};
+/* Recording profile: medium preset, B-pyramid left to the encoder
+ * default. The historic "de265 drops the last B-pyramid frame" symptom
+ * was root-caused in 0.3.2 to ucodec's own double release at EOS, not
+ * to pyramid coding; decoder_ram covers pyramid streams frame-exact. */
+const char* const kX265Rec[] = {"preset", "medium", nullptr};
 const char* const kVpxLl[] = {"deadline", "realtime", "cpu-used", "8",
                               nullptr};
 const char* const kVpxRec[] = {"deadline", "good", "cpu-used", "4", nullptr};

@@ -137,11 +137,16 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
     return ok;
 }
 
-/* ---- x265 (8-bit) -------------------------------------------------- */
+/* ---- x265 --------------------------------------------------------- */
 
+/* `au_pts`, when set, receives one entry per access unit in encoder
+ * output (decode) order: the picture's presentation PTS as reported by
+ * x265 (pic_out->pts). Tests that feed decoder packets in decode order
+ * use it to keep the container PTS mapping. */
 inline bool encode_x265(const std::string& path, int w, int h, int frames,
                         const std::string& params, int bit_depth = 8,
-                        int csp = X265_CSP_I420) {
+                        int csp = X265_CSP_I420,
+                        std::vector<int64_t>* au_pts = nullptr) {
     const x265_api* api = x265_api_get(bit_depth);
     if (!api) return false;
     x265_param* p = api->param_alloc();
@@ -196,15 +201,19 @@ inline bool encode_x265(const std::string& path, int w, int h, int frames,
     std::vector<uint8_t> u(static_cast<size_t>(cstride) * ch);
     std::vector<uint8_t> v(static_cast<size_t>(cstride) * ch);
     bool ok = true;
-    auto emit = [&](x265_picture* in) {
+    /* Returns the NAL count emitted by one encoder call (-1 on error);
+     * 0 means the encoder is drained. */
+    auto emit = [&](x265_picture* in) -> int {
         x265_nal* nal = nullptr;
         uint32_t nnal = 0;
-        if (api->encoder_encode(enc, &nal, &nnal, in, nullptr) < 0)
-            return false;
+        x265_picture out{};
+        if (api->encoder_encode(enc, &nal, &nnal, in, &out) < 0) return -1;
+        if (nnal > 0 && au_pts) au_pts->push_back(out.pts);
         for (uint32_t n = 0; n < nnal; ++n)
-            if (!write_nal(f, nal[n].payload, static_cast<int>(nal[n].sizeBytes)))
-                return false;
-        return true;
+            if (!write_nal(f, nal[n].payload,
+                           static_cast<int>(nal[n].sizeBytes)))
+                return -1;
+        return static_cast<int>(nnal);
     };
     for (int i = 0; i < frames && ok; ++i) {
         if (bps == 1) {
@@ -248,24 +257,17 @@ inline bool encode_x265(const std::string& path, int w, int h, int frames,
         pic->bitDepth = bit_depth;
         pic->colorSpace = csp;
         pic->pts = i;
-        ok = emit(pic);
+        ok = emit(pic) >= 0;
     }
     /* x265 has no delayed-frame query in the public API struct: feed
      * null pictures until it stops producing NAL units. */
     for (int guard = 0; ok && guard < 64; ++guard) {
-        x265_nal* nal = nullptr;
-        uint32_t nnal = 0;
-        if (api->encoder_encode(enc, &nal, &nnal, nullptr, nullptr) < 0) {
+        const int nnal = emit(nullptr);
+        if (nnal < 0) {
             ok = false;
             break;
         }
         if (nnal == 0) break;
-        for (uint32_t n = 0; n < nnal; ++n)
-            if (!write_nal(f, nal[n].payload,
-                           static_cast<int>(nal[n].sizeBytes))) {
-                ok = false;
-                break;
-            }
     }
     api->picture_free(pic);
     api->encoder_close(enc);

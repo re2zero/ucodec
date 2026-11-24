@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Decoder RAM tests: known stream in -> exact frames out, plus corrupt
- * input robustness and the consecutive-error state machine. */
+ * input robustness and the consecutive-error state machine. The hevc
+ * shape/EOF blocks (0.3.2) pin the libde265 direct engine: display
+ * order survives EOS with every frame delivered, and stream shapes
+ * outside the 4:2:0 8/10-bit face fail honestly instead of answering
+ * OK with zero frames. */
 #include "test_util.h"
+#include "corpus_gen.h"
 
 #include <gtest/gtest.h>
 
 using namespace ucodec_test;
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -24,7 +34,126 @@ ucodec_decoder* make_dec(const char* codec, int max_err = 8) {
     return d;
 }
 
+bool read_file(const std::string& path, std::vector<uint8_t>* out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    out->resize(n > 0 ? static_cast<size_t>(n) : 0);
+    const bool ok = n <= 0 || std::fread(out->data(), 1, out->size(), f) ==
+                                 out->size();
+    std::fclose(f);
+    return ok;
+}
+
+/* first_slice_segment_in_pic_flag is the MSB of the first RBSP byte
+ * after the 2-byte NAL header; an emulation-prevention pattern cannot
+ * start before it, so the raw byte is safe to read. */
+bool nal_starts_picture(const uint8_t* data, int size) {
+    if (!data || size < 1 || ((data[0] >> 1) & 0x3f) > 31) return false;
+    return size < 3 || (data[2] & 0x80) != 0;
+}
+
+/* ucodec_test::split_annexb() units still carry their start code. */
+struct NalPayload {
+    const uint8_t* data;
+    int size;
+};
+
+NalPayload nal_payload(const ucodec_test::AnnexbView& nal) {
+    int sc = 0;
+    if (nal.size >= 4 && nal.data[0] == 0 && nal.data[1] == 0 &&
+        nal.data[2] == 0 && nal.data[3] == 1) {
+        sc = 4;
+    } else if (nal.size >= 3 && nal.data[0] == 0 && nal.data[1] == 0 &&
+               nal.data[2] == 1) {
+        sc = 3;
+    }
+    return {nal.data + sc, nal.size - sc};
+}
+
+/* Group Annex-B NALs into access units: every VCL with the first-slice
+ * flag starts one; leading parameter sets join the first AU. */
+std::vector<std::vector<uint8_t>> split_access_units(
+    const std::vector<uint8_t>& data) {
+    static const uint8_t sc[4] = {0, 0, 0, 1};
+    std::vector<std::vector<uint8_t>> aus;
+    std::vector<uint8_t> pending;
+    bool have_au = false;
+    for (const auto& view : ucodec_test::split_annexb(data.data(), data.size())) {
+        const NalPayload nal = nal_payload(view);
+        if (nal_starts_picture(nal.data, nal.size)) {
+            if (have_au) {
+                aus.push_back(std::move(pending));
+                pending.clear();
+            }
+            have_au = true;
+        }
+        pending.insert(pending.end(), sc, sc + 4);
+        pending.insert(pending.end(), nal.data, nal.data + nal.size);
+    }
+    if (have_au || !pending.empty()) aus.push_back(std::move(pending));
+    return aus;
+}
+
+/* Build a minimal hvcC out of the first VPS/SPS/PPS NALs: the array
+ * walk is what the session consumes, the 22 header bytes only carry
+ * informational profile fields here. */
+std::vector<uint8_t> build_hvcc(const std::vector<uint8_t>& annexb) {
+    const uint8_t* vps = nullptr;
+    const uint8_t* sps = nullptr;
+    const uint8_t* pps = nullptr;
+    int vps_size = 0, sps_size = 0, pps_size = 0;
+    for (const auto& view : ucodec_test::split_annexb(annexb.data(),
+                                                      annexb.size())) {
+        const NalPayload nal = nal_payload(view);
+        if (nal.size < 1) continue;
+        const int type = (nal.data[0] >> 1) & 0x3f;
+        if (type == 32 && !vps) {
+            vps = nal.data;
+            vps_size = nal.size;
+        } else if (type == 33 && !sps) {
+            sps = nal.data;
+            sps_size = nal.size;
+        } else if (type == 34 && !pps) {
+            pps = nal.data;
+            pps_size = nal.size;
+        }
+    }
+    if (!vps || !sps || !pps) return {};
+    std::vector<uint8_t> out(23, 0);
+    out[0] = 1;    /* configurationVersion */
+    out[21] = 0x03; /* lengthSizeMinusOne = 3 (4-byte NAL lengths) */
+    out[22] = 3;   /* numOfArrays */
+    auto add = [&out](int type, const uint8_t* data, int size) {
+        out.push_back(static_cast<uint8_t>(0x80 | type)); /* completeness */
+        out.push_back(0);
+        out.push_back(1); /* numNalus */
+        out.push_back(static_cast<uint8_t>(size >> 8));
+        out.push_back(static_cast<uint8_t>(size & 0xff));
+        out.insert(out.end(), data, data + size);
+    };
+    add(32, vps, vps_size);
+    add(33, sps, sps_size);
+    add(34, pps, pps_size);
+    return out;
+}
+
+struct Shape {
+    int bit_depth;
+    int csp;
+    const char* name;
+};
+
+const Shape kUnsupportedShapes[] = {
+    {10, X265_CSP_I422, "hevc-422-10"},
+    {10, X265_CSP_I444, "hevc-444-10"},
+    {12, X265_CSP_I420, "hevc-420-12"},
+};
+
 } // namespace
+
 
 TEST(DecoderRam, KnownH264StreamFrameCount) {
     ucodec_decoder* d = make_dec("h264");
@@ -253,5 +382,253 @@ TEST_F(InjectErrors, FlappingSessionDensityFallback) {
         EXPECT_EQ(UCODEC_OK,
                   feed(testvec::h264_annexb, testvec::h264_annexb_len));
     }
+    ucodec_decoder_destroy(d);
+}
+
+/* ---- 0.3.2: libde265 display-order EOF contract -------------------- */
+
+/* Streams with a reorder tail used to lose the last display-order
+ * picture at EOS: de265_get_next_picture() already releases the image,
+ * and the explicit extra release popped the second of the two pictures
+ * the EOS flush makes ready. 30 B-frame pictures must come out 30/30,
+ * in display order (PTS strictly increasing, set-complete). */
+TEST(DecoderRam, HevcReorderTailDeliversEveryFrameAtEos) {
+    const std::string path =
+        ::testing::TempDir() + "ucodec-hevc-reorder-8bit.265";
+    std::vector<int64_t> au_pts;
+    if (!ucodec_corpus::encode_x265(path, 64, 64, 30,
+                                    "bframes=3:b-pyramid=1", 8,
+                                    X265_CSP_I420, &au_pts)) {
+        GTEST_SKIP() << "x265 8-bit encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const auto aus = split_access_units(stream);
+    ASSERT_EQ(30u, aus.size());
+    ASSERT_EQ(aus.size(), au_pts.size())
+        << "expected one x265 picture per access unit";
+
+    ucodec_decoder* d = make_dec("hevc");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (size_t i = 0; i < aus.size(); ++i) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, aus[i].data(),
+                                        static_cast<int>(aus[i].size()),
+                                        au_pts[i]))
+            << "AU " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+
+    ASSERT_EQ(aus.size(), fs.frames.size())
+        << "EOS must not swallow the display-order tail";
+    std::vector<int64_t> seen;
+    for (size_t i = 0; i < fs.frames.size(); ++i) {
+        seen.push_back(fs.frames[i].pts);
+        EXPECT_EQ(UCODEC_FMT_YUV420P, fs.frames[i].format);
+        if (i) {
+            EXPECT_LT(fs.frames[i - 1].pts, fs.frames[i].pts)
+                << "RAM frames must arrive in display order (frame " << i
+                << ")";
+        }
+    }
+    std::vector<int64_t> want = au_pts;
+    std::sort(seen.begin(), seen.end());
+    std::sort(want.begin(), want.end());
+    EXPECT_EQ(want, seen) << "every PTS must be delivered exactly once";
+    ucodec_decoder_destroy(d);
+}
+
+TEST(DecoderRam, HevcTenBit420ReorderTailDeliversEveryFrame) {
+    const std::string path =
+        ::testing::TempDir() + "ucodec-hevc-reorder-10bit.265";
+    std::vector<int64_t> au_pts;
+    if (!ucodec_corpus::encode_x265(path, 64, 64, 16,
+                                    "bframes=3:b-pyramid=1", 10,
+                                    X265_CSP_I420, &au_pts)) {
+        GTEST_SKIP() << "x265 10-bit encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const auto aus = split_access_units(stream);
+    ASSERT_EQ(16u, aus.size());
+    ASSERT_EQ(aus.size(), au_pts.size());
+
+    ucodec_decoder* d = make_dec("hevc");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (size_t i = 0; i < aus.size(); ++i) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, aus[i].data(),
+                                        static_cast<int>(aus[i].size()),
+                                        au_pts[i]))
+            << "AU " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ASSERT_EQ(aus.size(), fs.frames.size());
+    for (size_t i = 0; i < fs.frames.size(); ++i) {
+        EXPECT_EQ(UCODEC_FMT_YUV420P10, fs.frames[i].format);
+        if (i) {
+            EXPECT_LT(fs.frames[i - 1].pts, fs.frames[i].pts);
+        }
+    }
+    ucodec_decoder_destroy(d);
+}
+
+TEST(DecoderRam, HevcSingleFrameDeliversAtEos) {
+    const std::string path =
+        ::testing::TempDir() + "ucodec-hevc-one-frame.265";
+    if (!ucodec_corpus::encode_x265(path, 64, 64, 1, "bframes=0", 8,
+                                    X265_CSP_I420)) {
+        GTEST_SKIP() << "x265 8-bit encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    ucodec_decoder* d = make_dec("hevc");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_decoder_decode(d, stream.data(),
+                                    static_cast<int>(stream.size()), 0));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ASSERT_EQ(1u, fs.frames.size());
+    EXPECT_EQ(0, fs.frames[0].pts);
+    ucodec_decoder_destroy(d);
+}
+
+/* ---- 0.3.2: unsupported HEVC shapes fail honestly ------------------ */
+
+/* libde265 allocates 4:2:2 / 4:4:4 / 12-bit images, but the public RAM
+ * face carries 4:2:0 8/10-bit only. The engine must say so: either
+ * create refuses (hvcC known up front) or the first VCL decode fails -
+ * never "OK, 0 frames, no error". */
+TEST(DecoderRam, HevcUnsupportedShapesFailHonestly) {
+    int exercised = 0;
+    for (const Shape& shape : kUnsupportedShapes) {
+        const std::string path =
+            ::testing::TempDir() + "ucodec-" + shape.name + ".265";
+        if (!ucodec_corpus::encode_x265(path, 64, 64, 5, "bframes=0",
+                                        shape.bit_depth, shape.csp)) {
+            continue; /* shape not built into this libx265 */
+        }
+        ++exercised;
+        std::vector<uint8_t> stream;
+        ASSERT_TRUE(read_file(path, &stream)) << shape.name;
+
+        ucodec_decoder* d = make_dec("hevc");
+        ASSERT_NE(nullptr, d) << shape.name
+                              << " (Annex-B create may defer the shape)";
+        ucodec_test::FrameSink fs;
+        ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+        const ucodec_status st = ucodec_decoder_decode(
+            d, stream.data(), static_cast<int>(stream.size()), 0);
+        EXPECT_TRUE(st == UCODEC_ERR_UNSUPPORTED ||
+                    st == UCODEC_ERR_SW_FAILED)
+            << shape.name << ": status=" << st
+            << " - OK here is the silent-zero-frame defect";
+        EXPECT_EQ(0u, fs.frames.size()) << shape.name;
+        const char* why = ucodec_decoder_get_path_reason(d);
+        ASSERT_NE(nullptr, why) << shape.name;
+        EXPECT_NE(nullptr, std::strstr(why, "output contract"))
+            << shape.name << ": path reason must name the shape refusal, "
+            << "got: " << why;
+        ucodec_decoder_destroy(d);
+    }
+    if (!exercised) GTEST_SKIP() << "no unsupported shape buildable here";
+}
+
+/* A raw Annex-B session that starts mid-stream (no SPS/PPS received)
+ * cannot know the shape; the first VCL must fail instead of answering
+ * OK and never producing a picture. */
+TEST(DecoderRam, HevcVclWithoutParameterSetsFailsHonestly) {
+    const std::string path =
+        ::testing::TempDir() + "ucodec-hevc-vcl-only.265";
+    if (!ucodec_corpus::encode_x265(path, 64, 64, 5, "bframes=0", 8,
+                                    X265_CSP_I420)) {
+        GTEST_SKIP() << "x265 8-bit encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const auto aus = split_access_units(stream);
+    ASSERT_GE(aus.size(), 2u);
+
+    ucodec_decoder* d = make_dec("hevc");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    /* AU 1 is a P slice: no parameter sets in this packet and none
+     * were received before. */
+    const ucodec_status st = ucodec_decoder_decode(
+        d, aus[1].data(), static_cast<int>(aus[1].size()), 1);
+    EXPECT_TRUE(st == UCODEC_ERR_SW_FAILED || st == UCODEC_ERR_UNSUPPORTED)
+        << "status=" << st
+        << " - OK here is the silent-zero-frame defect";
+    EXPECT_EQ(0u, fs.frames.size());
+    ucodec_decoder_destroy(d);
+}
+
+/* Length-prefixed sessions know the shape from hvcC before any packet:
+ * create itself must answer UNSUPPORTED. */
+TEST(DecoderRam, HevcUnsupportedHvccRejectedAtCreate) {
+    int exercised = 0;
+    for (const Shape& shape : kUnsupportedShapes) {
+        const std::string path =
+            ::testing::TempDir() + "ucodec-" + shape.name + "-hvcc.265";
+        if (!ucodec_corpus::encode_x265(path, 64, 64, 5, "bframes=0",
+                                        shape.bit_depth, shape.csp)) {
+            continue;
+        }
+        ++exercised;
+        std::vector<uint8_t> stream;
+        ASSERT_TRUE(read_file(path, &stream)) << shape.name;
+        const std::vector<uint8_t> hvcc = build_hvcc(stream);
+        ASSERT_FALSE(hvcc.empty()) << shape.name;
+
+        ucodec_dec_config c{};
+        c.codec = "hevc";
+        c.prefer_hw = 0;
+        c.allow_sw_fallback = 1;
+        c.max_consecutive_errors = 8;
+        c.output = UCODEC_OUTPUT_RAM;
+        c.packet_format = UCODEC_PKTS_LENGTH_PREFIXED;
+        c.extradata = hvcc.data();
+        c.extradata_size = static_cast<int>(hvcc.size());
+        ucodec_decoder* d = nullptr;
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, ucodec_decoder_create(&c, &d))
+            << shape.name;
+        EXPECT_EQ(nullptr, d) << shape.name;
+    }
+    if (!exercised) GTEST_SKIP() << "no unsupported shape buildable here";
+}
+
+/* The create-time gate must not overreach: 4:2:0 10-bit hvcC sessions
+ * still come up (YUV420P10 face unchanged). */
+TEST(DecoderRam, HevcTenBit420HvccCreateAccepted) {
+    const std::string path =
+        ::testing::TempDir() + "ucodec-hevc-420-10-hvcc.265";
+    if (!ucodec_corpus::encode_x265(path, 64, 64, 5, "bframes=0", 10,
+                                    X265_CSP_I420)) {
+        GTEST_SKIP() << "x265 10-bit encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const std::vector<uint8_t> hvcc = build_hvcc(stream);
+    ASSERT_FALSE(hvcc.empty());
+
+    ucodec_dec_config c{};
+    c.codec = "hevc";
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 8;
+    c.output = UCODEC_OUTPUT_RAM;
+    c.packet_format = UCODEC_PKTS_LENGTH_PREFIXED;
+    c.extradata = hvcc.data();
+    c.extradata_size = static_cast<int>(hvcc.size());
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ASSERT_NE(nullptr, d);
     ucodec_decoder_destroy(d);
 }

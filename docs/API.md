@@ -10,7 +10,7 @@
 | `UCODEC_OK` | 成功 |
 | `UCODEC_ERR_INVALID_ARG` | NULL 参数、非法配置、已销毁/非法句柄 |
 | `UCODEC_ERR_NO_DEVICE` | 无可用 GPU 节点且禁止软件回退；或 `output=DMABUF` 且无任何硬件 |
-| `UCODEC_ERR_UNSUPPORTED` | 能力真实缺失（不伪造支持），如非 VAAPI 会话的 encode_dmabuf、多 object dma-buf、非 NV12 dmabuf 输入 |
+| `UCODEC_ERR_UNSUPPORTED` | 能力真实缺失（不伪造支持），如非 VAAPI 会话的 encode_dmabuf、多 object dma-buf、非 NV12 dmabuf 输入；HEVC 软解不支持的流形状（chroma≠4:2:0 或位深∉{8,10}） |
 | `UCODEC_ERR_HW_FAILED` | 硬件路径失败且 `allow_sw_fallback=0`；或硬件会话运行期错误；或 `output=DMABUF` 时硬件链尽（SW 无法承载 DMABUF 输出） |
 | `UCODEC_ERR_SW_FAILED` | 软件路径运行期错误（如坏包） |
 | `UCODEC_ERR_DMABUF` | DMA-BUF 导入/导出失败（S3+） |
@@ -158,9 +158,24 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
   （`UCODEC_FMT_P010`，10 bit 在 16-bit 字的高位），软解面为
   `UCODEC_FMT_YUV420P10`（10 bit 在低位、planar）——两者是同一画面
   的不同布局，比较/转换按位移处理。越界深度/色度（12-bit、
-  4:2:2/4:4:4）在 hw-first 路径诚实返回 `UNSUPPORTED`；显式强制 SW
-  时软解器能解但无公共面，帧格式为 `UCODEC_FMT_NONE`。
+  4:2:2/4:4:4）在 hw-first 路径诚实返回 `UNSUPPORTED`；**0.3.2 起
+  软件路径同形**：lp 会话从 hvcC（Annex-B extradata 亦可）解析
+  VPS/SPS，`chroma_format_idc != 1` 或位深 ∉ {8,10} 时
+  `ucodec_decoder_create` 直接返回 `UCODEC_ERR_UNSUPPORTED`；Annex-B
+  裸流在首包前拿不到 SPS 时 create 允许成功，但首个 VCL 解码返回
+  `UCODEC_ERR_UNSUPPORTED`（参数集缺失为 `SW_FAILED`），原因同时
+  追加到 `get_path_reason()`。**不存在“OK + 0 帧”的静默形态**，
+  也不再交付 `UCODEC_FMT_NONE` 帧。4:2:0 8/10-bit 的
+  YUV420P/YUV420P10 交付路径不变。create 期拒绝按 API 约定不返回
+  句柄（原因经 `UCODEC_LOG=warn` 输出同一串）；已创建会话的运行期
+  拒绝则可从 `get_path_reason()` 读取。
   `pts` 透传输入包的 pts。
+- **EOF/显示序语义（0.3.2）**：`flush` 交付全部待输出帧（含重排
+  尾巴），RAM 帧按**显示序**到达、`pts` 单调递增。含 B 帧的 HEVC
+  流输入 N 个访问单元得到 N 帧——此前 EOS 时输出队列中的第二帧
+  被误释放，表现为 N-1（ten/reg/eight 等有重排尾巴的流；无尾巴的
+  loop 流与 H.264/OpenH264 不受影响）。单帧 HEVC 与 10-bit 4:2:0
+  同样精确。
 - **已知限制（libde265 1.0.16）**：libde265 在部分 B 帧时域 MVP 路径
   会读取未初始化堆。进程内尚未初始化 libva 时（常见软件回退路径）
   输出正确且可复现；若同一进程已创建过 VAAPI 会话，回收堆的脏字节
@@ -219,7 +234,7 @@ target_link_libraries(app PRIVATE ucodec::ucodec)          # 核心
 target_link_libraries(app PRIVATE ucodec::ucodec-egl)      # dmabuf 渲染（可选）
 ```
 
-- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.3.0。
+- 版本文件 `SameMajorVersion` 兼容（同主版本互装）；当前 0.3.2。
 - **零 find_dependency**（设计立场）：公共头是自包含 C，真实依赖
   （libva/libdrm、x264/x265/libvpx/dav1d/OpenH264/libde265/SVT-AV1、
   EGL/GLESv2）全部由已装 .so 的 NEEDED 项承载——与

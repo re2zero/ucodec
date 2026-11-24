@@ -59,8 +59,12 @@ std::unique_ptr<IDecoderImpl> create_dav1d_decoder(const DecConfig& cfg,
                                                    std::string* reason);
 std::unique_ptr<IDecoderImpl> create_openh264_decoder(const DecConfig& cfg,
                                                       std::string* reason);
+/* `status` reports why a factory refused the session: UNSUPPORTED is a
+ * permanent stream-shape refusal (the create-time chain propagates it
+ * instead of collapsing to SW_FAILED). */
 std::unique_ptr<IDecoderImpl> create_de265_decoder(const DecConfig& cfg,
-                                                   std::string* reason);
+                                                   std::string* reason,
+                                                   ucodec_status* status);
 std::unique_ptr<IDecoderImpl> create_vah264_decoder(const DecConfig& cfg,
                                                     const char* render_node,
                                                     std::string* reason);

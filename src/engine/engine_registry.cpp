@@ -83,8 +83,10 @@ std::unique_ptr<IEncoderImpl> va_enc_create(const char* id,
 std::unique_ptr<IDecoderImpl> va_dec_create(const char* id,
                                             const DecConfig& cfg,
                                             const ProbeDetail& probe,
-                                            std::string* reason) {
+                                            std::string* reason,
+                                            ucodec_status* status) {
     (void)id;
+    (void)status; /* shape refusals surface from the first packet */
     if (cfg.codec == "h264")
         return create_vah264_decoder(cfg, probe.pub.render_node, reason);
     if (cfg.codec == "hevc")
@@ -107,8 +109,10 @@ std::unique_ptr<IEncoderImpl> nvenc_enc_create(const char* id,
 std::unique_ptr<IDecoderImpl> cuvid_dec_create(const char* id,
                                                const DecConfig& cfg,
                                                const ProbeDetail&,
-                                               std::string* reason) {
+                                               std::string* reason,
+                                               ucodec_status* status) {
     (void)id;
+    (void)status;
     return create_nvdec_decoder(cfg, reason);
 }
 
@@ -141,33 +145,40 @@ std::unique_ptr<IEncoderImpl> vpx_enc_create(const char* id,
 std::unique_ptr<IDecoderImpl> vpx_dec_create(const char* id,
                                              const DecConfig& cfg,
                                              const ProbeDetail&,
-                                             std::string* reason) {
+                                             std::string* reason,
+                                             ucodec_status* status) {
     (void)id;
+    (void)status;
     return create_vpxvp9_decoder(cfg, reason);
 }
 
 std::unique_ptr<IDecoderImpl> dav1d_dec_create(const char* id,
                                                const DecConfig& cfg,
                                                const ProbeDetail&,
-                                               std::string* reason) {
+                                               std::string* reason,
+                                               ucodec_status* status) {
     (void)id;
+    (void)status;
     return create_dav1d_decoder(cfg, reason);
 }
 
 std::unique_ptr<IDecoderImpl> openh264_dec_create(const char* id,
                                                   const DecConfig& cfg,
                                                   const ProbeDetail&,
-                                                  std::string* reason) {
+                                                  std::string* reason,
+                                                  ucodec_status* status) {
     (void)id;
+    (void)status;
     return create_openh264_decoder(cfg, reason);
 }
 
 std::unique_ptr<IDecoderImpl> de265_dec_create(const char* id,
                                                const DecConfig& cfg,
                                                const ProbeDetail&,
-                                               std::string* reason) {
+                                               std::string* reason,
+                                               ucodec_status* status) {
     (void)id;
-    return create_de265_decoder(cfg, reason);
+    return create_de265_decoder(cfg, reason, status);
 }
 
 std::unique_ptr<IEncoderImpl> svtav1_enc_create(const char* id,

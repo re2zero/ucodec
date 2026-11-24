@@ -17,10 +17,11 @@
 extern "C" {
 #endif
 
-/* Keep in sync with project(ucodec VERSION ...) in CMakeLists.txt. */
+/* Keep in sync with project(ucodec VERSION ...) in CMakeLists.txt; the
+ * configure step hard-fails when these drift. */
 #define UCODEC_VERSION_MAJOR 0
 #define UCODEC_VERSION_MINOR 3
-#define UCODEC_VERSION_PATCH 1
+#define UCODEC_VERSION_PATCH 2
 
 /* ------------------------------------------------------------------ */
 /* Status codes                                                        */

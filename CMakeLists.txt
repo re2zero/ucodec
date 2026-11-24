@@ -1,9 +1,41 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
-    VERSION 0.3.1
+    VERSION 0.3.2
     DESCRIPTION "Linux hardware-first codec library (VAAPI/NVENC + direct software engines)"
     LANGUAGES C CXX)
+
+# The public header carries the only compile-time version a plain C
+# consumer sees (UCODEC_VERSION_*). Hard-check it against project(VERSION)
+# at configure time so a version bump cannot silently leave the header
+# behind (0.3.2 was the first drift: project 0.3.2, header 0.3.1).
+set(_ucodec_header_version "")
+foreach(_part MAJOR MINOR PATCH)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/include/ucodec/ucodec.h"
+         _ucodec_ver_line
+         REGEX "^#define UCODEC_VERSION_${_part} +[0-9]+$")
+    if(NOT _ucodec_ver_line)
+        message(FATAL_ERROR
+            "ucodec: include/ucodec/ucodec.h is missing "
+            "UCODEC_VERSION_${_part}")
+    endif()
+    string(REGEX MATCH "[0-9]+$" _ucodec_ver_num "${_ucodec_ver_line}")
+    if(_ucodec_header_version STREQUAL "")
+        set(_ucodec_header_version "${_ucodec_ver_num}")
+    else()
+        string(APPEND _ucodec_header_version ".${_ucodec_ver_num}")
+    endif()
+endforeach()
+if(NOT _ucodec_header_version STREQUAL "${PROJECT_VERSION}")
+    message(FATAL_ERROR
+        "ucodec: public header version ${_ucodec_header_version} != "
+        "project version ${PROJECT_VERSION}; update "
+        "include/ucodec/ucodec.h")
+endif()
+# Re-run the check when the header itself changes (file(STRINGS) alone
+# does not register a configure dependency).
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/ucodec/ucodec.h")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

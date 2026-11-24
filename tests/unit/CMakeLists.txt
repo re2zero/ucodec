@@ -81,6 +81,12 @@ endforeach()
 # Packet-format tests read the src/ parse headers directly.
 target_include_directories(uc-test-pkts PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# decoder_ram generates its HEVC corpus through the x265 API directly
+# (reorder-tail EOF counts, 10-bit 4:2:0, unsupported-shape refusal).
+target_link_libraries(uc-test-decoder-ram PRIVATE ${UCODEC_TEST_CORPUS_LIBS})
+target_include_directories(uc-test-decoder-ram PRIVATE
+    ${UCODEC_TEST_CORPUS_INCLUDES})
+
 # Pixel-format mapping (public format helpers; no external codec libs).
 add_executable(uc-test-format-map test_format_map.cpp)
 target_link_libraries(uc-test-format-map PRIVATE

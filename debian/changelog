@@ -1,3 +1,31 @@
+ucodec (0.3.2) unstable; urgency=medium
+
+  * HEVC software decode shape contract: libde265 can allocate
+    4:2:2/4:4:4/12-bit images, but the public RAM face only carries
+    4:2:0 at 8/10 bits - the engine used to answer OK and emit zero
+    frames. The direct de265 engine now parses the stream's own
+    VPS/SPS through the engine-neutral HEVC parser (src/parse):
+    hvcC/Annex-B extradata is validated at create and refused with
+    UCODEC_ERR_UNSUPPORTED; Annex-B raw streams are gated at the first
+    VCL NAL (missing parameter sets are SW_FAILED); a decoded picture
+    outside the face is a hard UNSUPPORTED backstop. The refusal
+    detail is appended to get_path_reason(). The 4:2:0 8/10-bit
+    (YUV420P/YUV420P10) path and the hardware engines' existing honest
+    UNSUPPORTED behavior are unchanged.
+  * libde265 EOS frame loss: de265_get_next_picture() already removes
+    (releases) the picture; the extra de265_release_next_picture()
+    popped the second of the two pictures made ready by the EOS flush.
+    Reordered HEVC streams now deliver N/N frames in display order with
+    monotonic PTS (ten/reg/eight/WPP samples and 1-frame/10-bit 4:2:0).
+    The x265 recording profile drops its b-pyramid=0 workaround: it was
+    a symptom of this bug, not an encoder requirement.
+  * Tests: decoder_ram generates its HEVC corpus through the x265 API:
+    30-frame B-pyramid and 16-frame Main10 reorder-tail frame counts,
+    single-frame EOF, 4:2:2-10 / 4:4:4-10 / 4:2:0-12 refusal (in-band
+    first VCL and hvcC create-time), and a 4:2:0-10 hvcC accept guard.
+
+ -- ucodec maintainers <ucodec@localhost>  Mon, 24 Nov 2026 12:00:00 +0800
+
 ucodec (0.3.1) unstable; urgency=medium
 
   * Packaging: the EGL dma-buf helper now ships in the libucodec0 runtime

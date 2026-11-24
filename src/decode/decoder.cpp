@@ -158,6 +158,7 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
      * RAM frames cannot become dma-bufs without the copy this API
      * refuses to fake. Reason strings keep their recorded shapes. */
     std::string sw_create_reason; /* software-slot failure detail */
+    ucodec_status sw_create_status = UCODEC_ERR_SW_FAILED;
     for (const char* const* e = desc->dec_engines; e && *e; ++e) {
         const ucodec::EngineDesc* ed = ucodec::find_engine(*e);
         if (!ed || !ed->create_decoder) {
@@ -186,7 +187,9 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
         }
 
         std::string create_reason;
-        dec->impl = ed->create_decoder(ed->id, cfg, probe, &create_reason);
+        ucodec_status create_status = UCODEC_ERR_SW_FAILED;
+        dec->impl = ed->create_decoder(ed->id, cfg, probe, &create_reason,
+                                       &create_status);
         if (dec->impl) {
             if (std::strcmp(dec->impl->engine_id(), ed->id) != 0)
                 ULOG_WARN("decoder: impl reports engine '%s', chain slot '%s'",
@@ -208,6 +211,7 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
          * moves on; the software slot surfaces through the block below. */
         if (ed->kind == ucodec::EngineKind::Software) {
             sw_create_reason = create_reason;
+            sw_create_status = create_status;
             break;
         }
         why = std::string(ed->dec_fail_prefix) + ": " + create_reason;
@@ -244,11 +248,15 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
 
     if (!dec->impl) {
         /* The software slot failed its single attempt (forced-sw, or the
-         * chain tail after hardware hops). */
+         * chain tail after hardware hops). A permanent stream-shape
+         * refusal keeps its own status: the caller must be able to tell
+         * "nothing can ever decode this stream" from "the path broke". */
         ULOG_ERROR("decoder: software decoder unavailable: %s",
                    sw_create_reason.c_str());
         delete dec;
-        return UCODEC_ERR_SW_FAILED;
+        return sw_create_status == UCODEC_ERR_UNSUPPORTED
+                   ? UCODEC_ERR_UNSUPPORTED
+                   : UCODEC_ERR_SW_FAILED;
     }
 
     ucodec::handle_registry_add(dec);
@@ -284,7 +292,7 @@ static bool maybe_fallback_after_errors(ucodec_decoder* dec) {
     const EngineDesc* swd = drow ? sw_chain_engine(*drow, false) : nullptr;
     std::string reason;
     auto sw = swd ? swd->create_decoder(swd->id, dec->cfg, probe_cached(),
-                                        &reason)
+                                        &reason, nullptr)
                   : nullptr;
     if (!sw) {
         ULOG_ERROR("decoder: error-triggered sw fallback failed: %s",
@@ -376,6 +384,14 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
         maybe_fallback_after_errors(dec);
         /* The current packet was consumed by the failed impl; after a
          * fallback the caller should re-send from the next keyframe. */
+    } else if (st == UCODEC_ERR_UNSUPPORTED) {
+        /* Permanent stream-shape refusal: surface the engine detail on
+         * the path-reason channel so a caller holding a created session
+         * learns why no frame can ever come. Not a health event - the
+         * fallback counters stay untouched. */
+        const std::string& why = dec->impl->last_error();
+        if (!why.empty() && dec->path_reason.find(why) == std::string::npos)
+            dec->path_reason += "; " + why;
     }
     return st;
 }

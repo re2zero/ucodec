@@ -196,8 +196,8 @@ inline std::vector<FrameSink::Frame> decode_with(const char* engine_id,
     ucodec::DecConfig cfg;
     cfg.codec = codec;
     std::string reason;
-    auto dec =
-        ed->create_decoder(ed->id, cfg, ucodec::probe_cached(), &reason);
+    auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
+                                  &reason, nullptr);
     if (!dec) {
         if (::getenv("E5CVDbg"))
             fprintf(stderr, "[cv] %s: create fail %s\n", engine_id,

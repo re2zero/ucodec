@@ -88,8 +88,8 @@ EngineRun decode_engine_status(const char* engine_id, const char* codec,
     ucodec::DecConfig cfg;
     cfg.codec = codec;
     std::string reason;
-    auto dec =
-        ed->create_decoder(ed->id, cfg, ucodec::probe_cached(), &reason);
+    auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
+                                  &reason, nullptr);
     if (!dec) {
         r.status = UCODEC_ERR_UNSUPPORTED;
         r.err = "create failed: " + reason;
@@ -259,12 +259,12 @@ const std::string& hevc_corpus_dir() {
             int w = 0, h = 0;
             if (!ucodec_corpus::parse_size(shape.size, &w, &h))
                 return std::string();
-            /* b-pyramid=0: libde265 1.0.16 loses the final B-pyramid
-             * picture at EOS (one frame per stream, isolated with a
-             * direct libde265 harness). The reference must be
-             * frame-exact for the packet-for-packet gate; the direct
-             * VAAPI decoder still covers pyramid streams via the
-             * hardware legs. */
+            /* b-pyramid=0: keep the crossval corpus on its long-verified
+             * non-pyramid shape. 0.3.2 root-caused the historical last
+             * frame loss to ucodec's double release at EOS (not to
+             * pyramid coding); decoder_ram covers B-pyramid streams
+             * frame-exact, and the direct VAAPI decoder still covers
+             * pyramid streams via the hardware legs. */
             const std::string params =
                 shape.x265_params[0]
                     ? std::string("keyint=16:min-keyint=16:b-pyramid=0:") +
@@ -525,7 +525,7 @@ TEST(VaDirectCrossvalVp9, DmabufOutputLeg) {
     cfg.output = UCODEC_OUTPUT_DMABUF;
     std::string reason;
     auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
-                                  &reason);
+                                  &reason, nullptr);
     ASSERT_NE(dec, nullptr) << reason;
 
     struct DmabufSink {
@@ -607,7 +607,7 @@ TEST(VaDirectCrossvalVp9P2, DmabufOutputLeg) {
     cfg.output = UCODEC_OUTPUT_DMABUF;
     std::string reason;
     auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
-                                  &reason);
+                                  &reason, nullptr);
     ASSERT_NE(dec, nullptr) << reason;
 
     struct DmabufSink {
@@ -733,7 +733,7 @@ TEST(VaDirectCrossvalHevc10, DmabufOutputLeg) {
     cfg.output = UCODEC_OUTPUT_DMABUF;
     std::string reason;
     auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
-                                  &reason);
+                                  &reason, nullptr);
     ASSERT_NE(dec, nullptr) << reason;
 
     struct DmabufSink {
@@ -808,7 +808,7 @@ TEST(VaDirectCrossvalHevc, ConformanceFlipVectors) {
         cfg.codec = "hevc";
         std::string reason;
         auto dec = ed->create_decoder(ed->id, cfg,
-                                      ucodec::probe_cached(), &reason);
+                                      ucodec::probe_cached(), &reason, nullptr);
         if (!dec) {
             r.status = UCODEC_ERR_UNSUPPORTED;
             r.err = "create failed: " + reason;
@@ -1037,7 +1037,7 @@ TEST(VaDirectCrossvalHevc, DmabufOutputLeg) {
     cfg.output = UCODEC_OUTPUT_DMABUF;
     std::string reason;
     auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
-                                  &reason);
+                                  &reason, nullptr);
     ASSERT_NE(dec, nullptr) << reason;
 
     struct DmabufSink {
@@ -1196,7 +1196,7 @@ TEST(VaDirectCrossval, DmabufOutputLeg) {
     cfg.output = UCODEC_OUTPUT_DMABUF;
     std::string reason;
     auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
-                                  &reason);
+                                  &reason, nullptr);
     ASSERT_NE(dec, nullptr) << reason;
 
     struct DmabufSink {

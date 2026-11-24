@@ -33,7 +33,7 @@ NVENC 验证构建：`cmake -B build-nvenc -DUCODEC_ENABLE_NVENC=ON`。
 | fallback_hw_fail | FORCE_HW_FAIL（节点在、试编解码失败）：回退 SW 带原因；禁止回退 → HW_FAILED | 硬件可用但试编码失败 |
 | fallback_dmabuf_no_hw | DMABUF 输出 + 无硬件：恒 NO_DEVICE（allow_sw_fallback 两态）；prefer_hw=0 → INVALID_ARG | DMABUF 无 SW 跳语义 |
 | encoder_ram | h264/hevc 往返（30/10 帧解码计数相等、尺寸、格式）；首包关键帧；Annex-B 起始码；低延迟逐帧出包；码率影响输出体积；NV12 输入；超大分辨率拒绝；**S7：录屏 bf=3 语义（dts 严格递增、pts 集合无损、key 位与 NAL 级一致、40 帧解码回环）+ 低延迟 dts==pts 恒等式**；**0.1.3：vp9（libvpx）/av1（SVT-AV1）SW 往返——引擎未编入构建时诚实 SW_FAILED + SKIP** | 空帧、bitrate=0 等（api_boundary） |
-| decoder_ram | 内嵌 5 帧码流精确计数；PTS 透传；截断包不崩溃且会话可用；垃圾包 10 轮不崩溃；size=0/负数；连续错误注入后回退或持续报错（不卡死）；**S7：flapping 会话密度切换（24 错/32 窗触发器；SW-only 机不卡死不切换的诚实形状；VAAPI/NVDEC 机 reason 留痕 "error-density"）**；**0.1.3：四行试探流整包一喂 ≥1 帧（h264 64x64 + hevc/vp9/av1 256x256——钉死 probe trial 的包形状与尺寸规则）** | 坏包风暴 |
+| decoder_ram | 内嵌 5 帧码流精确计数；PTS 透传；截断包不崩溃且会话可用；垃圾包 10 轮不崩溃；size=0/负数；连续错误注入后回退或持续报错（不卡死）；**S7：flapping 会话密度切换（24 错/32 窗触发器；SW-only 机不卡死不切换的诚实形状；VAAPI/NVDEC 机 reason 留痕 "error-density"）**；**0.1.3：四行试探流整包一喂 ≥1 帧（h264 64x64 + hevc/vp9/av1 256x256——钉死 probe trial 的包形状与尺寸规则）**；**0.3.2：x265 直成语料——30 帧 B-pyramid 与 16 帧 Main10 重排尾巴 N/N 帧 + 显示序 PTS 严格递增、1 帧 HEVC EOF；4:2:2-10/4:4:4-10/4:2:0-12 在 Annex-B 首 VCL 与 LP+hvcC create 两形均诚实拒绝（无 "OK+0 帧"），4:2:0-10 hvcC 仍可创建** | 坏包风暴；重排尾巴丢帧；越界形状静默 |
 | dmabuf_output | 链尽语义（NO_DEVICE/HW_FAILED，绝不静默 SW）；NVDEC 拒绝留痕（NVENC 构建真跑）；VAAPI 机真导出：fd 回调内活/回调后死、NV12 描述符（planes/fourcc/stride）、fd 计数不漂移、ram 回调不触发、错误注入不切 SW | 驱动导出形态差异（r600 双 layer 展平） |
 | enc_dmabuf_input | 全机会话形状：SW/NVENC 会话 encode_dmabuf → UNSUPPORTED 且会话仍可用于 RAM；VAAPI 机会话内坏输入三态（INVALID_ARG/UNSUPPORTED）；VAAPI 机内部导入函数输入校验（负 fd/零 stride/尺寸不符 INVALID_ARG，多 object/非 NV12 UNSUPPORTED）+ **decode-export → 导入 → 下载逐字节回路**（导入发生在导出回调内；导出方 fd 关闭后 VA surface 仍有效；fd 计数不漂移） | 导入需 VAAPI 但无需 VCE（r600 可跑）；喂入粒度：直调解码器以 AU 为包单位（Annex-B 契约，DESIGN §3.7） |
 | packet_formats | **0.1.4**：LP 模式回环（SW 编码产物合成 avcC/hvcC + 逐帧 MP4 样本 → 帧数与 Annex-B 等价）；vp9/av1 双模式恒等直通；非法 packet_format/LP 缺 extradata → INVALID_ARG；畸形 extradata → bsf init 只警告（创建通过）、转换期拒绝 → INVALID_ARG + 0 帧 | 机器无关纯 SW 合成 |
@@ -110,8 +110,8 @@ libde265 在部分 B 帧的时域 MVP 路径读取未初始化堆。新进程里
 
 ```bash
 cd build && cpack
-dpkg-deb -c libucodec0_*.deb     # libucodec.so.0.3.1 + so.0
-                                  # + libucodec-egl.so.0.3.1 + so.0
+dpkg-deb -c libucodec0_*.deb     # libucodec.so.0.3.2 + so.0
+                                  # + libucodec-egl.so.0.3.2 + so.0
                                   # + ucodec-probe
 dpkg-deb -c libucodec-dev_*.deb  # ucodec.h + ucodec_egl.h + 两个 so 链接
                                   # + lib/cmake/ucodec/ 三件套（S7）
@@ -125,8 +125,8 @@ staged install + `find_package(ucodec)` 消费者全闭环（含 ASan 树）。
 
 NVENC 构建出包：`cd build-nvenc && cpack`——依赖同默认构建
 （nvenc/cuvid 直调引擎运行时 dlopen 驱动库，无额外 NEEDED）。S7 起版本
-带 `+nvenc` 后缀（如 `0.3.1+nvenc`）：默认与 NVENC 两套 deb 可同目录
-共存不混淆，dpkg 升级序 `0.3.0 < 0.3.1+nvenc`（DESIGN §3.10）。
+带 `+nvenc` 后缀（如 `0.3.2+nvenc`）：默认与 NVENC 两套 deb 可同目录
+共存不混淆，dpkg 升级序 `0.3.1 < 0.3.2+nvenc`（DESIGN §3.10）。
 
 `ldd libucodec.so` 必须只出现 libva/libdrm 与直调编解码库
 （libx264/libx265/libvpx/libdav1d/libde265/libopenh264/libSvtAv1Enc），

@@ -48,9 +48,13 @@ using EngineGateFn = EngineVerdict (*)(const ProbeDetail& probe,
 using EncoderFactory = std::unique_ptr<IEncoderImpl> (*)(
     const char* engine_id, const EncConfig& cfg, const ProbeDetail& probe,
     std::string* reason);
+/* `status` carries the refusal kind when the factory returns nullptr:
+ * UCODEC_ERR_UNSUPPORTED means the stream shape can never be served
+ * (the create chain answers UNSUPPORTED instead of SW_FAILED); every
+ * other value keeps the historic session-create-failure shape. */
 using DecoderFactory = std::unique_ptr<IDecoderImpl> (*)(
     const char* engine_id, const DecConfig& cfg, const ProbeDetail& probe,
-    std::string* reason);
+    std::string* reason, ucodec_status* status);
 
 struct EngineDesc {
     const char* id;
