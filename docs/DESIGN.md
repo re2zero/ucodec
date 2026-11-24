@@ -117,6 +117,11 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
 - 运行期错误机：连续错误达 `max_consecutive_errors` 或最近 32 次中
   ≥24 次失败，且允许 SW、RAM 输出、当前是硬件路径时，重建到该 codec 的
   软件引擎槽；reason 留痕。
+- 无输出看门狗：硬件 + RAM 会话连续 64 个非 flush 包零帧（“OK 但什么
+  都不交付”的驱动锁死形状）按同一条重建路径处理（reason
+  `no-output-watchdog=64 -> sw fallback`）；禁止 SW 时返回 `HW_FAILED`
+  并在 reason 追加 `no-output-watchdog=64 (silent hw)`。帧计数由库内部的
+  回调包装器完成，用户回调原样转发。
 
 ## 6. probe
 

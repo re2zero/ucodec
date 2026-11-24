@@ -295,6 +295,15 @@ private:
         out.format = bpp_ > 8 ? UCODEC_FMT_P010 : UCODEC_FMT_NV12;
         out.width = disp_w_;
         out.height = disp_h_;
+        /* PTS (P0-3a): disp->timestamp is the parser's per-picture
+         * timestamp and it survives the DPB reorder - measured on
+         * 580.173.02 / P600 with x265+x264 bframes=3: display callbacks
+         * arrive in display order carrying 0..N-1 while packets are fed
+         * in decode order (disp->timestamp == the picture's packet PTS).
+         * Do NOT map CurrPicIdx at decode time instead: the parser
+         * decodes an AU one packet late (the callback fires while the
+         * next AU is being parsed), so a decode-time map labels every
+         * picture with its successor's PTS. */
         out.pts = static_cast<int64_t>(disp->timestamp);
         active_cb_->ram(&out, active_cb_->user);
         return true;

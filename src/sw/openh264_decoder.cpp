@@ -4,12 +4,25 @@
  * OpenH264 instead of libavcodec's native decoder. Fills the
  * "openh264" chain slot (the software tail of the h264 decode chain).
  *
- * OpenH264 has no per-frame timestamp hand-off in the decode API, so
- * the adapter keeps the submitted PTS in a FIFO: one entry per input
- * access unit, popped per output picture. Streams without display
- * reordering (the SW fallback's usual shape) get exact PTS; streams
- * with B-frames keep their decode-order timestamps. The decoder
- * itself is unchanged - output is I420/NV12 as OpenH264 produces it. */
+ * PTS: OpenH264 echoes the per-packet `uiInBsTimeStamp` in
+ * `uiOutYuvTimeStamp` for the picture it belongs to, including through
+ * the display-order reorder buffer (verified against 2.3.1 with an
+ * x264 bframes=3 stream: output timestamps arrive 0..N-1 strictly
+ * increasing while packets are fed in decode order). The adapter
+ * therefore trusts the echoed timestamp - a decode-order FIFO would
+ * mislabel every reordered picture.
+ *
+ * states: DECODING_STATE is a bitmask of *recoverable* stream
+ * conditions (dsFramePending, dsRefLost, dsBitstreamError,
+ * dsNoParamSets, dsDataErrorConcealed, ...) plus a few hard failures.
+ * Only dsOutOfMemory / dsInvalidArgument / dsInitialOptExpected kill
+ * the session; the recoverable bits are logged and the session keeps
+ * its state, exactly the console decoder's contract. Treating
+ * dsNoParamSets as fatal used to kill a whole session on one malformed
+ * or parameter-set-less access unit.
+ *
+ * The decoder is unchanged - output is I420/NV12 as OpenH264 produces
+ * it. */
 #include "../decode/decoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -20,12 +33,19 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <string>
 
 namespace ucodec {
 
 namespace {
+
+/* Hard failures: the session cannot continue. Everything else in
+ * DECODING_STATE is a stream condition that error concealment or a
+ * later keyframe can recover from. */
+bool fatal_state(DECODING_STATE st) {
+    return (st & (dsOutOfMemory | dsInvalidArgument | dsInitialOptExpected)) !=
+           0;
+}
 
 class OpenH264Decoder final : public IDecoderImpl {
 public:
@@ -69,26 +89,38 @@ public:
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         if (!cb.ram) return UCODEC_OK; /* DMABUF sessions never pick SW */
 
-        /* One AU in, at most one picture out; keep the submitted PTS
-         * for the output path (the API carries no timestamp). */
-        pts_q_.push_back(pts);
-        const int got = decode_one(data, size, cb, pts, false);
-        if (got < 0) {
-            pts_q_.pop_back();
-            return UCODEC_ERR_SW_FAILED;
-        }
+        /* One AU in, at most one picture out; the decoder echoes the
+         * packet timestamp on the picture it belongs to. */
+        const int got = decode_one(data, size, cb, pts);
+        if (got < 0) return UCODEC_ERR_SW_FAILED;
         return UCODEC_OK;
     }
 
     ucodec_status flush(const FrameCb& cb) override {
         if (!dec_ || !cb.ram) return UCODEC_OK;
+        /* Signal end-of-stream first: DecodeFrame2(NULL, 0) flips the
+         * context's bEndOfStreamFlag, which is what lets FlushFrame
+         * release the reordered tail. Without it 2.3.1 answers
+         * FlushFrame with "no picture" and the last frames never come
+         * out (observed: 30-frame reordered stream delivered 28). */
+        unsigned char* dst[3] = {nullptr, nullptr, nullptr};
+        SBufferInfo info{};
+        const DECODING_STATE st = dec_->DecodeFrame2(nullptr, 0, dst, &info);
+        if (fatal_state(st)) {
+            err_ = "openh264 flush state=0x" + hex(st);
+            ULOG_WARN("openh264-direct: %s", err_.c_str());
+            return UCODEC_ERR_SW_FAILED;
+        }
+        if (st != dsErrorFree)
+            ULOG_DEBUG("openh264-direct: flush eos state=0x%x (recoverable)",
+                       (unsigned)st);
+        if (info.iBufferStatus == 1) deliver(dst, info, cb);
         /* FlushFrame is the API's explicit "decoded picture remaining
          * in the reorder buffer" drain (profile != Baseline). */
         while (true) {
             const int got = flush_one(cb);
             if (got <= 0) break;
         }
-        pts_q_.clear();
         return UCODEC_OK;
     }
 
@@ -101,10 +133,14 @@ private:
         unsigned char* dst0 = nullptr;
         SBufferInfo info{};
         const DECODING_STATE st = dec_->FlushFrame(&dst0, &info);
-        if (st != dsErrorFree) {
+        if (fatal_state(st)) {
             err_ = "openh264 flush state=0x" + hex(st);
-            ULOG_DEBUG("openh264-direct: %s", err_.c_str());
+            ULOG_WARN("openh264-direct: %s", err_.c_str());
+            return -1;
         }
+        if (st != dsErrorFree)
+            ULOG_DEBUG("openh264-direct: FlushFrame state=0x%x (recoverable)",
+                       (unsigned)st);
         if (info.iBufferStatus != 1) return 0;
         unsigned char* dst[3] = {dst0, info.pDst[1], info.pDst[2]};
         if (!dst[1] && dst0) {
@@ -118,21 +154,24 @@ private:
     }
 
     int decode_one(const uint8_t* data, int size, const FrameCb& cb,
-                   int64_t pts_hint, bool flush) {
+                   int64_t pts) {
         unsigned char* dst[3] = {nullptr, nullptr, nullptr};
         SBufferInfo info{};
-        info.uiInBsTimeStamp = pts_hint == INT64_MIN
-                                   ? 0
-                                   : static_cast<unsigned long long>(pts_hint);
+        info.uiInBsTimeStamp = static_cast<unsigned long long>(pts);
         const DECODING_STATE st =
-            flush ? dec_->DecodeFrame2(nullptr, 0, dst, &info)
-                  : dec_->DecodeFrameNoDelay(data, size, dst, &info);
-        (void)flush;
-        if (st != dsErrorFree) {
+            dec_->DecodeFrameNoDelay(data, size, dst, &info);
+        if (fatal_state(st)) {
             err_ = "openh264 decode state=0x" + hex(st);
-            ULOG_DEBUG("openh264-direct: %s", err_.c_str());
-            if (info.iBufferStatus != 1) return -1;
+            ULOG_WARN("openh264-direct: %s", err_.c_str());
+            return -1;
         }
+        /* Recoverable stream conditions (dsNoParamSets before the first
+         * parameter sets, dsRefLost after packet loss, dsBitstreamError
+         * on corrupt slices, ...) are not session failures: the decoder
+         * keeps its state and the next AU can still produce pictures. */
+        if (st != dsErrorFree)
+            ULOG_DEBUG("openh264-direct: decode state=0x%x (recoverable)",
+                       (unsigned)st);
         if (info.iBufferStatus != 1) return 0;
         deliver(dst, info, cb);
         return 1;
@@ -168,16 +207,9 @@ private:
         }
         out.width = width;
         out.height = height;
-        if (info.uiOutYuvTimeStamp != 0) {
-            out.pts = static_cast<int64_t>(info.uiOutYuvTimeStamp);
-            /* Consume the FIFO entry that belongs to this picture. */
-            if (!pts_q_.empty()) pts_q_.pop_front();
-        } else if (!pts_q_.empty()) {
-            out.pts = pts_q_.front();
-            pts_q_.pop_front();
-        } else {
-            out.pts = 0;
-        }
+        /* The echoed timestamp is the picture's own submission PTS, in
+         * display order (see the file comment). */
+        out.pts = static_cast<int64_t>(info.uiOutYuvTimeStamp);
         cb.ram(&out, cb.user);
     }
 
@@ -200,7 +232,6 @@ private:
     DecConfig cfg_;
     const CodecDesc* desc_ = nullptr;
     ISVCDecoder* dec_ = nullptr;
-    std::deque<int64_t> pts_q_;
     std::string err_;
 };
 

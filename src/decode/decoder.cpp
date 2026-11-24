@@ -20,7 +20,8 @@
 struct ucodec_decoder {
     ucodec::DecConfig cfg;
     std::unique_ptr<ucodec::IDecoderImpl> impl;
-    ucodec::FrameCb cb;
+    ucodec::FrameCb cb;      /* what the API user set */
+    ucodec::FrameCb impl_cb; /* counting wrapper handed to the engine */
     ucodec_path path = UCODEC_PATH_SW;
     std::string path_reason;
     int consecutive_errors = 0;
@@ -32,6 +33,15 @@ struct ucodec_decoder {
     uint32_t err_window = 0;
     int window_calls = 0;
     bool switched_to_sw = false;
+    /* P0-2 no-output watchdog: a hw session that accepts packets but
+     * delivers nothing (cuvid latch shape) answers OK forever; the
+     * counters below turn that silence into a fallback or a loud
+     * HW_FAILED. `frames_in_call` is reset per decode call by the
+     * wrapper callback, `silent_calls` counts consecutive non-flush
+     * calls that produced no frame. */
+    int frames_in_call = 0;
+    int silent_calls = 0;
+    int injected_silent_ = 0; /* UCODEC_INJECT_SILENT_DECODE test hook */
     /* B2 length-prefixed relay (E3): the codec row's direct MP4 ->
      * Annex-B converter (h264/hevc rows; pass-through rows and the
      * default mode carry no converter). */
@@ -40,6 +50,21 @@ struct ucodec_decoder {
 };
 
 namespace ucodec {
+
+/* Frame-callback wrappers: every delivered frame counts toward the
+ * watchdog, then reaches the API user's callback unchanged. */
+static void decoder_ram_trampoline(const ucodec_frame* f, void* user) {
+    auto* dec = static_cast<ucodec_decoder*>(user);
+    ++dec->frames_in_call;
+    if (dec->cb.ram) dec->cb.ram(f, dec->cb.user);
+}
+
+static void decoder_dmabuf_trampoline(const ucodec_dmabuf_frame* f,
+                                      void* user) {
+    auto* dec = static_cast<ucodec_decoder*>(user);
+    ++dec->frames_in_call;
+    if (dec->cb.dmabuf) dec->cb.dmabuf(f, dec->cb.user);
+}
 
 bool validate_dec_config(const ucodec_dec_config* c, DecConfig* out,
                          std::string* reason) {
@@ -106,6 +131,9 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
     auto* dec = new (std::nothrow) ucodec_decoder();
     if (!dec) return UCODEC_ERR_INTERNAL;
     dec->cfg = cfg;
+    dec->impl_cb.ram = &ucodec::decoder_ram_trampoline;
+    dec->impl_cb.dmabuf = &ucodec::decoder_dmabuf_trampoline;
+    dec->impl_cb.user = dec;
 
     /* B2 (E3): length-prefixed h264/hevc sessions own their direct
      * MP4 -> Annex-B converter up front - a malformed extradata blob
@@ -266,8 +294,11 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
 
 namespace ucodec {
 
-/* Returns true if the session was rebuilt on software. */
-static bool maybe_fallback_after_errors(ucodec_decoder* dec) {
+/* Returns true if the session was rebuilt on software. `forced_reason`
+ * (the P0-2 watchdog) bypasses the error counters: the caller already
+ * decided the hw path is unhealthy. */
+static bool maybe_fallback_after_errors(ucodec_decoder* dec,
+                                        const char* forced_reason = nullptr) {
     if (dec->switched_to_sw) return false;
     if (dec->path != UCODEC_PATH_VAAPI && dec->path != UCODEC_PATH_NVDEC)
         return false;
@@ -284,7 +315,7 @@ static bool maybe_fallback_after_errors(ucodec_decoder* dec) {
                          __builtin_popcount(dec->err_window) >= 24;
     const bool consecutive = dec->consecutive_errors >=
                              dec->cfg.max_consecutive_errors;
-    if (!consecutive && !density) return false;
+    if (!forced_reason && !consecutive && !density) return false;
 
     /* Rebuild through the codec row's software engine slot (E0): the new
      * session keeps the row's engine identity instead of an ad hoc name. */
@@ -302,17 +333,52 @@ static bool maybe_fallback_after_errors(ucodec_decoder* dec) {
     dec->impl = std::move(sw);
     dec->path = UCODEC_PATH_SW;
     dec->path_reason =
-        (!consecutive && density)
-            ? "error-density>=24/32 -> sw fallback"
-            : "consecutive-errors=" +
-                  std::to_string(dec->cfg.max_consecutive_errors) +
-                  " -> sw fallback";
+        forced_reason ? forced_reason
+                      : ((!consecutive && density)
+                             ? "error-density>=24/32 -> sw fallback"
+                             : "consecutive-errors=" +
+                                   std::to_string(
+                                       dec->cfg.max_consecutive_errors) +
+                                   " -> sw fallback");
     dec->switched_to_sw = true;
     dec->consecutive_errors = 0;
     dec->err_window = 0;
     dec->window_calls = 0;
+    dec->silent_calls = 0;
     ULOG_WARN("decoder: %s", dec->path_reason.c_str());
     return true;
+}
+
+/* P0-2 no-output watchdog. A hw engine can accept every packet and
+ * deliver nothing while answering OK (measured: cuvid latch under
+ * concurrent GPU load - 1797 packets, 0 frames, one error). The error
+ * counters never see it because there is no error. A run of 64 silent
+ * non-flush calls (~2 s at 30 fps) is far beyond any legitimate reorder
+ * delay, so the path is declared unhealthy: rebuild on software when
+ * allowed, otherwise fail loudly. Returns UCODEC_OK when the call is
+ * still inside normal behaviour.
+ *
+ * Only RAM sessions are watched: dmabuf output has no SW hop, and its
+ * failure shape is already "no frame, no fallback". Parameter-set-only
+ * packets count as silent calls too - 64 of them in a row is not a
+ * stream a healthy decoder produces either. */
+static ucodec_status silent_decode_watchdog(ucodec_decoder* dec) {
+    if (dec->path != UCODEC_PATH_VAAPI && dec->path != UCODEC_PATH_NVDEC)
+        return UCODEC_OK;
+    if (dec->cfg.output != UCODEC_OUTPUT_RAM) return UCODEC_OK;
+    if (dec->frames_in_call > 0) {
+        dec->silent_calls = 0;
+        return UCODEC_OK;
+    }
+    if (++dec->silent_calls < 64) return UCODEC_OK;
+
+    const std::string why = "no-output-watchdog=64";
+    dec->silent_calls = 0;
+    if (maybe_fallback_after_errors(dec, (why + " -> sw fallback").c_str()))
+        return UCODEC_ERR_HW_FAILED; /* triggering packet is lost */
+    dec->path_reason += "; " + why + " (silent hw)";
+    ULOG_WARN("decoder: %s", dec->path_reason.c_str());
+    return UCODEC_ERR_HW_FAILED;
 }
 
 /* Length-prefixed sessions (B2/E3): one caller sample converts to one
@@ -325,7 +391,7 @@ static ucodec_status relay_through_lpc(ucodec_decoder* dec,
                                        int64_t pts, bool flush_only) {
     if (flush_only) {
         dec->lpc.reset();
-        return dec->impl->flush(dec->cb);
+        return dec->impl->flush(dec->impl_cb);
     }
     std::vector<uint8_t> converted;
     if (!dec->lpc.convert(data, size, &converted)) {
@@ -339,7 +405,8 @@ static ucodec_status relay_through_lpc(ucodec_decoder* dec,
     }
     const ucodec_status st =
         dec->impl->decode(converted.data(),
-                          static_cast<int>(converted.size()), pts, dec->cb);
+                          static_cast<int>(converted.size()), pts,
+                          dec->impl_cb);
     return st; /* surfaces to the error machine */
 }
 
@@ -360,16 +427,34 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
     if (!flush_only && inject > 0 && dec->injected_errors_ < inject) {
         ++dec->injected_errors_;
         ++dec->consecutive_errors;
+        dec->silent_calls = 0;
         record_outcome(false);
         maybe_fallback_after_errors(dec);
         return UCODEC_ERR_HW_FAILED;
     }
 
+    /* P0-2 test hook: the first N decode calls answer OK with zero
+     * frames - the shape of a latched hw decoder. The impl is not
+     * called, so the injection is deterministic on any hardware. */
+    const char* inject_silent_env =
+        ::getenv("UCODEC_INJECT_SILENT_DECODE");
+    const int inject_silent =
+        inject_silent_env ? std::atoi(inject_silent_env) : 0;
+    dec->frames_in_call = 0;
+    if (!flush_only && inject_silent > 0 &&
+        dec->injected_silent_ < inject_silent) {
+        ++dec->injected_silent_;
+        dec->consecutive_errors = 0;
+        record_outcome(true);
+        maybe_fallback_after_errors(dec);
+        return silent_decode_watchdog(dec);
+    }
+
     ucodec_status st =
         dec->lpc_active ? relay_through_lpc(dec, data, size, pts, flush_only)
-                        : (flush_only ? dec->impl->flush(dec->cb)
+                        : (flush_only ? dec->impl->flush(dec->impl_cb)
                                       : dec->impl->decode(data, size, pts,
-                                                          dec->cb));
+                                                          dec->impl_cb));
     if (st == UCODEC_OK) {
         dec->consecutive_errors = 0;
         if (!flush_only) record_outcome(true);
@@ -378,8 +463,14 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
          * + 8 ok) - the consecutive counter is reset here, but the window
          * still remembers. */
         maybe_fallback_after_errors(dec);
+        /* A silent hw session answers OK with nothing to show; the
+         * watchdog turns that into a fallback or a loud failure. Flush
+         * is exempt: EOS drains are expected to be shorter. */
+        if (!flush_only) st = silent_decode_watchdog(dec);
+        else dec->silent_calls = 0;
     } else if (st == UCODEC_ERR_HW_FAILED || st == UCODEC_ERR_SW_FAILED) {
         ++dec->consecutive_errors;
+        dec->silent_calls = 0;
         if (!flush_only) record_outcome(false);
         maybe_fallback_after_errors(dec);
         /* The current packet was consumed by the failed impl; after a

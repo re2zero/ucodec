@@ -75,8 +75,14 @@ inline bool write_nal(FILE* f, const void* data, int size) {
 
 /* ---- x264 ---------------------------------------------------------- */
 
+/* `au_pts`, when set, receives one entry per non-empty access unit in
+ * encoder output (decode) order: the picture's presentation PTS as
+ * reported by x264 (pic_out.i_pts). A B-frame stream is therefore
+ * paired with display-order timestamps while the AUs stay in decode
+ * order - the container's packet shape. */
 inline bool encode_x264(const std::string& path, int w, int h, int frames,
-                        const std::string& params) {
+                        const std::string& params,
+                        std::vector<int64_t>* au_pts = nullptr) {
     x264_param_t p;
     if (x264_param_default_preset(&p, "veryfast", nullptr) < 0) return false;
     for (const auto& kv : parse_params(params)) {
@@ -107,6 +113,12 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
     x264_picture_t out;
     x264_picture_init(&out);
     bool ok = true;
+    auto emit = [&](x264_nal_t* nal, int nnal) {
+        if (nnal <= 0) return;
+        for (int n = 0; n < nnal; ++n)
+            ok = ok && write_nal(f, nal[n].p_payload, nal[n].i_payload);
+        if (au_pts) au_pts->push_back(out.i_pts);
+    };
     for (int i = 0; i < frames && ok; ++i) {
         fill_yuv420(pic.img.plane[0], pic.img.plane[1], pic.img.plane[2], w,
                     h, i, pic.img.i_stride[0]);
@@ -117,8 +129,7 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
             ok = false;
             break;
         }
-        for (int n = 0; n < nnal; ++n)
-            ok = ok && write_nal(f, nal[n].p_payload, nal[n].i_payload);
+        emit(nal, nnal);
     }
     /* drain delayed frames */
     x264_nal_t* nal = nullptr;
@@ -128,8 +139,7 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
             ok = false;
             break;
         }
-        for (int n = 0; n < nnal; ++n)
-            ok = ok && write_nal(f, nal[n].p_payload, nal[n].i_payload);
+        emit(nal, nnal);
     }
     x264_picture_clean(&pic);
     x264_encoder_close(enc);

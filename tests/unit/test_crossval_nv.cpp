@@ -39,9 +39,9 @@ std::vector<uint8_t> read_file(const std::string& path) {
     return out;
 }
 
-/* HEVC Main10 corpus: B-frame-free so cuvid's display-order callbacks and
- * pts assignment stay aligned with the software reference (the engine
- * labels a picture with the pts of the packet that produced it). */
+/* HEVC Main10 corpus: B-frame-free (low-latency) shape; the reordered
+ * display-order coverage (P0-3a PTS map) lives in the bframes=3 tests
+ * below. */
 const std::vector<uint8_t>& hevc10_corpus() {
     static const std::vector<uint8_t> stream = [] {
         char tmp[] = "/tmp/uc-nv-hevc10-XXXXXX";
@@ -67,6 +67,81 @@ const std::vector<uint8_t>& vp9p2_corpus() {
         return read_file(path);
     }();
     return stream;
+}
+
+struct PtsDecode {
+    std::vector<ucodec_test::FrameSink::Frame> frames;
+    ucodec_path path = UCODEC_PATH_SW;
+    ucodec_status st = UCODEC_OK;
+};
+
+/* Feed AUs in decode order with their container (display) PTS through
+ * the public API: prefer_hw + allow_sw_fallback=0 keeps the session on
+ * hardware or fails; prefer_hw=0 selects the codec row's software
+ * engine (de265 / openh264). */
+PtsDecode decode_with_pts(const char* codec, bool prefer_hw,
+                          const std::vector<uint8_t>& stream,
+                          const std::vector<int64_t>& au_pts) {
+    PtsDecode out;
+    ucodec_dec_config cfg{};
+    cfg.codec = codec;
+    cfg.prefer_hw = prefer_hw ? 1 : 0;
+    cfg.allow_sw_fallback = prefer_hw ? 0 : 1;
+    cfg.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* dec = nullptr;
+    out.st = ucodec_decoder_create(&cfg, &dec);
+    if (out.st != UCODEC_OK) return out;
+    out.path = ucodec_decoder_get_path(dec);
+    ucodec_test::FrameSink sink;
+    ucodec_decoder_set_ram_cb(dec, FrameSink::cb, &sink);
+    const bool hevc = std::strcmp(codec, "hevc") == 0;
+    const auto aus = hevc ? split_annexb_aus_hevc(stream.data(),
+                                                  stream.size())
+                          : split_annexb_aus(stream.data(), stream.size());
+    if (aus.size() != au_pts.size()) {
+        out.st = UCODEC_ERR_INTERNAL;
+        ucodec_decoder_destroy(dec);
+        return out;
+    }
+    for (size_t i = 0; i < aus.size(); ++i) {
+        out.st = ucodec_decoder_decode(
+            dec, aus[i].data(), static_cast<int>(aus[i].size()), au_pts[i]);
+        if (out.st != UCODEC_OK) break;
+    }
+    if (out.st == UCODEC_OK) out.st = ucodec_decoder_flush(dec);
+    out.frames = std::move(sink.frames);
+    ucodec_decoder_destroy(dec);
+    return out;
+}
+
+/* P0-3a acceptance: a reordered stream (bframes=3) fed in decode order
+ * with display PTS must come back in display order carrying each
+ * picture's own PTS (0..N-1), pixel-identical to the software
+ * reference. This pins the cuvid display-timestamp contract: a
+ * decode-time CurrPicIdx map labels every picture with its successor's
+ * PTS (the parser decodes one AU late) and fails here.
+ * Returns false when no hw session existed (caller skips honestly -
+ * GTEST_SKIP inside a helper would only leave the helper). */
+bool check_bframes_display_pts(const char* codec,
+                               const std::vector<uint8_t>& stream,
+                               const std::vector<int64_t>& au_pts) {
+    const PtsDecode hw = decode_with_pts(codec, true, stream, au_pts);
+    if (hw.st == UCODEC_ERR_NO_DEVICE || hw.st == UCODEC_ERR_HW_FAILED)
+        return false;
+    EXPECT_EQ(UCODEC_OK, hw.st);
+    EXPECT_EQ(UCODEC_PATH_NVDEC, hw.path)
+        << "hardware-only session must stay on NVDEC";
+    EXPECT_EQ(au_pts.size(), hw.frames.size())
+        << "display-order output must deliver every picture";
+    for (size_t i = 0; i < hw.frames.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), hw.frames[i].pts)
+            << "frame " << i << " must carry its display PTS";
+
+    const PtsDecode ref = decode_with_pts(codec, false, stream, au_pts);
+    EXPECT_EQ(UCODEC_OK, ref.st) << "software reference failed";
+    EXPECT_EQ(au_pts.size(), ref.frames.size());
+    if (ref.st == UCODEC_OK) compare_frames(hw.frames, ref.frames, codec);
+    return true;
 }
 
 } // namespace
@@ -160,4 +235,40 @@ TEST(CuvidCrossval, OutOfContractChromaIsUnsupported) {
         << "4:2:2 must be declined, not silently dropped";
     EXPECT_EQ(0, cnt.frames);
     ucodec_decoder_destroy(dec);
+}
+
+/* ---- P0-3a: B-frame display-order PTS through cuvid ----------------- */
+
+TEST(CuvidCrossval, HevcBframesDisplayOrderPts) {
+    if (!nvdec_available("hevc"))
+        UC_SKIP_NO_HW("nv", "no NVDEC hevc on this machine/build");
+    char tmp[] = "/tmp/uc-nv-hevc-bf3-XXXXXX";
+    if (!::mkdtemp(tmp)) GTEST_SKIP() << "mkdtemp failed";
+    const std::string path = std::string(tmp) + "/bf3.hevc";
+    std::vector<int64_t> au_pts;
+    if (!ucodec_corpus::encode_x265(
+            path, 320, 240, 30,
+            "bframes=3:b-pyramid=1:keyint=30:log-level=error", 8,
+            X265_CSP_I420, &au_pts))
+        GTEST_SKIP() << "x265 8-bit encoder unavailable";
+    const std::vector<uint8_t> stream = read_file(path);
+    ASSERT_FALSE(stream.empty());
+    if (!check_bframes_display_pts("hevc", stream, au_pts))
+        UC_SKIP_NO_HW("nv", "direct NVDEC has no B-frame session");
+}
+
+TEST(CuvidCrossval, H264BframesDisplayOrderPts) {
+    if (!nvdec_available("h264"))
+        UC_SKIP_NO_HW("nv", "no NVDEC h264 on this machine/build");
+    char tmp[] = "/tmp/uc-nv-h264-bf3-XXXXXX";
+    if (!::mkdtemp(tmp)) GTEST_SKIP() << "mkdtemp failed";
+    const std::string path = std::string(tmp) + "/bf3.h264";
+    std::vector<int64_t> au_pts;
+    if (!ucodec_corpus::encode_x264(path, 320, 240, 30,
+                                    "bframes=3:keyint=30", &au_pts))
+        GTEST_SKIP() << "x264 encoder unavailable";
+    const std::vector<uint8_t> stream = read_file(path);
+    ASSERT_FALSE(stream.empty());
+    if (!check_bframes_display_pts("h264", stream, au_pts))
+        UC_SKIP_NO_HW("nv", "direct NVDEC has no B-frame session");
 }

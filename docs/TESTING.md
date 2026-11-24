@@ -13,7 +13,8 @@
 - **不通过** = 断言失败、超时、崩溃、泄漏门禁失败、或“预期有硬件但测试
   SKIP”。
 - **假绿禁止**：不得用 `-jN` 并发失败后改口“环境问题”；必须串行复跑并
-  记录两次结果。不得把“0 帧但返回 OK”当通过（见 TD-16 看门狗）。
+  记录两次结果。不得把“0 帧但返回 OK”当通过：硬件会话连续 64 个
+  非 flush 包零输出会被无输出看门狗回退/报错（§4.1）。
 - **能力诚实**：没有直调引擎的形状，测试应断言 `UNSUPPORTED`/0 帧/0 能力
   位，而不是接受“静默软解”或“OK + 0 帧”。
 
@@ -73,7 +74,8 @@ ctest --test-dir build-asan --output-on-failure
 `va_direct_crossval`、`nvenc_crossval`、`perf_encode_1080p`、`egl_import`，
 以及全部编码/解码类 `e2e_*` 与 `soak_encode`/`soak_ra`——都带
 `RESOURCE_LOCK "gpu"`。`ctest -jN` 因此不会同时驱动两个硬件会话（NVDEC
-并发 latch 是已定性的测试环境伪影，见 TD-16）。**串行仍红即真实失败**，
+并发 latch 是已定性的测试环境伪影；现在它会被无输出看门狗转成
+回退或 `HW_FAILED`，不再假绿）。**串行仍红即真实失败**，
 不得记成“环境问题”。
 
 **`UCODEC_REQUIRE_HW`（硬件必须在位）**：默认不设 = 无硬件时诚实 SKIP。
@@ -106,7 +108,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
 | 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态 |
 | 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key |
-| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝 |
+| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死） |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；无硬件 SKIP |
 | 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期 |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
@@ -116,7 +118,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
 | 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料 |
 | 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf |
-| 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS |
+| 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
 | 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
 | 20 | `e2e_encode_ram` | e2e | 无 | 编码→容器→可播；帧数精确 |
@@ -140,16 +142,19 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-24 审查实测）**
+**当前基线（2026-11-24 会话 25 实测）**
 
 - `build-all`：32/32 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
   未编入时 `nvenc_*` 同样自跳过。
-- `build-nv` 串行：32/32；`-j2` 时 `soak_ra` 可复现失败
-  （`delivered=1797, decoded=0, decode_errors=1`，串行通过）——
-  GPU/soak 测试已带 `RESOURCE_LOCK "gpu"`（§4.1），无输出看门狗见 TD-16。
-- ASan：本次审查未重跑，不引用旧计数；任何修复后必须重跑并记录当前结果。
+- `build-nv` 串行：32/32（P600）；`RESOURCE_LOCK "gpu"` 保证 `-jN` 不并发
+  压设备。无输出看门狗已落地：连续的静默 hw 会话会回退 SW 或 `HW_FAILED`，
+  不再以“OK + 0 帧”假绿。
+- Intel iHD（`LIBVA_DRIVER_NAME=iHD`，conformance 语料在
+  `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR`）：
+  `uc-test-va-direct` 16/16（h264 参考腿 = OpenH264 已恢复）。
+- ASan：见 HANDOFF 会话 25 记录；任何修复后必须重跑并记录当前结果。
 
 ## 5. 边界验证清单（必须覆盖）
 
@@ -177,6 +182,8 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 一个 AU 拆多包、多个 AU 一包 | ⚠️ | 明确契约并测试 |
 | LP 会话缺 extradata / 畸形 avcC/hvcC | ✅ | create/转换期明确错误 |
 | VP9 超帧/多帧包 PTS | ❌ | 固定规则并测试（TD-14） |
+| h264/HEVC B 帧显示序 PTS | ✅ | NVDEC 与 OpenH264 均钉 0..N-1 + 逐像素 |
+| 参数集缺失/损坏 AU 后可恢复 | ✅ | 返回 OK、后续 IDR 完整解码 |
 | 平面数/stride/linesize 越界 | ⚠️ | 校验并拒绝 |
 | NV12/NV16/P010/YUV420P10 布局 | ✅ | plane_count/字节布局正确 |
 | 奇数尺寸/偶数要求 | ⚠️ | 各引擎明确接受/拒绝 |
@@ -201,7 +208,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | DMABUF 输出无 SW 跳 | ✅ | HW_FAILED/NO_DEVICE |
 | 连续错误/错误密度回退 | ✅ | 切换 reason/路径可见 |
 | 硬件首包 `UNSUPPORTED` | ⚠️ | 链继续到下一引擎（TD-21） |
-| “OK + 连续 0 帧”静默会话 | ❌ | 看门狗回退/报错（TD-16） |
+| “OK + 连续 0 帧”静默会话 | ✅ | 看门狗（64 包）回退/报错；reason 含 `no-output-watchdog=64` |
 | 编码器运行期硬件失败 | ❌ | SW 重建/明确 HW_FAILED（TD-12） |
 | 错误注入不误伤坏输入 | ✅ | 转换期 `INVALID_ARG` 不进健康计数 |
 
@@ -225,7 +232,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | r600 双 layer / iHD 单 layer | ✅ | 展平正确 |
 | P010 R16+GR1616 / 单层 P010 | ✅ | 两种导出都识别 |
 | 驱动缺 profile（Main10/P2/AV1） | ⚠️ | 链继续（TD-21） |
-| NVDEC 并发 latch | ⚠️ | 串行门禁 + 看门狗 |
+| NVDEC 并发 latch | ✅ | 串行门禁 + 无输出看门狗（回退或 `HW_FAILED`） |
 | 跨设备 EGL（显示 GPU≠解码 GPU） | ⚠️ | 诚实 SKIP/明确失败 |
 
 ### 5.7 编码行为
@@ -271,7 +278,8 @@ HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。
 2. **预期硬件必须严格**：CI/取证跑按 §4.1 设置 `UCODEC_REQUIRE_HW`
    （`va`/`nv`/`egl` 或其列表），硬件腿 SKIP 视为失败。
 3. **环境覆盖**：`UCODEC_RENDER_NODE`、`LIBVA_DRIVER_NAME=iHD`、
-   `UCODEC_FORCE_NO_HW`、`UCODEC_FORCE_HW_FAIL`、`UCODEC_INJECT_*`、
+   `UCODEC_FORCE_NO_HW`、`UCODEC_FORCE_HW_FAIL`、`UCODEC_INJECT_*`
+   （`UCODEC_INJECT_DECODE_ERRORS` / `UCODEC_INJECT_SILENT_DECODE`）、
    `UCODEC_LOG` 按测试需要设置；不要用环境变量掩盖真实失败。
 4. **长稳**：ctest 默认 60s/相；取证跑用 `UCODEC_SOAK_SECS=600` /
    `UCODEC_RA_SECS=600`，≥10min/相，独占 CPU。

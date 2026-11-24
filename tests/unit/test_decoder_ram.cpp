@@ -97,6 +97,39 @@ std::vector<std::vector<uint8_t>> split_access_units(
     return aus;
 }
 
+/* H.264 AU grouping for the software-fallback shape: a new AU starts at
+ * a VCL NAL with first_mb_in_slice == 0 (the MSB after the 1-byte NAL
+ * header); leading parameter sets join the first picture's AU. Payloads
+ * are re-prefixed with exactly one start code - re-prefixing a view that
+ * already carries one produces an empty NAL, which is not a valid
+ * parameter-set packet. */
+std::vector<std::vector<uint8_t>> split_access_units_h264(
+    const std::vector<uint8_t>& data) {
+    static const uint8_t sc[4] = {0, 0, 0, 1};
+    std::vector<std::vector<uint8_t>> aus;
+    std::vector<uint8_t> cur;
+    bool have_pic = false;
+    for (const auto& view : ucodec_test::split_annexb(data.data(),
+                                                      data.size())) {
+        const NalPayload nal = nal_payload(view);
+        if (nal.size < 1) continue;
+        const int type = nal.data[0] & 0x1f;
+        const bool vcl = type >= 1 && type <= 5;
+        const bool first_slice =
+            vcl && (nal.size < 2 || (nal.data[1] & 0x80) != 0);
+        if (first_slice && have_pic) {
+            aus.push_back(std::move(cur));
+            cur.clear();
+            have_pic = false;
+        }
+        cur.insert(cur.end(), sc, sc + 4);
+        cur.insert(cur.end(), nal.data, nal.data + nal.size);
+        if (vcl) have_pic = true;
+    }
+    if (!cur.empty()) aus.push_back(std::move(cur));
+    return aus;
+}
+
 /* Build a minimal hvcC out of the first VPS/SPS/PPS NALs: the array
  * walk is what the session consumes, the 22 header bytes only carry
  * informational profile fields here. */
@@ -166,8 +199,8 @@ TEST(DecoderRam, KnownH264StreamFrameCount) {
     ASSERT_GT(units.size(), 0u);
     int64_t pts = 0;
     for (const auto& u : units) {
-        /* split gives NALs; feed whole AU is not required - FFmpeg's
-         * h264 decoder reassembles NAL sequences. */
+        /* split gives NALs; OpenH264 reassembles NAL sequences into AUs
+         * internally, so per-NAL feeding is a supported shape. */
         ASSERT_EQ(UCODEC_OK,
                   ucodec_decoder_decode(d, u.data, u.size, pts++));
     }
@@ -180,6 +213,99 @@ TEST(DecoderRam, KnownH264StreamFrameCount) {
         EXPECT_EQ(UCODEC_FMT_YUV420P, fs.frames[0].format)
             << "x264 baseline output is yuv420p";
     }
+    ucodec_decoder_destroy(d);
+}
+
+/* ---- OpenH264 recoverable states and display-order PTS ------------ */
+
+/* x264 bframes=3: AUs arrive in decode order while their PTS are the
+ * pictures' display times (0,4,2,1,3,...). OpenH264 reorders to display
+ * order and echoes each picture's own submission PTS; the last reorder
+ * pictures only come out at EOS. Before the fix the first AU was grouped
+ * with a duplicated start code, answered dsNoParamSets, and the engine
+ * killed the session (public API decode -> SW_FAILED, one frame total). */
+TEST(DecoderRam, H264BframesDisplayOrderPts) {
+    const std::string path = ::testing::TempDir() + "ucodec-h264-bf3.264";
+    std::vector<int64_t> au_pts;
+    if (!ucodec_corpus::encode_x264(path, 320, 240, 30,
+                                    "bframes=3:keyint=30", &au_pts)) {
+        GTEST_SKIP() << "x264 encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const auto aus = split_access_units_h264(stream);
+    ASSERT_EQ(30u, aus.size());
+    ASSERT_EQ(aus.size(), au_pts.size())
+        << "expected one x264 picture per access unit";
+
+    ucodec_decoder* d = make_dec("h264");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (size_t i = 0; i < aus.size(); ++i) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, aus[i].data(),
+                                        static_cast<int>(aus[i].size()),
+                                        au_pts[i]))
+            << "AU " << i << " (decode order)";
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+
+    ASSERT_EQ(aus.size(), fs.frames.size())
+        << "EOS must deliver the reordered tail too";
+    for (size_t i = 0; i < fs.frames.size(); ++i) {
+        EXPECT_EQ(static_cast<int64_t>(i), fs.frames[i].pts)
+            << "frame " << i << " must carry its own display PTS";
+        EXPECT_EQ(320, fs.frames[i].width);
+        EXPECT_EQ(240, fs.frames[i].height);
+        EXPECT_EQ(UCODEC_FMT_YUV420P, fs.frames[i].format);
+    }
+    ucodec_decoder_destroy(d);
+}
+
+/* Parameter-set-less / damaged AUs are stream conditions, not session
+ * failures: the engine must answer OK and stay usable, and a later IDR
+ * with its parameter sets must recover full decoding. A first AU
+ * without SPS/PPS makes OpenH264 answer dsNoParamSets - exactly the
+ * state the old engine mapped to SW_FAILED. */
+TEST(DecoderRam, H264VclOnlyLedgerDoesNotKillSession) {
+    const std::string path = ::testing::TempDir() + "ucodec-h264-recover.264";
+    std::vector<int64_t> au_pts;
+    if (!ucodec_corpus::encode_x264(path, 160, 120, 12,
+                                    "bframes=3:keyint=12", &au_pts)) {
+        GTEST_SKIP() << "x264 encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const auto aus = split_access_units_h264(stream);
+    ASSERT_EQ(12u, aus.size());
+
+    ucodec_decoder* d = make_dec("h264");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+
+    /* AUs 1..N-1 start at a P/B slice: no parameter sets in-band. */
+    for (size_t i = 1; i < aus.size(); ++i) {
+        EXPECT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, aus[i].data(),
+                                        static_cast<int>(aus[i].size()),
+                                        au_pts[i]))
+            << "VCL-only AU " << i << " must not fail the session";
+    }
+    /* A fresh IDR with its parameter sets followed by the full stream
+     * must decode every picture again. */
+    for (size_t i = 0; i < aus.size(); ++i) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, aus[i].data(),
+                                        static_cast<int>(aus[i].size()),
+                                        au_pts[i]))
+            << "recovery AU " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ASSERT_EQ(aus.size(), fs.frames.size());
+    for (size_t i = 0; i < fs.frames.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), fs.frames[i].pts);
     ucodec_decoder_destroy(d);
 }
 
@@ -382,6 +508,111 @@ TEST_F(InjectErrors, FlappingSessionDensityFallback) {
         EXPECT_EQ(UCODEC_OK,
                   feed(testvec::h264_annexb, testvec::h264_annexb_len));
     }
+    ucodec_decoder_destroy(d);
+}
+
+/* ---- P0-2: no-output watchdog ------------------------------------- */
+
+/* A hw session that answers OK and delivers nothing used to stay silent
+ * forever (cuvid latch under GPU contention: thousands of packets, zero
+ * frames, one error). UCODEC_INJECT_SILENT_DECODE makes the next N
+ * decode calls answer OK with zero frames through the public API. After
+ * 64 silent calls a hw session must rebuild on SW (or answer HW_FAILED
+ * when fallback is denied) - never keep pretending. On SW-only machines
+ * there is no hw path to watch: the injected calls answer OK and the
+ * session keeps decoding afterwards. */
+class InjectSilent : public ::testing::Test {
+protected:
+    void SetUp() override {
+        setenv("UCODEC_INJECT_SILENT_DECODE", "64", 1);
+    }
+    void TearDown() override { unsetenv("UCODEC_INJECT_SILENT_DECODE"); }
+};
+
+TEST_F(InjectSilent, SilentHwSessionFallsBackToSw) {
+    ucodec_dec_config c{};
+    c.codec = "h264";
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 32;
+    c.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    const ucodec_path initial = ucodec_decoder_get_path(d);
+
+    int failures = 0;
+    for (int i = 0; i < 64; ++i) {
+        const ucodec_status st = ucodec_decoder_decode(
+            d, testvec::h264_annexb, testvec::h264_annexb_len, 0);
+        if (st != UCODEC_OK) ++failures;
+    }
+
+    if (initial == UCODEC_PATH_SW) {
+        EXPECT_EQ(0, failures)
+            << "the watchdog must not fire on a software session";
+        EXPECT_EQ(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
+        ucodec_decoder_destroy(d);
+        return;
+    }
+    /* 64th silent call: loud failure + rebuilt SW session. */
+    EXPECT_EQ(1, failures) << "exactly the triggering packet reports";
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
+    const char* why = ucodec_decoder_get_path_reason(d);
+    ASSERT_NE(nullptr, why);
+    EXPECT_NE(nullptr, std::strstr(why, "no-output-watchdog=64"))
+        << "reason must name the watchdog, got: " << why;
+
+    /* Injection window is exhausted; the SW session decodes the stream.
+     * Feed per AU: OpenH264 consumes one access unit per call. */
+    std::vector<uint8_t> blob(testvec::h264_annexb,
+                              testvec::h264_annexb + testvec::h264_annexb_len);
+    const auto aus = split_access_units_h264(blob);
+    ASSERT_FALSE(aus.empty());
+    for (const auto& au : aus) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, au.data(),
+                                        static_cast<int>(au.size()), 1));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    EXPECT_EQ(5u, fs.frames.size());
+    ucodec_decoder_destroy(d);
+}
+
+TEST_F(InjectSilent, SilentHwSessionWithoutFallbackFailsLoudly) {
+    ucodec_dec_config c{};
+    c.codec = "h264";
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 0;
+    c.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    const ucodec_status create = ucodec_decoder_create(&c, &d);
+    if (create != UCODEC_OK) {
+        /* no hw decode session on this machine/build: honest skip unless
+         * the runner declared hardware present. */
+        if (ucodec_test::hw_required("1"))
+            GTEST_FAIL() << "UCODEC_REQUIRE_HW set but no hw session";
+        GTEST_SKIP() << "no hardware decode session on this machine";
+        return;
+    }
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+
+    int failures = 0;
+    ucodec_status last = UCODEC_OK;
+    for (int i = 0; i < 64; ++i) {
+        last = ucodec_decoder_decode(d, testvec::h264_annexb,
+                                     testvec::h264_annexb_len, 0);
+        if (last != UCODEC_OK) ++failures;
+    }
+    EXPECT_EQ(1, failures) << "silence must surface exactly once";
+    EXPECT_NE(UCODEC_OK, last);
+    EXPECT_EQ(UCODEC_ERR_HW_FAILED, last);
+    EXPECT_NE(nullptr, std::strstr(ucodec_decoder_get_path_reason(d),
+                                   "no-output-watchdog=64"));
+    /* No SW rebuild happened: the session stayed on the hw path. */
+    EXPECT_NE(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
     ucodec_decoder_destroy(d);
 }
 

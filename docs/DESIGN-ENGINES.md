@@ -106,6 +106,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 
 - 4:2:0 8/10-bit；cuvid parser 负责 NAL/DPB/参考；host 只 plumb 回调。
 - 8-bit 交付 NV12，10-bit 交付 P010（P016 高位对齐）。
+- PTS：使用 parser 回传的 `CUVIDPARSERDISPINFO::timestamp`，显示回调是
+  显示序且时间戳随画面穿过 DPB（P600/580.173.02，x264/x265 bframes=3
+  实证输出 0..N-1）。**不要**改成 decode 期按 `CurrPicIdx` 建档：parser
+  会把一个 AU 推迟到下一包才 decode，映射会整体错位到后继 PTS。
 - 固定 `ulMaxNumDecodeSurfaces=16`；中途分辨率变化不重建。
 - 无 DMA-BUF 导出；10-bit AV1 未在 fleet 实证。
 
@@ -117,7 +121,7 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 | x265 | YUV420P → Annex-B | 8-bit；默认 `frameNumThreads=1`；ABR，无 VBV |
 | vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码；解码 8/10-bit |
 | dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局拒绝 |
-| OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；B 帧 PTS 为已知限制 |
+| OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（显示序），flush 先 EOS 再排空重排尾部 |
 | libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝 |
 | SVT-AV1 | YUV420P → low-overhead OBU | 8-bit；`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长） |
 

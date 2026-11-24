@@ -31,8 +31,7 @@
 | TD-11 | 关键帧请求 / 动态码率 / RC 重配 | 无公共 API；bitrate 只在 create 时给一次 | 加性 API；全引擎（至少 x264/x265/VA/NV/vpx/SVT） |
 | TD-12 | 编码器运行期回退 | 只有创建期回退；运行期 `HW_FAILED` 直接返回 | SW 重建 + 强制 IDR + 丢帧语义文档化 |
 | TD-13 | HDR / 色彩元数据 | 无公共面；编码不写 VUI 色彩信息 | 旁路 setter/query；先 SDR 三要素，再 HDR10 |
-| TD-14 | 解码 PTS 正确性 | NVDEC B 帧、VP9 show_existing/超帧、OpenH264 B 帧、dav1d 多帧包有偏差 | 显示序 PTS 映射；新增 B 帧/altref 测试 |
-| TD-16 | NVDEC 静默零帧 | “OK + 连续 0 帧”不触发错误回退；并行 soak 可复现 | 无输出看门狗：回退 SW 或明确 `HW_FAILED` |
+| TD-14 | 解码 PTS 正确性（剩余） | NVDEC B 帧与 OpenH264 已实证正确（P600/580.173.02、OpenH264 2.3.1；B 帧测试在案）；剩余 VP9 show_existing/超帧、dav1d 一包多帧仍按当前包 PTS 标注 | VP9 槽内 PTS 映射；dav1d 多帧包规则；各加 altref/多帧测试 |
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
 | TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 20 个（核心 18 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
 | TD-19 | fuzz / CI | 无 libFuzzer 目标、无 CI 配置 | 解析器 fuzz + 默认/ASan/编译门禁 |
@@ -42,7 +41,6 @@
 | TD-23 | 公共 API 参数校验缺口 | 非法 `output` 枚举未拒绝；解码无恶意超大 SPS 尺寸上限 | 枚举白名单校验；尺寸上限 + `UNSUPPORTED`；api_boundary 扩展 |
 | TD-24 | 打包冒烟（autopkgtest） | 只有 CPack/deb 内容与 `e2e_dev_config`，无安装后运行冒烟 | `debian/tests/` smoke：装包→probe→短回环 |
 | TD-26 | 编码器零帧 flush 卡死（SVT-AV1） | `ucodec_encoder_flush()` 在从未提交过帧的 SVT-AV1 会话上阻塞不返回（EOS 后阻塞等输出包）；有帧的会话正常 | 零帧 flush 快速返回 `UCODEC_OK`（或明确错误）；补 api_boundary 回归 |
-| TD-27 | OpenH264 首 AU 被当致命错误 | `decode()` 对首个 AU 返回 `UNSUPPORTED`：OpenH264 在重排流（bframes>0）首 AU 返回 `dsNoParamSets`（0x10）且 `iBufferStatus=0`，下一 AU 才出帧；引擎把任何非 `dsErrorFree` + 无帧当 SW_FAILED。后果：SW h264 回退解 B 帧流第一包即失败（公开 API 实证 `decode au 0 st=5`，flush 出 1 帧）。此前被 `va_direct_crossval` 的参考腿静默 SKIP 掩盖 | 区分可恢复状态（`dsNoParamSets`/`dsBitstreamError` 等：记录并继续）与硬失败（OOM/invalid arg）；与 TD-14 OpenH264 显示序 PTS 同批修；回归 = x264 bframes=3 流经公开 API 帧数 N/N + 逐像素 |
 | TD-28 | libde265 无视 `pic_output_flag` | `BUMPING_A_ericsson_1`：de265 1.0.16 输出全部 66 张解码图；直调 VA DPB 与 FFmpeg 原生解码器（`ffprobe -count_frames` 仲裁）均为 49（flag=1 的图片）。软件参考腿因此不能按“帧数一致”比较该向量 | 交叉验证测试已按 pts 逐图对比 + 钉 49（TESTING/本表在案）；上游修复前不把 de265 输出集合当权威；新 BUMPING 类向量需先仲裁 |
 
 ## 3. 门槛与证据规则

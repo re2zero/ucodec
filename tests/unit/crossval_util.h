@@ -71,7 +71,6 @@ inline std::vector<std::vector<uint8_t>> split_annexb_aus(
     std::vector<uint8_t> cur;   /* current picture AU (params + slices) */
     std::vector<uint8_t> pend;  /* parameter sets awaiting a picture */
     bool have_pic = false;
-    static const uint8_t kSc[4] = {0, 0, 0, 1};
     for (size_t k = 0; k < nals.size(); ++k) {
         const AnnexbView& v = nals[k];
         if (v.size < 1) continue;
@@ -83,7 +82,9 @@ inline std::vector<std::vector<uint8_t>> split_annexb_aus(
         const int nal_type = hdr < len ? data[hdr] & 0x1f : 0;
         const bool is_slice = nal_type == 1 || nal_type == 5;
         if (!is_slice) {
-            pend.insert(pend.end(), kSc, kSc + 4);
+            /* The view already carries its start code: prefixing another
+             * one produced an empty NAL (00 00 00 01 00) that OpenH264
+             * answers with dsNoParamSets, losing the picture it wraps. */
             pend.insert(pend.end(), v.data, v.data + v.size);
             continue;
         }
@@ -125,7 +126,6 @@ inline std::vector<std::vector<uint8_t>> split_annexb_aus_hevc(
     std::vector<uint8_t> cur;
     std::vector<uint8_t> pend;
     bool have_pic = false;
-    static const uint8_t kSc[4] = {0, 0, 0, 1};
     for (size_t k = 0; k < nals.size(); ++k) {
         const AnnexbView& v = nals[k];
         if (v.size < 2) continue;
@@ -136,7 +136,7 @@ inline std::vector<std::vector<uint8_t>> split_annexb_aus_hevc(
         if (hdr + 2 > len) continue;
         const int nal_type = (data[hdr] >> 1) & 0x3f;
         if (nal_type >= 32) { /* non-VCL: params / AUD / SEI / EOS */
-            pend.insert(pend.end(), kSc, kSc + 4);
+            /* view includes its start code - do not prefix a second one */
             pend.insert(pend.end(), v.data, v.data + v.size);
             continue;
         }
