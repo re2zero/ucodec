@@ -11,7 +11,13 @@
  * (kbits), keyint = session GOP, bframes 0/3, threads =
  * UCODEC_ENC_THREADS or auto, open GOP, fps 1/fps. b_annexb stays at
  * the x264 default (1) - the NAL payloads are already Annex-B and are
- * delivered verbatim, pts/dts straight from pic_out. */
+ * delivered verbatim, pts/dts straight from pic_out.
+ *
+ * P1-2 bitrate retarget: x264_encoder_reconfig does not change an ABR
+ * bitrate (upstream reconfig only carries VBV/CBR and CRF; measured
+ * 2026-11-25: it returns 0 and keeps the old target), so the engine
+ * drains and reopens the encoder at the next submission; that picture
+ * starts the new session as its IDR. */
 #include "../encode/encoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -30,7 +36,8 @@ namespace {
 
 class X264Encoder final : public IEncoderImpl {
 public:
-    explicit X264Encoder(const EncConfig& cfg) : cfg_(cfg) {}
+    explicit X264Encoder(const EncConfig& cfg)
+        : cfg_(cfg), bitrate_(cfg.bitrate) {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
@@ -54,8 +61,7 @@ public:
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         "x264_param_default_preset failed");
         }
-        params_.rc.i_bitrate =
-            static_cast<int>(cfg_.bitrate / 1000); /* kbps */
+        params_.rc.i_bitrate = static_cast<int>(kbps(cfg_.bitrate));
         params_.rc.i_rc_method = X264_RC_ABR;
         /* No vbv: the SW wrapper never sets rc_buffer_size (that is a
          * VAAPI/NVENC session field) - x264 runs pure ABR here. */
@@ -94,6 +100,24 @@ public:
         if (!accepts_format(frame->format)) {
             err_ = "x264 engine does not accept input format";
             return UCODEC_ERR_INVALID_ARG;
+        }
+        /* P1-2: x264 0.160 cannot retarget an ABR bitrate in-session
+         * (x264_encoder_reconfig returns 0 but keeps the internal
+         * bitrate; upstream only applies VBV/CBR + CRF there, measured
+         * 2026-11-25). Restart instead: drain the old encoder through
+         * the callback, reopen with the new target. The first picture of
+         * a fresh x264 session is an IDR, so the stream stays joinable;
+         * a queued keyframe request is satisfied by that picture. */
+        if (pending_bitrate_ != 0) {
+            const ucodec_status fst = drain_delayed(cb, user);
+            if (fst != UCODEC_OK) return fst;
+            x264_encoder_close(encoder_);
+            encoder_ = nullptr;
+            opened_ = false;
+            bitrate_ = pending_bitrate_;
+            pending_bitrate_ = 0;
+            params_.rc.i_bitrate = static_cast<int>(kbps(bitrate_));
+            if (pending_keyframes_ != 0) --pending_keyframes_;
         }
         if (!opened_) {
             params_.i_csp = frame->format == UCODEC_FMT_NV12
@@ -152,6 +176,41 @@ public:
     }
 
     ucodec_status flush(PacketCb cb, void* user) override {
+        return drain_delayed(cb, user);
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "x264"; }
+    const std::string& last_error() const override { return err_; }
+
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
+
+    ucodec_status set_bitrate(int64_t bps) override {
+        if (pending_bitrate_ == 0 && bps == bitrate_) return UCODEC_OK;
+        if (!opened_) {
+            /* Lazy-open session: the target is written before open. */
+            bitrate_ = bps;
+            pending_bitrate_ = 0;
+            params_.rc.i_bitrate = static_cast<int>(kbps(bps));
+            return UCODEC_OK;
+        }
+        if (bps == bitrate_) {
+            pending_bitrate_ = 0; /* cancel a pending restart */
+            return UCODEC_OK;
+        }
+        pending_bitrate_ = bps;
+        return UCODEC_OK;
+    }
+
+private:
+    static int64_t kbps(int64_t bps) {
+        return bps / 1000 > 0 ? bps / 1000 : 1; /* x264 field is kbit/s */
+    }
+
+    ucodec_status drain_delayed(PacketCb cb, void* user) {
         if (!opened_) return UCODEC_OK;
         /* Drain delayed frames (wrapper's flush loop shape: keep
          * calling until the encoder reports none delayed - lookahead
@@ -183,15 +242,6 @@ public:
         return UCODEC_OK;
     }
 
-    ucodec_path path() const override { return UCODEC_PATH_SW; }
-    const char* engine_id() const override { return "x264"; }
-    const std::string& last_error() const override { return err_; }
-
-    ucodec_status request_keyframe() override {
-        ++pending_keyframes_;
-        return UCODEC_OK;
-    }
-
 private:
     int env_threads() {
         if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
@@ -212,6 +262,8 @@ private:
     x264_param_t params_{};
     x264_t* encoder_ = nullptr;
     bool opened_ = false;
+    int64_t bitrate_ = 0;            /* target the open session carries */
+    int64_t pending_bitrate_ = 0;    /* P1-2 restart queued for next submit */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::vector<uint8_t> out_;
     std::string err_;

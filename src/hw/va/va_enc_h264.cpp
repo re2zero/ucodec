@@ -24,7 +24,12 @@
  * the input surface -> render misc/seq params, picture params, packed
  * headers (SPS/PPS at IDR) + slice header + slice params ->
  * vaEndPicture -> vaSyncBuffer(coded) -> vaMapBuffer(coded) -> deliver
- * segments. */
+ * segments.
+ *
+ * P1-2 bitrate retarget: the misc rate-control/HRD and sequence buffers
+ * are rebuilt per submission, so a new target applies from the next
+ * frame with no session restart; the packed SPS level follows at the
+ * next IDR. */
 #include "../../encode/encoder_impl.h"
 
 #include "../../common/codec_table.h"
@@ -233,17 +238,15 @@ std::vector<uint8_t> write_slice_header(bool idr, bool reference,
 class VaH264Encoder final : public IEncoderImpl {
 public:
     explicit VaH264Encoder(const EncConfig& cfg, const char* render_node)
-        : cfg_(cfg), node_(render_node ? render_node : "") {}
+        : cfg_(cfg), bitrate_(cfg.bitrate),
+          node_(render_node ? render_node : "") {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
         /* Coded buffer per frame: 4x the per-frame rate budget,
          * clamped - the driver reports BITSTREAM_OVERFLOW through the
          * segment status if a frame ever exceeds this. */
-        const int64_t per_frame =
-            cfg_.bitrate / static_cast<int64_t>(cfg_.fps ? cfg_.fps : 30);
-        coded_size_ = static_cast<int>(std::min<int64_t>(
-            std::max<int64_t>(per_frame * 4, 512 * 1024), 8 * 1024 * 1024));
+        coded_size_ = coded_size_for(bitrate_);
         if (cfg_.codec != "h264") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "direct va encoder serves h264 only");
@@ -496,7 +499,28 @@ public:
         return UCODEC_OK;
     }
 
+    /* P1-2: the misc rate-control/HRD buffers are rebuilt on every
+     * submission, so the next frame carries the new target with no
+     * session restart and no forced IDR. The packed SPS keeps its old
+     * level until the next IDR rewrites it (the structured sequence
+     * buffer carries the fresh level every frame). */
+    ucodec_status set_bitrate(int64_t bps) override {
+        if (bps == bitrate_) return UCODEC_OK;
+        bitrate_ = bps;
+        coded_size_ = coded_size_for(bitrate_);
+        return UCODEC_OK;
+    }
+
 private:
+    int coded_size_for(int64_t bps) const {
+        /* Coded buffer per frame: 4x the per-frame rate budget,
+         * clamped - the driver reports BITSTREAM_OVERFLOW through the
+         * segment status if a frame ever exceeds this. */
+        const int64_t fps = cfg_.fps ? cfg_.fps : 30;
+        const int64_t per_frame = std::max<int64_t>(bps / fps, 1);
+        return static_cast<int>(std::min<int64_t>(
+            std::max<int64_t>(per_frame * 4, 512 * 1024), 8 * 1024 * 1024));
+    }
     ucodec_status fail(std::string* reason, ucodec_status st,
                        const std::string& msg) {
         err_ = msg;
@@ -589,7 +613,7 @@ private:
          * ahead of the packed headers, picture params last). */
         {
             VAEncMiscParameterRateControl rc{};
-            rc.bits_per_second = static_cast<uint32_t>(cfg_.bitrate);
+            rc.bits_per_second = static_cast<uint32_t>(bitrate_);
             rc.target_percentage = 100;
             rc.window_size = 1000;
             rc.min_qp = 0;
@@ -600,8 +624,9 @@ private:
             {
                 VAEncMiscParameterHRD hrd{};
                 hrd.buffer_size = static_cast<uint32_t>(
-                    cfg_.low_latency ? cfg_.bitrate / cfg_.fps
-                                     : cfg_.bitrate);
+                    cfg_.low_latency
+                        ? std::max<int64_t>(bitrate_ / cfg_.fps, 1)
+                        : bitrate_);
                 hrd.initial_buffer_fullness = hrd.buffer_size;
                 bufs.push_back(make_misc_buffer(dpy_, context_,
                                                 VAEncMiscParameterTypeHRD,
@@ -624,11 +649,11 @@ private:
             VAEncSequenceParameterBufferH264 vseq{};
             vseq.seq_parameter_set_id = 0;
             vseq.level_idc = static_cast<uint8_t>(guess_level(
-                cfg_.width, cfg_.height, cfg_.fps, cfg_.bitrate));
+                cfg_.width, cfg_.height, cfg_.fps, bitrate_));
             vseq.intra_period = static_cast<uint32_t>(gop());
             vseq.intra_idr_period = static_cast<uint32_t>(gop());
             vseq.ip_period = 1; /* bf=0 */
-            vseq.bits_per_second = static_cast<uint32_t>(cfg_.bitrate);
+            vseq.bits_per_second = static_cast<uint32_t>(bitrate_);
             vseq.max_num_ref_frames = 1;
             vseq.picture_width_in_mbs =
                 static_cast<uint16_t>((cfg_.width + 15) / 16);
@@ -745,7 +770,7 @@ private:
                 return v;
             };
             auto sps = with_sc(write_sps(cfg_.width, cfg_.height, cfg_.fps,
-                                         cfg_.bitrate));
+                                         bitrate_));
             auto pps = with_sc(write_pps());
             {
                 std::string s;
@@ -915,6 +940,7 @@ private:
 
     EncConfig cfg_;
     int coded_size_ = 0;
+    int64_t bitrate_ = 0; /* target the per-frame RC buffers carry */
     const CodecDesc* desc_ = nullptr;
     std::string node_;
     int fd_ = -1;

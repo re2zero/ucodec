@@ -245,6 +245,30 @@ extern "C" ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc) {
     return st;
 }
 
+extern "C" ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc,
+                                                    int64_t bps) {
+    if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
+    /* Range: positive and inside int32 so every engine's kbps/int/uint32
+     * rate-control field carries the value exactly (docs/API.md). */
+    if (bps <= 0 || bps > 2147483647LL) {
+        ULOG_WARN("encoder: bitrate %lld out of range (1..2147483647)",
+                  static_cast<long long>(bps));
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    const ucodec_status st = enc->impl->set_bitrate(bps);
+    if (st == UCODEC_ERR_UNSUPPORTED) {
+        ULOG_INFO("encoder: bitrate retarget not supported on engine %s",
+                  enc->impl->engine_id());
+    } else if (st == UCODEC_OK) {
+        ULOG_INFO("encoder: %s target bitrate -> %lld bps",
+                  enc->impl->engine_id(), static_cast<long long>(bps));
+    } else {
+        ULOG_WARN("encoder: %s bitrate retarget failed: %s",
+                  enc->impl->engine_id(), enc->impl->last_error().c_str());
+    }
+    return st;
+}
+
 extern "C" ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc) {
     if (!ucodec::handle_registry_contains(enc)) {
         ULOG_ERROR("encoder: get_path on invalid handle");

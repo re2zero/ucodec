@@ -608,6 +608,290 @@ TEST(EncoderRam, KeyframeRequestSurvivesEmptyFlush) {
     ucodec_encoder_destroy(e);
 }
 
+/* ---------------- P1-2: dynamic bitrate ---------------- */
+
+namespace {
+
+/* Frames per measured window: kept under the fps*2 GOP so the only key
+ * pictures in a run are frame 0 and a restart point. */
+constexpr int kBrWindow = 20;
+
+long long bytes_in_window(const std::vector<ucodec_test::Packet>& packets,
+                          int64_t from, int64_t to) {
+    long long sum = 0;
+    for (const auto& p : packets)
+        if (p.pts >= from && p.pts < to)
+            sum += static_cast<long long>(p.bytes.size());
+    return sum;
+}
+
+/* Collect the key pts of a stream. */
+std::vector<int64_t> key_pts_of(const std::vector<ucodec_test::Packet>& pkts) {
+    std::vector<int64_t> keys;
+    for (const auto& p : pkts)
+        if (p.key) keys.push_back(p.pts);
+    return keys;
+}
+
+} // namespace
+
+/* P1-2 low-latency case, all SW engines: 40 warmup frames at 200 kbps,
+ * 40 measured frames, retarget to 4 Mbps, 40 measured frames, flush.
+ * The window bytes must follow the target; the session object and path
+ * stay put; every submitted frame is still delivered exactly once and
+ * the stream still decodes. Engines that restart (x264/x265/SVT-AV1)
+ * add one key picture at the retarget point; libvpx does not. */
+static void bitrate_reconfigure_sw(const char* codec) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 200000;
+    c.low_latency = 1;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    const ucodec_status st = ucodec_encoder_create(&c, &e);
+    if (st != UCODEC_OK) {
+        ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+        ASSERT_EQ(nullptr, e);
+        GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+    }
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e)) << codec;
+
+    constexpr int kChange = 2 * kBrWindow;
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    PacketSink sink;
+    for (int i = 0; i < kChange; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << codec << " frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 4000000)) << codec;
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e)) << codec;
+    for (int i = kChange; i < kChange + kBrWindow; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << codec << " frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink))
+        << codec;
+    ucodec_encoder_destroy(e);
+
+    const long long low = bytes_in_window(sink.packets, kBrWindow, kChange);
+    const long long high =
+        bytes_in_window(sink.packets, kChange, kChange + kBrWindow);
+    EXPECT_GT(low, 0) << codec;
+    EXPECT_GT(high, low * 2)
+        << codec << " window did not follow the target: low=" << low
+        << " high=" << high;
+
+    /* No frame lost or duplicated by the retarget; LL keeps dts == pts. */
+    ASSERT_EQ(static_cast<size_t>(3 * kBrWindow), sink.packets.size())
+        << codec;
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts)
+            << codec << " packet " << i;
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts) << codec;
+
+    /* Key pictures: frame 0 plus, for restart engines, the first frame
+     * of the retargeted session. libvpx retargets in place (no key). */
+    for (int64_t pts : key_pts_of(sink.packets))
+        EXPECT_TRUE(pts == 0 || pts == kChange) << codec << " key at " << pts;
+
+    const auto frames = decode_sw_stream(codec, sink.packets);
+    ASSERT_EQ(static_cast<size_t>(3 * kBrWindow), frames.size()) << codec;
+    for (size_t i = 0; i < frames.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), frames[i].pts) << codec;
+}
+
+/* Recording sessions (B-frames/lookahead): the retarget must not lose a
+ * frame, keep dts strictly monotonic across the session restart and keep
+ * the presentation set intact. */
+static void bitrate_reconfigure_recording(const char* codec) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 2000000;
+    c.low_latency = 0;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    const ucodec_status st = ucodec_encoder_create(&c, &e);
+    if (st != UCODEC_OK) {
+        ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+        GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+    }
+
+    constexpr int kWarmup = 20, kAfter = 20;
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    PacketSink sink;
+    for (int i = 0; i < kWarmup; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << codec << " frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 4000000)) << codec;
+    for (int i = kWarmup; i < kWarmup + kAfter; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << codec << " frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink))
+        << codec;
+    ucodec_encoder_destroy(e);
+
+    ASSERT_EQ(static_cast<size_t>(kWarmup + kAfter), sink.packets.size())
+        << codec;
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts)
+            << codec << " packet " << i;
+    std::vector<int64_t> pts;
+    for (const auto& p : sink.packets) pts.push_back(p.pts);
+    std::sort(pts.begin(), pts.end());
+    for (int64_t i = 0; i < kWarmup + kAfter; ++i)
+        ASSERT_EQ(i, pts[static_cast<size_t>(i)]) << codec;
+    for (int64_t k : key_pts_of(sink.packets))
+        EXPECT_TRUE(k == 0 || k == kWarmup) << codec << " key at " << k;
+
+    const auto frames = decode_sw_stream(codec, sink.packets);
+    ASSERT_EQ(static_cast<size_t>(kWarmup + kAfter), frames.size()) << codec;
+    std::vector<int64_t> dec_pts;
+    for (const auto& f : frames) dec_pts.push_back(f.pts);
+    std::sort(dec_pts.begin(), dec_pts.end());
+    for (int64_t i = 0; i < kWarmup + kAfter; ++i)
+        ASSERT_EQ(i, dec_pts[static_cast<size_t>(i)]) << codec;
+}
+
+TEST(EncoderRam, BitrateReconfigureH264) { bitrate_reconfigure_sw("h264"); }
+TEST(EncoderRam, BitrateReconfigureHevc) { bitrate_reconfigure_sw("hevc"); }
+TEST(EncoderRam, BitrateReconfigureVp9) { bitrate_reconfigure_sw("vp9"); }
+TEST(EncoderRam, BitrateReconfigureAv1) { bitrate_reconfigure_sw("av1"); }
+TEST(EncoderRam, BitrateReconfigureRecordingH264) {
+    bitrate_reconfigure_recording("h264");
+}
+TEST(EncoderRam, BitrateReconfigureRecordingHevc) {
+    bitrate_reconfigure_recording("hevc");
+}
+
+TEST(EncoderRam, BitrateReconfigureDownH264) {
+    /* The other direction: a running 4 Mbps session retargets to
+     * 200 kbps and the window must shrink, not just grow. */
+    ucodec_encoder* e = make_enc("h264", 320, 240, 4000000, /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    PacketSink sink;
+    for (int i = 0; i < 2 * kBrWindow; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 200000));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    for (int i = 2 * kBrWindow; i < 3 * kBrWindow; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    const long long before =
+        bytes_in_window(sink.packets, kBrWindow, 2 * kBrWindow);
+    const long long after =
+        bytes_in_window(sink.packets, 2 * kBrWindow, 3 * kBrWindow);
+    EXPECT_GT(before, 0);
+    EXPECT_LT(after * 2, before)
+        << "window did not follow the lower target: before=" << before
+        << " after=" << after;
+    ASSERT_EQ(static_cast<size_t>(3 * kBrWindow), sink.packets.size());
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+    EXPECT_EQ(static_cast<size_t>(3 * kBrWindow),
+              decode_sw_stream("h264", sink.packets).size());
+}
+
+/* Retarget before the first picture: x264 has not opened yet (params are
+ * updated), x265 is open but has nothing buffered (restart without a
+ * drain), libvpx config_set applies before the first frame and SVT-AV1
+ * reopens immediately (nothing to flush). The first delivered picture is
+ * still a key picture of the new target. */
+TEST(EncoderRam, BitrateBeforeFirstFrame) {
+    for (const char* codec : {"h264", "hevc", "vp9", "av1"}) {
+        ucodec_enc_config c{};
+        c.codec = codec;
+        c.width = 320;
+        c.height = 240;
+        c.fps = 30;
+        c.bitrate = 800000;
+        c.low_latency = 1;
+        c.prefer_hw = 0;
+        c.allow_sw_fallback = 1;
+        ucodec_encoder* e = nullptr;
+        const ucodec_status st = ucodec_encoder_create(&c, &e);
+        if (st != UCODEC_OK) {
+            ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+            GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+        }
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 4000000)) << codec;
+        YuvFrame yuv;
+        yuv.alloc(320, 240);
+        PacketSink sink;
+        for (int i = 0; i < 10; ++i) {
+            fill_textured(&yuv, i);
+            ASSERT_EQ(UCODEC_OK,
+                      ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                                &sink))
+                << codec << " frame " << i;
+        }
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink))
+            << codec;
+        ucodec_encoder_destroy(e);
+        ASSERT_FALSE(sink.packets.empty()) << codec;
+        EXPECT_EQ(1, sink.packets.front().key) << codec;
+        for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts) << codec;
+        EXPECT_EQ(10u, decode_sw_stream(codec, sink.packets).size()) << codec;
+    }
+}
+
+TEST(EncoderRam, BitrateReconfigureSameValueIsNoop) {
+    /* Setting the current target is a no-op: no restart, no key frame,
+     * no packet disturbance. */
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000, /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    PacketSink sink;
+    for (int i = 0; i < 5; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 800000));
+    for (int i = 5; i < 10; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+    EXPECT_EQ(static_cast<size_t>(10), sink.packets.size());
+    std::vector<int64_t> keys = key_pts_of(sink.packets);
+    ASSERT_EQ(1u, keys.size());
+    EXPECT_EQ(0, keys[0]);
+}
+
 TEST(EncoderRam, LowLatencyDtsEqualsPts) {
     /* S7 contract, the other side: low_latency=1 emits no B-frames and
      * delivers dts == pts on every packet (RA legs depend on it). */

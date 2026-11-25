@@ -84,6 +84,9 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   `frame_num=0`、切片头带 `idr_pic_id`（IDR 后自增）、POC/参考链重置；
   HEVC：`IDR_W_RADL`(nal 19)、POC=0、显式 RPS 清空、VPS/SPS/PPS 随
   IDR 重发。请求按次排队，`vaEndPicture` 接受后消费一个。
+- 动态码率（P1-2）：misc 速率控制/HRD 缓冲逐帧重建，下一帧即按新目标
+  编码；不重启会话、不产生额外 IDR。H.264 打包 SPS 的 level 随下一个
+  IDR 更新（结构化 sequence buffer 每帧携带新 level）。
 - 不提供 10-bit、4:2:2/4:4:4、VP9/AV1 编码。
 
 解码：
@@ -111,6 +114,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 - 关键帧请求（P1-1）：`NV_ENC_PIC_FLAG_FORCEIDR` 作用于下一次提交；
   dts 仍按提交序 FIFO 推算（LL delay=0 保持 `dts==pts`；录屏 bf=3 下
   强制 IDR 不改变时间戳算术，P600 已实测 dts 严格递增）。
+- 动态码率（P1-2）：`nvEncReconfigureEncoder`（`reInitEncoder=0`、
+  `resetEncoder=0`、`forceIDR=0`）原地更新 `rcParams.averageBitRate` 与
+  VBV（CBR 一帧、VBR 2 秒目标）；无重启、无额外 IDR、dts FIFO 不变
+  （P600 实测 LL 与 bf=3 录屏均通过）。
 - 无 VP9 编码、无 10-bit、无 DMA-BUF 输入。
 
 解码：
@@ -143,6 +150,14 @@ libvpx `VPX_EFLAG_FORCE_KF`（不是 `VP8_EFLAG_*`）、SVT-AV1 **会话重启**
 会话显式 `g_lag_in_frames=0`（默认 25 会让实时会话也缓冲，P1-1 实测
 5 帧 0 包）；录屏保留默认 lag 以保画质。SVT-AV1 保留 PPCS 流水线
 （preset 10 约 2 帧延迟），key 仍落在目标帧的包位。
+
+动态码率（P1-2）：libvpx 用 `vpx_codec_enc_config_set` 原地改目标
+（实测 pts/DPB 连续、不强制关键帧）。x264/x265/SVT-AV1 的库均不支持
+运行期 ABR 改目标（实测三个 reconfig/set_parameter 调用都返回成功但
+输出不变；x264 上游只覆盖 VBV/CBR 与 CRF，x265 无 VBV 时
+`reconfigureRC()` 不更新目标），引擎因此在**下一次提交**时排空旧会话、
+用新目标重开，该帧成为新会话首帧（关键帧）；不丢帧、`dts` 单调、
+LL 仍 `dts==pts`。
 
 软件引擎输出不承诺与任何外部实现逐位一致；交叉验证以“逐像素/帧数/PTS”
 为门禁，不比较码流字节。

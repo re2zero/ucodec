@@ -11,7 +11,13 @@
  * bRepeatHeaders = 1 (no GLOBAL_HEADER), keyint/bframes from the
  * session, I420 8-bit, frameNumThreads = UCODEC_ENC_THREADS or auto.
  * x265 NAL payloads are Annex-B and are delivered verbatim; pts rides
- * the picture's userData round-trip. */
+ * the picture's userData round-trip.
+ *
+ * P1-2 bitrate retarget: x265_encoder_reconfig accepts an ABR bitrate
+ * change but in a no-VBV ABR session RateControl::reconfigureRC() never
+ * updates the target (measured 2026-11-25: identical output at 200 kbps
+ * and 4 Mbps), so the engine drains and reopens the encoder at the next
+ * submission; that picture starts the new session as its IDR. */
 #include "../encode/encoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -30,7 +36,8 @@ namespace {
 
 class X265Encoder final : public IEncoderImpl {
 public:
-    explicit X265Encoder(const EncConfig& cfg) : cfg_(cfg) {}
+    explicit X265Encoder(const EncConfig& cfg)
+        : cfg_(cfg), bitrate_(cfg.bitrate) {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
@@ -69,7 +76,7 @@ public:
                                 "=" + o[1]);
             }
         }
-        params_->rc.bitrate = static_cast<int>(cfg_.bitrate / 1000);
+        params_->rc.bitrate = static_cast<int>(kbps(cfg_.bitrate));
         params_->rc.rateControlMode = X265_RC_ABR;
         params_->rc.vbvMaxBitrate = 0; /* wrapper: rc_max_rate unset */
         params_->bRepeatHeaders = 1;   /* wrapper: no GLOBAL_HEADER */
@@ -134,6 +141,38 @@ public:
             err_ = "x265 requires width/height >= 64 (wrapper refusals)";
             return UCODEC_ERR_INVALID_ARG;
         }
+        /* A failed bitrate restart leaves the session closed; retry the
+         * open here so the session either recovers or reports honestly. */
+        if (!encoder_) {
+            encoder_ = api_->encoder_open(params_);
+            if (!encoder_) {
+                return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                            "x265_encoder_open retry failed");
+            }
+        }
+        /* P1-2: an ABR retarget restarts the session (see the file
+         * comment). Delayed pictures drain through the callback first,
+         * then the new session's first picture is this frame (IDR). */
+        if (pending_bitrate_ != 0) {
+            /* A fresh session has nothing buffered: skip the flush (the
+             * EOS path is only meaningful after a submission). */
+            if (submitted_) {
+                const ucodec_status fst = drain_delayed(cb, user);
+                if (fst != UCODEC_OK) return fst;
+            }
+            api_->encoder_close(encoder_);
+            encoder_ = nullptr;
+            bitrate_ = pending_bitrate_;
+            pending_bitrate_ = 0;
+            params_->rc.bitrate = static_cast<int>(kbps(bitrate_));
+            encoder_ = api_->encoder_open(params_);
+            if (!encoder_) {
+                return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                            "x265_encoder_open(bitrate restart) failed");
+            }
+            if (pending_keyframes_ != 0) --pending_keyframes_;
+            submitted_ = false;
+        }
 
         x265_picture pic_in{};
         api_->picture_init(params_, &pic_in);
@@ -164,11 +203,41 @@ public:
             return UCODEC_ERR_SW_FAILED;
         }
         if (force_idr) --pending_keyframes_;
+        submitted_ = true;
         if (nnal > 0) deliver(nal, nnal, pic_out, cb, user);
         return UCODEC_OK;
     }
 
     ucodec_status flush(PacketCb cb, void* user) override {
+        if (!submitted_) return UCODEC_OK;
+        return drain_delayed(cb, user);
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "x265"; }
+    const std::string& last_error() const override { return err_; }
+
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
+
+    ucodec_status set_bitrate(int64_t bps) override {
+        if (pending_bitrate_ == 0 && bps == bitrate_) return UCODEC_OK;
+        if (bps == bitrate_) {
+            pending_bitrate_ = 0; /* cancel a pending restart */
+            return UCODEC_OK;
+        }
+        pending_bitrate_ = bps;
+        return UCODEC_OK;
+    }
+
+private:
+    static int64_t kbps(int64_t bps) {
+        return bps / 1000 > 0 ? bps / 1000 : 1; /* x265 field is kbit/s */
+    }
+
+    ucodec_status drain_delayed(PacketCb cb, void* user) {
         /* Drain delayed frames (wrapper loop shape: until the encoder
          * reports none left). */
         while (true) {
@@ -184,15 +253,6 @@ public:
             if (nnal > 0) deliver(nal, nnal, pic_out, cb, user);
             if (frames_out == 0) break;
         }
-        return UCODEC_OK;
-    }
-
-    ucodec_path path() const override { return UCODEC_PATH_SW; }
-    const char* engine_id() const override { return "x265"; }
-    const std::string& last_error() const override { return err_; }
-
-    ucodec_status request_keyframe() override {
-        ++pending_keyframes_;
         return UCODEC_OK;
     }
 
@@ -256,6 +316,9 @@ private:
     const x265_api* api_ = nullptr;
     x265_param* params_ = nullptr; /* param_alloc'd, param_free'd */
     x265_encoder* encoder_ = nullptr;
+    bool submitted_ = false;         /* a picture reached the session */
+    int64_t bitrate_ = 0;            /* target the open session carries */
+    int64_t pending_bitrate_ = 0;    /* P1-2 restart queued for next submit */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::vector<uint8_t> out_;
     std::string err_;

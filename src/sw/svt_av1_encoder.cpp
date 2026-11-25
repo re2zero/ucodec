@@ -10,7 +10,13 @@
  * (EbEncHandle.c: copy_input_buffer -> copy_frame_buffer, SVT-AV1 1.7).
  * There is no input-buffer release callback because no retention is
  * required: the staging buffer can be released as soon as send returns,
- * which keeps the engine's RSS flat over long encodes. */
+ * which keeps the engine's RSS flat over long encodes.
+ *
+ * P1-2 bitrate retarget: svt_av1_enc_set_parameter() mid-session returns
+ * EB_ErrorNone but keeps the old target (measured 2026-11-25: identical
+ * output at 200 kbps and 4 Mbps), so a retarget restarts the session the
+ * same way a keyframe request does: drain, reopen with the new target,
+ * and let the next picture start the new session as its key picture. */
 #include "../encode/encoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -31,7 +37,8 @@ namespace {
 
 class SvtAv1Encoder final : public IEncoderImpl {
 public:
-    explicit SvtAv1Encoder(const EncConfig& cfg) : cfg_(cfg) {}
+    explicit SvtAv1Encoder(const EncConfig& cfg)
+        : cfg_(cfg), bitrate_(cfg.bitrate) {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
@@ -64,6 +71,17 @@ public:
             return fail(nullptr, UCODEC_ERR_INVALID_ARG,
                         "svt-av1 needs even dimensions");
 
+        /* A failed bitrate reopen leaves the session closed; retry the
+         * open here so the session either recovers or reports honestly. */
+        if (!enc_) {
+            std::string reopen_reason;
+            if (open_session(&reopen_reason) != UCODEC_OK) {
+                return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                            "svt-av1 session reopen failed: " +
+                                reopen_reason);
+            }
+        }
+
         /* P1-1: SVT-AV1 1.7 has no working in-session force point.
          * config.force_key_frames is refused outside RA+CRF/CQP
          * ("Force key frame is only supported with RA CRF/CQP mode"),
@@ -73,18 +91,28 @@ public:
          * restart at this frame: drain the current session first (its
          * buffered packets are delivered in decode order through the
          * caller's callback), then open a new one and submit this frame
-         * as its first picture. */
-        if (pending_keyframes_ != 0) {
+         * as its first picture.
+         *
+         * P1-2 uses the same restart for a bitrate retarget (the
+         * mid-session set_parameter call is a measured no-op): the new
+         * session's config carries the queued target and its first
+         * picture is a key picture, satisfying a queued keyframe request
+         * at the same time. */
+        if (pending_keyframes_ != 0 || pending_bitrate_ != 0) {
             const ucodec_status fst = flush_session(cb, user);
             if (fst != UCODEC_OK) return fst;
             close_session();
+            if (pending_bitrate_ != 0) {
+                bitrate_ = pending_bitrate_;
+                pending_bitrate_ = 0;
+            }
             std::string restart_reason;
             if (open_session(&restart_reason) != UCODEC_OK) {
                 return fail(nullptr, UCODEC_ERR_SW_FAILED,
                             "svt-av1 session restart failed: " +
                                 restart_reason);
             }
-            --pending_keyframes_;
+            if (pending_keyframes_ != 0) --pending_keyframes_;
         }
 
         auto pending = std::make_unique<Pending>();
@@ -152,6 +180,31 @@ public:
         return UCODEC_OK;
     }
 
+    ucodec_status set_bitrate(int64_t bps) override {
+        if (pending_bitrate_ == 0 && bps == bitrate_) return UCODEC_OK;
+        if (bps == bitrate_) {
+            pending_bitrate_ = 0; /* cancel a pending restart */
+            return UCODEC_OK;
+        }
+        if (!submitted_frames_) {
+            /* Nothing buffered yet: reopen right here, no packet callback
+             * is needed because there is nothing to drain. The fresh
+             * session's first picture is a key picture, which satisfies a
+             * queued request instead of forcing a second restart. */
+            close_session();
+            bitrate_ = bps;
+            std::string reason;
+            if (open_session(&reason) != UCODEC_OK) {
+                return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                            "svt-av1 reopen for bitrate failed: " + reason);
+            }
+            if (pending_keyframes_ != 0) --pending_keyframes_;
+            return UCODEC_OK;
+        }
+        pending_bitrate_ = bps;
+        return UCODEC_OK;
+    }
+
 private:
     struct Pending {
         std::vector<uint8_t> buffer;
@@ -189,8 +242,8 @@ private:
         config.rate_control_mode = cfg_.low_latency
                                        ? SVT_AV1_RC_MODE_CBR
                                        : SVT_AV1_RC_MODE_VBR;
-        config.target_bit_rate =
-            static_cast<uint32_t>(cfg_.bitrate > 0 ? cfg_.bitrate : 2000000);
+        config.target_bit_rate = static_cast<uint32_t>(
+            bitrate_ > 0 ? bitrate_ : 2000000);
         config.intra_period_length =
             cfg_.fps > 0 ? cfg_.fps * (cfg_.low_latency ? 2 : 10) : 250;
         config.pred_structure = cfg_.low_latency
@@ -289,6 +342,8 @@ private:
     const CodecDesc* desc_ = nullptr;
     EbComponentType* enc_ = nullptr;
     bool submitted_frames_ = false; /* flush fast-path: nothing to drain */
+    int64_t bitrate_ = 0;            /* target the open session carries */
+    int64_t pending_bitrate_ = 0;    /* P1-2 restart queued for next submit */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::string err_;
 };

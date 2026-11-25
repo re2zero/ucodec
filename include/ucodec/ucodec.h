@@ -227,6 +227,32 @@ ucodec_status ucodec_encoder_encode_dmabuf(
  * this concurrently with encode/destroy. */
 ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
 
+/* Retarget the session's bitrate (P1-2, additive). bps must be in
+ * 1..2147483647 bits/s (the range every engine's rate-control field can
+ * carry exactly). The new target applies from the next submitted frame;
+ * pictures already submitted keep the old target. Frame size, fps, GOP,
+ * the session object and get_path() are unchanged.
+ *
+ * Engines with an in-session rate-control knob retarget in place
+ * (libvpx vpx_codec_enc_config_set, NVENC nvEncReconfigureEncoder, the
+ * direct VAAPI encoders' per-frame misc rate-control buffer). Engines
+ * whose library cannot retarget a running ABR session (x264, x265,
+ * SVT-AV1 - measured: their reconfig calls accept but ignore the new
+ * bitrate) restart the encoder at the next submission: pictures already
+ * queued are delivered through the callback first, then a fresh session
+ * encodes this frame as its first picture. That restart is visible in
+ * the bitstream as a key picture and resets rate-control state; no frame
+ * is dropped, dts stays monotonic, and low_latency=1 keeps dts == pts.
+ *
+ * INVALID_ARG for NULL/destroyed handles or out-of-range bps;
+ * UNSUPPORTED when an engine slot has no knob (none of the shipped
+ * engines, kept as the honest default for future slots). A queued
+ * restart that fails when it is actually attempted surfaces as
+ * SW_FAILED from the following encode call (the request itself cannot
+ * run without that call's packet callback). Session APIs are
+ * single-threaded: do not call this concurrently with encode/destroy. */
+ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc, int64_t bps);
+
 ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);
 
 /* Why the session runs on its current path ("hw-ok" / "vaapi-trial-encode-

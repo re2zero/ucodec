@@ -102,6 +102,20 @@ struct YuvFrame {
     }
 };
 
+/* Per-frame textured content (every pixel changes with the frame index):
+ * rate-control targets are only observable when the encoder has to
+ * spend bits on residuals; flat fills compress to nothing at any
+ * target. Deterministic, so window comparisons are reproducible. */
+inline void fill_textured(YuvFrame* f, int index) {
+    for (size_t k = 0; k < f->y.size(); ++k)
+        f->y[k] = static_cast<uint8_t>((k * 7 + static_cast<size_t>(index) * 13) & 0xff);
+    for (size_t k = 0; k < f->u.size(); ++k) {
+        f->u[k] = static_cast<uint8_t>((k * 11 + static_cast<size_t>(index) * 17) & 0xff);
+        f->v[k] = static_cast<uint8_t>((k * 5 + static_cast<size_t>(index) * 23) & 0xff);
+    }
+    f->sync(index);
+}
+
 /* -------- Annex-B access-unit splitter -------- */
 struct AnnexbView {
     const uint8_t* data = nullptr;

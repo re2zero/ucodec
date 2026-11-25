@@ -131,8 +131,9 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
 - 解码 PTS 按显示位交付；多帧包规则（VP9 超帧/show_existing、dav1d 多 TU、
   B 帧重排）均有测试钉死，语义见 API.md「PTS 语义」。
-- 编码器无运行期自动回退；动态码率/RC API 尚未提供（关键帧请求已提供，
-  见 API.md）；无 HDR/色彩元数据面。
+- 编码器无运行期自动回退；关键帧请求与动态码率
+  （`ucodec_encoder_set_bitrate`，按引擎原地改参或内部会话重启）已提供，
+  见 API.md；无 framerate/RC-mode 重配、无 HDR/色彩元数据面。
 - 默认构建直链 GPL x264/x265；GPL-free 构建开关尚未落地。
 - `src/parse/` provenance/许可审计未完成。
 

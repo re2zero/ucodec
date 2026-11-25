@@ -158,8 +158,8 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
 - 解码 PTS 按显示位规则交付（超帧/show_existing/多 TU/B 帧重排），
   语义与证据见 API.md「PTS 语义」。
-- 编码器无运行期自动回退；动态码率/RC 重配 API 尚未提供（关键帧请求
-  已提供，见 API.md「关键帧请求（P1-1）」）。
+- 编码器无运行期自动回退；动态码率由 `ucodec_encoder_set_bitrate` 提供
+  （见 API.md「动态码率（P1-2）」），无 framerate/RC-mode 重配。
 - 无 HDR/色彩元数据公共面。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 的 H.264/HEVC/VP9 解析为 FFmpeg n6.1 语义移植，provenance/许可

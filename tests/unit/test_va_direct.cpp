@@ -1442,3 +1442,125 @@ TEST(VaDirectCrossval, KeyframeRequestH264) {
 TEST(VaDirectCrossvalHevc, KeyframeRequestHevc) {
     va_keyframe_request_case("hevc");
 }
+
+/* ---------------- P1-2: dynamic bitrate on the va encoder ----------------
+ *
+ * The direct encoders rebuild the misc rate-control/HRD buffer on every
+ * submission, so a retarget applies from the next frame with no session
+ * restart and no forced IDR. Windows are summed by pts, so per-picture
+ * segment splitting does not distort the measurement. */
+namespace {
+
+struct VaBitrateSink {
+    std::vector<uint8_t> stream;
+    std::vector<std::pair<int64_t, long long>> sizes; /* pts, bytes */
+    std::set<int64_t> key_pts;
+
+    static void cb(const uint8_t* data, int size, int64_t pts, int64_t dts,
+                   int key, void* user) {
+        auto* s = static_cast<VaBitrateSink*>(user);
+        s->stream.insert(s->stream.end(), data, data + size);
+        s->sizes.emplace_back(pts, static_cast<long long>(size));
+        if (key) s->key_pts.insert(pts);
+        EXPECT_EQ(pts, dts);
+    }
+    long long bytes_in(int64_t from, int64_t to) const {
+        long long sum = 0;
+        for (const auto& p : sizes)
+            if (p.first >= from && p.first < to) sum += p.second;
+        return sum;
+    }
+};
+
+void va_bitrate_reconfigure_case(const char* codec) {
+    const bool hevc = std::strcmp(codec, "hevc") == 0;
+    if (hevc ? !va_hevc_available() : !va_h264_available())
+        UC_SKIP_NO_HW("va", "no VAAPI VLD on this machine");
+
+    constexpr int kWidth = 320, kHeight = 240;
+    constexpr int kWindow = 20, kChange = 2 * kWindow;
+    ucodec_enc_config ec{};
+    ec.codec = codec;
+    ec.width = kWidth;
+    ec.height = kHeight;
+    ec.fps = 30;
+    ec.bitrate = 200000;
+    ec.low_latency = 1;
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    ASSERT_EQ(ucodec_encoder_create(&ec, &enc), UCODEC_OK);
+    if (ucodec_encoder_get_path(enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(enc);
+        ucodec_encoder_destroy(enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+
+    VaBitrateSink sink;
+    YuvFrame src;
+    src.alloc(kWidth, kHeight);
+    for (int i = 0; i < kChange; ++i) {
+        fill_textured(&src, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaBitrateSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(enc, 4000000));
+    EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_encoder_get_path(enc));
+    for (int i = kChange; i < kChange + kWindow; ++i) {
+        fill_textured(&src, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaBitrateSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, VaBitrateSink::cb, &sink));
+    ucodec_encoder_destroy(enc);
+
+    const long long low = sink.bytes_in(kWindow, kChange);
+    const long long high = sink.bytes_in(kChange, kChange + kWindow);
+    EXPECT_GT(low, 0);
+    EXPECT_GT(high, low * 2)
+        << codec << " window did not follow the target: low=" << low
+        << " high=" << high;
+    /* Only the session's first picture is key (periodic GOP is 60 and
+     * the run stops at 59): no restart, no forced IDR. */
+    ASSERT_EQ(1u, sink.key_pts.size());
+    EXPECT_EQ(1u, sink.key_pts.count(0));
+
+    /* Decode through the va VLD leg (denied SW fallback). */
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 1;
+    dc.allow_sw_fallback = 0;
+    ucodec_decoder* dec = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &dec));
+    EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(dec));
+    FrameSink frames;
+    ucodec_decoder_set_ram_cb(
+        dec,
+        [](const ucodec_frame* f, void* user) { FrameSink::cb(f, user); },
+        &frames);
+    int64_t pts = 0;
+    for (const std::vector<uint8_t>& au :
+         hevc ? split_annexb_aus_hevc(sink.stream.data(), sink.stream.size())
+              : split_annexb_aus(sink.stream.data(), sink.stream.size())) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(dec, au.data(), (int)au.size(),
+                                        pts++));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(dec));
+    ucodec_decoder_destroy(dec);
+
+    ASSERT_EQ(static_cast<size_t>(kChange + kWindow), frames.frames.size());
+    for (size_t k = 0; k < frames.frames.size(); ++k)
+        EXPECT_EQ(static_cast<int64_t>(k), frames.frames[k].pts)
+            << "pts order at " << k;
+}
+
+} // namespace
+
+TEST(VaDirectCrossval, BitrateReconfigureH264) {
+    va_bitrate_reconfigure_case("h264");
+}
+
+TEST(VaDirectCrossvalHevc, BitrateReconfigureHevc) {
+    va_bitrate_reconfigure_case("hevc");
+}

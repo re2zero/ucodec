@@ -12,6 +12,10 @@
  * realtime/good per the codec row's option lists. Decoder = vpx
  * defaults + threads, NULL-decode drains (libvpxdec.c shape).
  *
+ * P1-2 bitrate retarget: vpx_codec_enc_config_set() applies
+ * rc_target_bitrate in place (measured 2026-11-25: the next window
+ * follows the new target, pts/DPB continue, no forced key frame).
+ *
  * Decoder PTS (TD-14/P0-3b): vpx_image_t carries no timestamp, so the
  * adapter numbers the frames of each decode() call itself: the k-th
  * displayed frame of a packet carries pts + k. Superframes (several
@@ -57,7 +61,8 @@ int vpx_threads() {
 
 class VpxVp9Encoder final : public IEncoderImpl {
 public:
-    explicit VpxVp9Encoder(const EncConfig& cfg) : cfg_(cfg) {}
+    explicit VpxVp9Encoder(const EncConfig& cfg)
+        : cfg_(cfg), bitrate_(cfg.bitrate) {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
@@ -78,7 +83,7 @@ public:
         enccfg_.g_timebase.den = static_cast<unsigned int>(cfg_.fps);
         enccfg_.g_threads = vpx_threads();
         enccfg_.rc_target_bitrate =
-            static_cast<unsigned int>(cfg_.bitrate / 1000); /* kbps */
+            static_cast<unsigned int>(kbps(cfg_.bitrate)); /* kbps */
         enccfg_.kf_max_dist = static_cast<unsigned int>(
             cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10);
         /* P1-1 measured: libvpx's default g_lag_in_frames (25) applies
@@ -171,7 +176,28 @@ public:
         return UCODEC_OK;
     }
 
+    ucodec_status set_bitrate(int64_t bps) override {
+        if (bps == bitrate_) return UCODEC_OK;
+        const unsigned int old_kbps = enccfg_.rc_target_bitrate;
+        enccfg_.rc_target_bitrate = static_cast<unsigned int>(kbps(bps));
+        const vpx_codec_err_t err =
+            vpx_codec_enc_config_set(&encoder_, &enccfg_);
+        if (err != VPX_CODEC_OK) {
+            enccfg_.rc_target_bitrate = old_kbps;
+            err_ = std::string("vpx_codec_enc_config_set: ") +
+                   vpx_codec_err_to_string(err);
+            ULOG_WARN("vpx-direct: %s", err_.c_str());
+            return UCODEC_ERR_SW_FAILED;
+        }
+        bitrate_ = bps;
+        return UCODEC_OK;
+    }
+
 private:
+    static int64_t kbps(int64_t bps) {
+        return bps / 1000 > 0 ? bps / 1000 : 1; /* libvpx field is kbit/s */
+    }
+
     ucodec_status fail(std::string* reason, ucodec_status st,
                        const std::string& msg) {
         err_ = msg;
@@ -202,6 +228,7 @@ private:
     vpx_codec_enc_cfg_t enccfg_{};
     unsigned long deadline_ = 0; /* VPX_DL_* */
     int cpu_used_ = 4;
+    int64_t bitrate_ = 0;            /* target the live config carries */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::string err_;
 };

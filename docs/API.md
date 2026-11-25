@@ -54,6 +54,7 @@ ucodec_status ucodec_encoder_encode_dmabuf(ucodec_encoder*,
                                            ucodec_packet_cb, void*);
 ucodec_status ucodec_encoder_flush(ucodec_encoder*, ucodec_packet_cb, void*);
 ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder*);
+ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder*, int64_t bps);
 ucodec_path     ucodec_encoder_get_path(ucodec_encoder*);
 const char*     ucodec_encoder_get_path_reason(ucodec_encoder*);
 void            ucodec_encoder_destroy(ucodec_encoder*);
@@ -120,6 +121,32 @@ VA h264/hevc 自写 IDR 切片头（frame_num/POC/RPS 重置，参数集随 IDR
 重发）。SVT-AV1 1.7 的会话级 `force_key_frames` 只允许 RA+CRF/CQP、
 单帧 `pic_type` 被忽略，引擎用**会话重启**实现（先 EOS 排空旧会话，
 再新开会话，首帧即 key）。
+
+### 动态码率（P1-2）
+
+`ucodec_encoder_set_bitrate(enc, bps)` 是加性 API（不改结构/签名，
+SOVERSION 0）；`bps` 取 1..2147483647 bits/s（每个引擎的 RC 字段都能精确
+承载）。新目标从**下一次提交**开始生效，已提交的帧仍按旧目标编码；帧
+尺寸/fps/GOP、会话对象与 `get_path()` 都不变。NULL/已销毁/非法句柄或
+越界 `bps` → `INVALID_ARG`；引擎没有该开关 → `UNSUPPORTED`（当前 7 个
+编码引擎全部实现，作为后续引擎槽的诚实兜底）。会话 API 单线程。
+
+- **原地改参**：libvpx `vpx_codec_enc_config_set`（pts/DPB 连续，不强制
+  关键帧）；NVENC `nvEncReconfigureEncoder`（`resetEncoder=0`、
+  `forceIDR=0`，提交 FIFO 与 dts 算术不动）；VA h264/hevc 每帧重发
+  `VAEncMiscParameterRateControl`/HRD 缓冲（下一帧即生效；H.264 打包
+  SPS 的 level 随下一个 IDR 更新）。
+- **会话重启**：x264/x265/SVT-AV1 的库不支持运行期 ABR 改目标——实测
+  2026-11-25 `x264_encoder_reconfig`、`x265_encoder_reconfig`、
+  `svt_av1_enc_set_parameter` 都返回成功却不改变输出（x264 上游 reconfig
+  只覆盖 VBV/CBR 与 CRF；x265 无 VBV 时 `reconfigureRC()` 不更新目标；
+  SVT 的 set_parameter 是 init 前参数）。引擎在下一次提交时先把旧会话
+  排空（缓冲包按提交序交给回调），再用新目标重开会话；该帧作为新会话
+  首帧编码为**关键帧**，RC 状态重置。不丢帧，`dts` 单调，
+  `low_latency=1` 仍 `dts==pts`。重启请求在被实际执行时失败（下一次
+  encode）→ 该次 encode 返回 `SW_FAILED`；原地改参失败 →
+  `set_bitrate` 返回 `HW_FAILED`/`SW_FAILED`（NVENC/libvpx 恢复旧目标
+  后返回）。
 
 ### 路径与销毁
 
@@ -281,8 +308,8 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
   AV1 P1/P2 不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
-- 编码器无运行期自动回退；无动态码率/RC 重配 API（关键帧请求已提供，
-  见上文「关键帧请求（P1-1）」）。
+- 编码器无运行期自动回退；动态码率由 `ucodec_encoder_set_bitrate` 提供
+  （见上文「动态码率（P1-2）」），无 framerate/RC-mode 重配。
 - 无 HDR/色彩元数据公共面。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 为 FFmpeg n6.1 语义移植，provenance/许可审计未完成。

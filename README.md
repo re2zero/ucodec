@@ -145,9 +145,11 @@ does not pre-announce a 1.x package name.
 - Decoder PTS follows the display position; the multi-frame packet rules
   (VP9 superframes/show_existing, dav1d multi-TU, B-frame reorder) are
   pinned by tests — see API.md "PTS semantics".
-- Encoder has no runtime auto-fallback; keyframe requests are available
-  (`ucodec_encoder_request_keyframe`, see API.md), dynamic bitrate/RC
-  reconfiguration is not; no HDR/color metadata surface.
+- Encoder has no runtime auto-fallback; keyframe requests
+  (`ucodec_encoder_request_keyframe`) and dynamic bitrate retargeting
+  (`ucodec_encoder_set_bitrate`, in-place or via an internal session
+  restart per engine) are available - see API.md; framerate/RC-mode
+  reconfiguration and HDR/color metadata surfaces are not.
 - Default build links GPL x264/x265; GPL-free build switch not landed.
 - `src/parse/` provenance/license audit not finished.
 

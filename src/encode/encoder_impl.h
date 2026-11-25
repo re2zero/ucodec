@@ -51,6 +51,17 @@ public:
     virtual ucodec_status request_keyframe() {
         return UCODEC_ERR_UNSUPPORTED;
     }
+    /* Retarget the session bitrate (P1-2). Implementations that must
+     * rebuild their library session (x264/x265/SVT-AV1: their reconfig
+     * calls accept but ignore an ABR bitrate change) queue the value and
+     * apply it at the next submission, where the packet callback can
+     * drain the old session. The next encode then reports any restart
+     * failure. The default is the honest "no knob on this engine"
+     * answer - never a silent no-op. */
+    virtual ucodec_status set_bitrate(int64_t bps) {
+        (void)bps;
+        return UCODEC_ERR_UNSUPPORTED;
+    }
     /* Does this implementation accept UCODEC_FMT_* as RAM input? */
     virtual bool accepts_format(int ucodec_fmt) const = 0;
     virtual ucodec_path path() const = 0;

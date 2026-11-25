@@ -20,13 +20,18 @@
  * runs enableEncodeAsync=0). Delivery order = submission (display)
  * order; dts = the submitted-pts FIFO dequeued per output minus
  * (frameIntervalP-1) frame steps, the same arithmetic the wrapper's
- * time_base=1/fps session produces. */
+ * time_base=1/fps session produces.
+ *
+ * P1-2 bitrate retarget: nvEncReconfigureEncoder updates rcParams in
+ * place (reInitEncoder=0, no forced IDR); the submission FIFO and the
+ * dts arithmetic stay untouched. */
 #include "../../encode/encoder_impl.h"
 
 #include "../../common/codec_table.h"
 #include "../../common/uc_log.h"
 #include "nv_dl.h"
 
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <vector>
@@ -44,7 +49,8 @@ const GUID* encode_guid_for(const std::string& codec) {
 
 class NvencDirect final : public IEncoderImpl {
 public:
-    explicit NvencDirect(const EncConfig& cfg) : cfg_(cfg) {}
+    explicit NvencDirect(const EncConfig& cfg)
+        : cfg_(cfg), bitrate_(cfg.bitrate) {}
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
@@ -263,6 +269,42 @@ public:
         return UCODEC_OK;
     }
 
+    /* P1-2: nvEncReconfigureEncoder applies new rate-control fields
+     * without re-initializing the session (no IDR, no pipeline reset;
+     * the submission-order dts FIFO is untouched). The VBV size follows
+     * the same shape build_config opened with: one frame at CBR, two
+     * seconds of target at VBR. */
+    ucodec_status set_bitrate(int64_t bps) override {
+        if (bps == bitrate_) return UCODEC_OK;
+        if (!encoder_)
+            return fail(nullptr, UCODEC_ERR_HW_FAILED,
+                        "nvenc session is not open");
+        const uint32_t old_average = enc_cfg_.rcParams.averageBitRate;
+        const uint32_t old_vbv = enc_cfg_.rcParams.vbvBufferSize;
+        enc_cfg_.rcParams.averageBitRate = static_cast<uint32_t>(bps);
+        enc_cfg_.rcParams.vbvBufferSize = cfg_.low_latency
+            ? static_cast<uint32_t>(std::max<int64_t>(bps / cfg_.fps, 1))
+            : static_cast<uint32_t>(2 * bps);
+
+        nv::CtxGuard guard(*api_, ctx_);
+        NV_ENC_RECONFIGURE_PARAMS rp{};
+        rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rp.reInitEncodeParams = init_params_;
+        rp.reInitEncodeParams.encodeConfig = &enc_cfg_;
+        rp.resetEncoder = 0;
+        rp.forceIDR = 0;
+        const NVENCSTATUS st =
+            funcs_.nvEncReconfigureEncoder(encoder_, &rp);
+        if (st != NV_ENC_SUCCESS) {
+            enc_cfg_.rcParams.averageBitRate = old_average;
+            enc_cfg_.rcParams.vbvBufferSize = old_vbv;
+            return fail(nullptr, UCODEC_ERR_HW_FAILED,
+                        "nvEncReconfigureEncoder: " + nv::nv_enc_err(st));
+        }
+        bitrate_ = bps;
+        return UCODEC_OK;
+    }
+
 private:
     static constexpr unsigned kNoSlot = 0xffffffffu;
 
@@ -358,12 +400,12 @@ private:
          * sends. */
         cfg.rcParams.version = NV_ENC_RC_PARAMS_VER;
         cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-        cfg.rcParams.averageBitRate = static_cast<uint32_t>(cfg_.bitrate);
+        cfg.rcParams.averageBitRate = static_cast<uint32_t>(bitrate_);
         if (cfg_.low_latency) {
             /* rc=cbr + rc_buffer_size = bitrate/fps bytes. */
             cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-            cfg.rcParams.vbvBufferSize =
-                static_cast<uint32_t>(cfg_.bitrate / cfg_.fps);
+            cfg.rcParams.vbvBufferSize = static_cast<uint32_t>(
+                std::max<int64_t>(bitrate_ / cfg_.fps, 1));
         } else {
             /* No rc options on the recording shape: the wrapper falls
              * to default VBR + set_vbr()'s initial-QP hints (qmin/qmax
@@ -377,7 +419,7 @@ private:
             cfg.rcParams.initialRCQP.qpInterB =
                 static_cast<uint32_t>(26 * 1.25 + 0.5);
             cfg.rcParams.vbvBufferSize =
-                static_cast<uint32_t>(2 * cfg_.bitrate);
+                static_cast<uint32_t>(2 * bitrate_);
         }
 
         /* Wrapper dressing (n6.1 nvenc.c): codec profile forced to
@@ -500,6 +542,7 @@ private:
     std::deque<unsigned> ready_;   /* finished, waiting for the lock */
     std::vector<int64_t> submit_pts_;
     size_t delivered_ = 0;
+    int64_t bitrate_ = 0;            /* target the live config carries */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::string init_reason_;
     std::string err_;

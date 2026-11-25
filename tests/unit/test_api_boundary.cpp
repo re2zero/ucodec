@@ -152,6 +152,38 @@ TEST(ApiBoundary, EncoderImplDefaultKeyframeRequestIsUnsupported) {
     EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, impl.request_keyframe());
 }
 
+TEST(ApiBoundary, EncoderImplDefaultSetBitrateIsUnsupported) {
+    StubEncoderImpl impl;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, impl.set_bitrate(800000));
+}
+
+TEST(ApiBoundary, EncoderSetBitrateHandleAndRangeChecks) {
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_bitrate(nullptr, 800000));
+    int dummy = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_bitrate(
+                  reinterpret_cast<ucodec_encoder*>(&dummy), 800000));
+
+    ucodec_enc_config c = good_enc();
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    /* Range: positive and inside int32 (every engine field is int or
+     * uint32 bits/s / kbit/s). */
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_bitrate(e, 0));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_bitrate(e, -1));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_bitrate(e, 2147483648LL));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_bitrate(e, INT64_MAX));
+    /* In range: accepted, and setting the same target twice is a no-op. */
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 4000000));
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 4000000));
+    ucodec_encoder_destroy(e);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_bitrate(e, 4000000));
+}
+
 TEST(ApiBoundary, EncoderRequestKeyframeHandleChecks) {
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_request_keyframe(nullptr));
     int dummy = 0;

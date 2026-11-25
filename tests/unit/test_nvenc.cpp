@@ -348,3 +348,153 @@ TEST(Nvenc, KeyframeRequestRecording) {
     for (int64_t i = 0; i < 20; ++i)
         ASSERT_EQ(i, pts[static_cast<size_t>(i)]);
 }
+
+/* P1-2: nvEncReconfigureEncoder retargets rate control in place. The
+ * window must follow the target, no frame may be lost, the submission
+ * FIFO keeps dts monotonic (LL: dts == pts) and the encoder must not
+ * force an IDR (forceIDR=0). */
+TEST(Nvenc, BitrateReconfigureLowLatency) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    ucodec_enc_config c = enc_cfg("h264");
+    c.bitrate = 200000;
+    c.allow_sw_fallback = 0; /* demand the NVENC leg */
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    constexpr int kWindow = 20, kChange = 2 * kWindow;
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < kChange; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 4000000));
+    EXPECT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+    for (int i = kChange; i < kChange + kWindow; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    long long low = 0, high = 0;
+    std::vector<int64_t> key_pts;
+    for (const auto& p : sink.packets) {
+        if (p.pts >= kWindow && p.pts < kChange)
+            low += static_cast<long long>(p.bytes.size());
+        if (p.pts >= kChange) high += static_cast<long long>(p.bytes.size());
+        if (p.key) key_pts.push_back(p.pts);
+    }
+    EXPECT_GT(low, 0);
+    EXPECT_GT(high, low * 2)
+        << "window did not follow the target: low=" << low
+        << " high=" << high;
+    ASSERT_EQ(static_cast<size_t>(kChange + kWindow), sink.packets.size());
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+    /* forceIDR=0: only the session's first picture is key. */
+    ASSERT_EQ(1u, key_pts.size());
+    EXPECT_EQ(0, key_pts[0]);
+
+    /* The retargeted stream still decodes end to end (SW reference). */
+    ucodec_dec_config dc{};
+    dc.codec = "h264";
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &d));
+    FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : sink.packets)
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, p.bytes.data(),
+                                                   (int)p.bytes.size(), p.pts));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+    ASSERT_EQ(static_cast<size_t>(kChange + kWindow), fs.frames.size());
+}
+
+/* P1-2 on the recording shape (h264 bf=3): the reconfigure must keep
+ * the reorder pipeline intact - every picture presented once, dts
+ * strictly monotonic, no extra key picture. */
+TEST(Nvenc, BitrateReconfigureRecording) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    ucodec_enc_config c = enc_cfg("h264");
+    c.bitrate = 2000000;
+    c.low_latency = 0;
+    c.allow_sw_fallback = 0;
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < 10; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 4000000));
+    for (int i = 10; i < 20; ++i) {
+        fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    ASSERT_EQ(20u, sink.packets.size());
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
+    std::vector<int64_t> pts;
+    std::vector<int64_t> key_pts;
+    for (const auto& p : sink.packets) {
+        pts.push_back(p.pts);
+        if (p.key) key_pts.push_back(p.pts);
+    }
+    std::sort(pts.begin(), pts.end());
+    for (int64_t i = 0; i < 20; ++i)
+        ASSERT_EQ(i, pts[static_cast<size_t>(i)]);
+    ASSERT_EQ(1u, key_pts.size());
+    EXPECT_EQ(0, key_pts[0]);
+
+    ucodec_dec_config dc{};
+    dc.codec = "h264";
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &d));
+    FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : sink.packets)
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, p.bytes.data(),
+                                                   (int)p.bytes.size(), p.pts));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+    ASSERT_EQ(20u, fs.frames.size());
+}
