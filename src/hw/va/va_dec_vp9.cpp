@@ -25,7 +25,20 @@
  * later show_existing_frame (the wrapper's observable shape - FFmpeg
  * never outputs invisible frames). Frame geometry changes rebuild the
  * session; references lost with the pool surface as packet errors
- * (the fallback machine's usual diet). */
+ * (the fallback machine's usual diet).
+ *
+ * PTS (TD-14/P0-3b): the delivered timestamp is the timestamp of the
+ * packet that DISPLAYS the frame, plus the frame's display index
+ * inside that packet - never the timestamp stored with the referenced
+ * picture. The audit's "remember the slot's pts and reuse it for
+ * show_existing" hypothesis was measured against the libvpx
+ * conformance vector vp90-2-10-show-existing-frame.ivf: the slot rule
+ * yields 0 1 1 3 3 3 6 6 7 9 10 9 10 (duplicates and a backwards
+ * step at the tail - a player would drop frames), while the displaying
+ * packet's timestamp yields 0..12, exactly the container's block
+ * timestamps. The referenced SLOT still supplies the picture: that is
+ * what the crossval pixel gate pins. Same rule in the libvpx software
+ * adapter, see src/sw/vpx_vp9.cpp. */
 #include "../../decode/decoder_impl.h"
 
 #include "../../common/dmabuf_export.h"
@@ -83,6 +96,15 @@ public:
 
         bool packet_ok = true;
         std::string packet_err;
+        /* Display-time PTS rule (TD-14/P0-3b): each displayable frame
+         * carries the displaying packet's timestamp advanced by its
+         * display index inside the packet (the caller's pts unit is one
+         * frame tick, API.md). show_existing re-displays a held picture
+         * but occupies this packet's display slot, so it takes this
+         * packet's timestamp - the slot-PTS variant was measured wrong
+         * on vp90-2-10 (file header). Invisible frames occupy no
+         * display slot of their own. */
+        int64_t display_ordinal = 0;
 
         for (const parse::Vp9Subframe& sf : frames) {
             parse::Vp9HeaderState st = hdr_;
@@ -100,12 +122,16 @@ public:
              * these right after the header parse) */
             parse::derive_vp9_seg_params(&hdr_);
 
+            const int64_t frame_pts = pts + display_ordinal;
+
             if (hdr_.show_existing) {
-                if (!deliver_existing(cb, hdr_.show_existing_slot, pts)) {
+                if (!deliver_existing(cb, hdr_.show_existing_slot,
+                                      frame_pts)) {
                     packet_ok = false;
                     packet_err = err_;
                     break;
                 }
+                ++display_ordinal;
                 continue;
             }
 
@@ -145,8 +171,9 @@ public:
                 if (stc != UCODEC_OK) return stc;
             }
 
-            if (!decode_one_frame(data + sf.offset, sf.size, pts, cb))
+            if (!decode_one_frame(data + sf.offset, sf.size, frame_pts, cb))
                 packet_ok = false, packet_err = err_;
+            if (!hdr_.invisible) ++display_ordinal;
             if (delivery_failures_ >= kDeliveryFailureLimit) {
                 err_ = "delivery pipeline failing (" +
                        std::to_string(delivery_failures_) +
@@ -558,8 +585,12 @@ private:
 
     /* ---- output delivery -------------------------------------------- */
 
+    /* show_existing_frame: re-display the picture held in the slot,
+     * timestamped with the displayed frame's slot in the output
+     * sequence (frame_pts, from decode() - the file header records why
+     * the held picture's own pts is NOT the answer). */
     bool deliver_existing(const FrameCb& cb, int slot_index,
-                          int64_t pts) {
+                          int64_t frame_pts) {
         const parse::Vp9RefSlot& s = ring_.slot(slot_index);
         if (!s.valid || s.surface < 0) {
             /* FFmpeg: "Requested reference %d not available" -> the
@@ -569,7 +600,7 @@ private:
             return false;
         }
         /* the referenced surface stays owned by its refresh slot */
-        return deliver_surface(s.surface, pts, cb);
+        return deliver_surface(s.surface, frame_pts, cb);
     }
 
     /* Sync + output one decoded surface. false = delivery failure

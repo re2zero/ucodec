@@ -335,7 +335,9 @@ struct CorpusShape {
 
 const CorpusShape kCorpus[] = {
     {"default", "g=16", "320x240", 24},
-    {"altref", "g=30:lag-in-frames=15", "320x240", 40},
+    /* passes=2: only the last pass of a multi-pass encode emits
+     * auto-alt-ref (invisible ARF subframes inside superframes) */
+    {"altref", "g=30:lag-in-frames=15:passes=2", "320x240", 40},
     {"tiles2", "g=16:tile-columns=2", "512x240", 24},
     {"lossless", "g=16:lossless=1", "320x240", 16},
     {"er", "g=16:error-resilient=1", "320x240", 16},
@@ -624,14 +626,24 @@ TEST(Vp9Host, VpxCorpusMatrix) {
                 << ": " << run.first_error;
         }
         EXPECT_EQ(run.parse_failures, 0) << shape.name;
-        EXPECT_EQ(run.fed_frames, shape.frames)
-            << shape.name << " frame accounting";
+        /* fed_frames counts subframes: every invisible alt-ref is one
+         * extra subframe riding a visible frame's superframe */
+        EXPECT_EQ(run.fed_frames, shape.frames + run.invisible)
+            << shape.name << " frame accounting (invisible="
+            << run.invisible << ")";
         /* every invisible alt-ref reaches the output through a later
          * show_existing_frame - deliveries = encoded frames */
         EXPECT_EQ(static_cast<size_t>(run.visible + run.shown_existing),
                   static_cast<size_t>(shape.frames))
             << shape.name << " deliveries (visible="
             << run.visible << " shown=" << run.shown_existing << ")";
+        if (std::strcmp(shape.name, "altref") == 0) {
+            /* the shape must actually be an alt-ref stream: one-pass
+             * lag=15 silently produces none (measured), which would
+             * turn this leg green without covering anything */
+            EXPECT_GT(run.invisible, 0)
+                << "altref corpus emitted no invisible ARF subframes";
+        }
     }
 }
 

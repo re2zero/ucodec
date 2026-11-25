@@ -91,6 +91,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   `UNSUPPORTED`。
 - RAM 交付 NV12（8-bit）/P010（10-bit）；DMABUF 交付
   `DRM_FORMAT_NV12`/`DRM_FORMAT_P010`，按驱动 layer 形态展平。
+- VP9 PTS（TD-14/P0-3b，显示位规则）：第 k 个显示子帧 = 包 `pts + k`；
+  `show_existing_frame` 用**显示包**的时间戳，被引用槽只提供画面。依据
+  libvpx conformance `vp90-2-10-show-existing-frame`：槽内 PTS 规则实测
+  `0 1 1 3 3 3 6 6 7 9 10 9 10`（重复 + 尾部回退），显示位规则 0..12。
 - SPS/几何变化：H.264/HEVC/VP9 重建池（VP9 几何变化可能先报包错再重建）。
 
 ### 5.2 NVENC / NVDEC
@@ -119,8 +123,8 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 |---|---|---|
 | x264 | YUV420P/NV12 → Annex-B | ABR，无 VBV；bf=0/3 由会话决定 |
 | x265 | YUV420P → Annex-B | 8-bit；默认 `frameNumThreads=1`；ABR，无 VBV |
-| vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码；解码 8/10-bit |
-| dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局拒绝 |
+| vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码；解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k` |
+| dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局拒绝；`EAGAIN` 按 dav1d.h 的 send→get→retry 循环处理（引用不丢、不泄漏）；一包多帧同时间戳时首帧包 PTS、后续 +1 |
 | OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（显示序），flush 先 EOS 再排空重排尾部 |
 | libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝 |
 | SVT-AV1 | YUV420P → low-overhead OBU | 8-bit；`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长）；零帧会话的 flush 快速返回（1.7 的 EOS 路径在该形状永不就绪） |

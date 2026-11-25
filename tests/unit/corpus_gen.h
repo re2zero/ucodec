@@ -311,7 +311,6 @@ inline void ivf_header(uint8_t* h, int w, int h_, int fps, uint32_t frames) {
 inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
                            const std::string& params, bool ten_bit = false,
                            bool gray = false) {
-    vpx_codec_ctx_t codec;
     vpx_codec_enc_cfg_t cfg;
     if (vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0) !=
         VPX_CODEC_OK)
@@ -336,6 +335,7 @@ inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
     bool lossless = false;
     bool error_resilient = false;
     int tile_columns = -1;
+    int passes = 1;
     for (const auto& kv : parse_params(params)) {
         if (kv.first == "g" || kv.first == "keyint")
             cfg.kf_max_dist = static_cast<unsigned>(std::atoi(kv.second.c_str()));
@@ -349,27 +349,12 @@ inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
         else if (kv.first == "error-resilient" ||
                  kv.first == "error_resilient")
             error_resilient = std::atoi(kv.second.c_str()) != 0;
+        else if (kv.first == "passes")
+            passes = std::atoi(kv.second.c_str()) == 2 ? 2 : 1;
     }
-    if (vpx_codec_enc_init(&codec, vpx_codec_vp9_cx(), &cfg,
-                           ten_bit ? VPX_CODEC_USE_HIGHBITDEPTH : 0) !=
-        VPX_CODEC_OK)
-        return false;
-    if (lossless)
-        vpx_codec_control(&codec, VP9E_SET_LOSSLESS, 1);
-    if (tile_columns >= 0)
-        vpx_codec_control(&codec, VP9E_SET_TILE_COLUMNS, tile_columns);
-#ifdef VP9E_SET_ERROR_RESILIENT_MODE
-    if (error_resilient)
-        vpx_codec_control(&codec, VP9E_SET_ERROR_RESILIENT_MODE, 1);
-#else
-    (void)error_resilient;
-#endif
 
     FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) {
-        vpx_codec_destroy(&codec);
-        return false;
-    }
+    if (!f) return false;
     uint8_t hdr[32];
     ivf_header(hdr, w, h, 30, static_cast<uint32_t>(frames));
     bool ok = std::fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
@@ -378,97 +363,136 @@ inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
     if (!vpx_img_alloc(&img, fmt, static_cast<unsigned>(w),
                        static_cast<unsigned>(h), 1)) {
         std::fclose(f);
-        vpx_codec_destroy(&codec);
         return false;
     }
-    for (int i = 0; i < frames && ok; ++i) {
-        if (gray) {
-            /* Neutral gray: 128 in 8-bit, 512 in 10-bit. memset(0)
-             * would encode black with zero chroma - after YUV->RGB that
-             * is a saturated green, not gray. */
-            const int v = ten_bit ? 512 : 0x80;
-            auto fill = [&](uint8_t* p, int plane, int rows) {
-                for (int r = 0; r < rows; ++r) {
-                    uint8_t* row = p + static_cast<size_t>(r) * img.stride[plane];
-                    if (ten_bit) {
-                        auto* w16 = reinterpret_cast<uint16_t*>(row);
-                        for (int c = 0; c < img.stride[plane] / 2; ++c)
-                            w16[c] = static_cast<uint16_t>(v);
-                    } else {
-                        std::memset(row, v, static_cast<size_t>(img.stride[plane]));
-                    }
-                }
-            };
-            fill(img.planes[VPX_PLANE_Y], 0, h);
-            fill(img.planes[VPX_PLANE_U], 1, h / 2);
-            fill(img.planes[VPX_PLANE_V], 2, h / 2);
-        } else if (!ten_bit) {
-            fill_yuv420(img.planes[VPX_PLANE_Y], img.planes[VPX_PLANE_U],
-                        img.planes[VPX_PLANE_V], w, h, i, img.stride[0]);
-        } else {
-            for (int r = 0; r < h; ++r)
-                for (int c = 0; c < w; ++c)
-                    reinterpret_cast<uint16_t*>(img.planes[VPX_PLANE_Y])[
-                        r * (img.stride[0] / 2) + c] =
-                        static_cast<uint16_t>(((c / 8 + r / 8 + i * 3) &
-                                               0xff)
-                                              << 2);
-            for (int r = 0; r < h / 2; ++r)
-                for (int c = 0; c < w / 2; ++c) {
-                    reinterpret_cast<uint16_t*>(img.planes[VPX_PLANE_U])[
-                        r * (img.stride[1] / 2) + c] =
-                        static_cast<uint16_t>(((c * 3 + r * 5 + i * 7) &
-                                               0xff)
-                                              << 2);
-                    reinterpret_cast<uint16_t*>(img.planes[VPX_PLANE_V])[
-                        r * (img.stride[2] / 2) + c] =
-                        static_cast<uint16_t>(((c * 7 + r * 3 + i * 5) &
-                                               0xff)
-                                              << 2);
-                }
+
+    /* 2-pass exists for one reason (params: passes=2): libvpx emits
+     * auto-alt-ref - invisible ARF subframes inside two-subframe
+     * superframes - only on the last pass of a multi-pass encode; a
+     * one-pass "lag-in-frames" stream contains none (measured: 0
+     * hidden frames in 40). Only the last pass writes IVF blocks; the
+     * first pass contributes the stats buffer. */
+    std::vector<uint8_t> stats;
+    for (int pass = 0; pass < passes && ok; ++pass) {
+        const bool write_frames = (pass == passes - 1);
+        cfg.g_pass = passes == 1 ? VPX_RC_ONE_PASS
+                                 : (pass == 0 ? VPX_RC_FIRST_PASS
+                                              : VPX_RC_LAST_PASS);
+        if (passes == 2 && pass == 1) {
+            cfg.rc_twopass_stats_in.buf = stats.data();
+            cfg.rc_twopass_stats_in.sz = stats.size();
         }
-        if (vpx_codec_encode(&codec, &img, i, 1, 0, VPX_DL_GOOD_QUALITY) !=
+        vpx_codec_ctx_t codec;
+        if (vpx_codec_enc_init(&codec, vpx_codec_vp9_cx(), &cfg,
+                               ten_bit ? VPX_CODEC_USE_HIGHBITDEPTH : 0) !=
             VPX_CODEC_OK) {
             ok = false;
             break;
         }
-        const vpx_codec_cx_pkt_t* pkt = nullptr;
-        vpx_codec_iter_t it = nullptr;
-        while ((pkt = vpx_codec_get_cx_data(&codec, &it))) {
-            if (pkt->kind != VPX_CODEC_CX_FRAME_PKT) continue;
-            uint8_t fh[12] = {0};
-            const uint32_t size = static_cast<uint32_t>(pkt->data.frame.sz);
-            for (int b = 0; b < 4; ++b)
-                fh[b] = static_cast<uint8_t>(size >> (8 * b));
-            for (int b = 0; b < 8; ++b)
-                fh[4 + b] = static_cast<uint8_t>(
-                    static_cast<uint64_t>(pkt->data.frame.pts) >> (8 * b));
-            ok = ok && std::fwrite(fh, 1, sizeof(fh), f) == sizeof(fh) &&
-                 std::fwrite(pkt->data.frame.buf, 1, size, f) == size;
+        if (lossless)
+            vpx_codec_control(&codec, VP9E_SET_LOSSLESS, 1);
+        if (tile_columns >= 0)
+            vpx_codec_control(&codec, VP9E_SET_TILE_COLUMNS, tile_columns);
+#ifdef VP9E_SET_ERROR_RESILIENT_MODE
+        if (error_resilient)
+            vpx_codec_control(&codec, VP9E_SET_ERROR_RESILIENT_MODE, 1);
+#else
+        (void)error_resilient;
+#endif
+        auto drain = [&]() {
+            bool got_frame = false;
+            vpx_codec_iter_t it = nullptr;
+            while (const vpx_codec_cx_pkt_t* pkt =
+                       vpx_codec_get_cx_data(&codec, &it)) {
+                if (pkt->kind == VPX_CODEC_STATS_PKT) {
+                    if (!write_frames) {
+                        const uint8_t* b =
+                            static_cast<const uint8_t*>(
+                                pkt->data.twopass_stats.buf);
+                        stats.insert(stats.end(), b,
+                                     b + pkt->data.twopass_stats.sz);
+                    }
+                    continue;
+                }
+                if (pkt->kind != VPX_CODEC_CX_FRAME_PKT) continue;
+                got_frame = true;
+                if (!write_frames) continue;
+                uint8_t fh[12] = {0};
+                const uint32_t size =
+                    static_cast<uint32_t>(pkt->data.frame.sz);
+                for (int b = 0; b < 4; ++b)
+                    fh[b] = static_cast<uint8_t>(size >> (8 * b));
+                for (int b = 0; b < 8; ++b)
+                    fh[4 + b] = static_cast<uint8_t>(
+                        static_cast<uint64_t>(pkt->data.frame.pts) >> (8 * b));
+                ok = ok && std::fwrite(fh, 1, sizeof(fh), f) == sizeof(fh) &&
+                     std::fwrite(pkt->data.frame.buf, 1, size, f) == size;
+            }
+            return got_frame;
+        };
+        for (int i = 0; i < frames && ok; ++i) {
+            if (gray) {
+                /* Neutral gray: 128 in 8-bit, 512 in 10-bit. memset(0)
+                 * would encode black with zero chroma - after YUV->RGB
+                 * that is a saturated green, not gray. */
+                const int v = ten_bit ? 512 : 0x80;
+                auto fill = [&](uint8_t* p, int plane, int rows) {
+                    for (int r = 0; r < rows; ++r) {
+                        uint8_t* row =
+                            p + static_cast<size_t>(r) * img.stride[plane];
+                        if (ten_bit) {
+                            auto* w16 = reinterpret_cast<uint16_t*>(row);
+                            for (int c = 0; c < img.stride[plane] / 2; ++c)
+                                w16[c] = static_cast<uint16_t>(v);
+                        } else {
+                            std::memset(
+                                row, v,
+                                static_cast<size_t>(img.stride[plane]));
+                        }
+                    }
+                };
+                fill(img.planes[VPX_PLANE_Y], 0, h);
+                fill(img.planes[VPX_PLANE_U], 1, h / 2);
+                fill(img.planes[VPX_PLANE_V], 2, h / 2);
+            } else if (!ten_bit) {
+                fill_yuv420(img.planes[VPX_PLANE_Y], img.planes[VPX_PLANE_U],
+                            img.planes[VPX_PLANE_V], w, h, i, img.stride[0]);
+            } else {
+                for (int r = 0; r < h; ++r)
+                    for (int c = 0; c < w; ++c)
+                        reinterpret_cast<uint16_t*>(img.planes[VPX_PLANE_Y])[
+                            r * (img.stride[0] / 2) + c] =
+                            static_cast<uint16_t>(((c / 8 + r / 8 + i * 3) &
+                                                   0xff)
+                                                  << 2);
+                for (int r = 0; r < h / 2; ++r)
+                    for (int c = 0; c < w / 2; ++c) {
+                        reinterpret_cast<uint16_t*>(img.planes[VPX_PLANE_U])[
+                            r * (img.stride[1] / 2) + c] =
+                            static_cast<uint16_t>(((c * 3 + r * 5 + i * 7) &
+                                                   0xff)
+                                                  << 2);
+                        reinterpret_cast<uint16_t*>(img.planes[VPX_PLANE_V])[
+                            r * (img.stride[2] / 2) + c] =
+                            static_cast<uint16_t>(((c * 7 + r * 3 + i * 5) &
+                                                   0xff)
+                                                  << 2);
+                    }
+            }
+            if (vpx_codec_encode(&codec, &img, i, 1, 0,
+                                 VPX_DL_GOOD_QUALITY) != VPX_CODEC_OK) {
+                ok = false;
+                break;
+            }
+            drain();
         }
-    }
-    while (ok && vpx_codec_encode(&codec, nullptr, frames, 1, 0,
-                                  VPX_DL_GOOD_QUALITY) == VPX_CODEC_OK) {
-        const vpx_codec_cx_pkt_t* pkt = nullptr;
-        vpx_codec_iter_t it = nullptr;
-        bool got = false;
-        while ((pkt = vpx_codec_get_cx_data(&codec, &it))) {
-            if (pkt->kind != VPX_CODEC_CX_FRAME_PKT) continue;
-            got = true;
-            uint8_t fh[12] = {0};
-            const uint32_t size = static_cast<uint32_t>(pkt->data.frame.sz);
-            for (int b = 0; b < 4; ++b)
-                fh[b] = static_cast<uint8_t>(size >> (8 * b));
-            for (int b = 0; b < 8; ++b)
-                fh[4 + b] = static_cast<uint8_t>(
-                    static_cast<uint64_t>(pkt->data.frame.pts) >> (8 * b));
-            ok = ok && std::fwrite(fh, 1, sizeof(fh), f) == sizeof(fh) &&
-                 std::fwrite(pkt->data.frame.buf, 1, size, f) == size;
+        while (ok && vpx_codec_encode(&codec, nullptr, frames, 1, 0,
+                                      VPX_DL_GOOD_QUALITY) == VPX_CODEC_OK) {
+            if (!drain()) break;
         }
-        if (!got) break;
+        vpx_codec_destroy(&codec);
     }
     vpx_img_free(&img);
-    vpx_codec_destroy(&codec);
     std::fclose(f);
     return ok;
 }

@@ -108,7 +108,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
 | 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用 |
 | 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key |
-| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死） |
+| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k` |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；无硬件 SKIP |
 | 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期 |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
@@ -116,8 +116,8 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 9-12 | `fallback_hw_ok/no_hw/hw_fail/dmabuf_no_hw` | unit | 视形态 | 三态回退/禁止回退/DMABUF 无 SW |
 | 13 | `va_h264_host` | host | 无 | SPS/PPS/DPB/切片解析 + 语料 |
 | 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
-| 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料 |
-| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf |
+| 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料（altref 用 2-pass 才真出隐藏 ARF 子帧） |
+| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1 |
 | 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
 | 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
@@ -181,7 +181,9 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 截断包/垃圾包/坏 NAL | ✅ | 计数/报错/回退，不崩 |
 | 一个 AU 拆多包、多个 AU 一包 | ⚠️ | 明确契约并测试 |
 | LP 会话缺 extradata / 畸形 avcC/hvcC | ✅ | create/转换期明确错误 |
-| VP9 超帧/多帧包 PTS | ❌ | 固定规则并测试（TD-14） |
+| VP9 超帧/多帧包 PTS | ✅ | 显示位规则：第 k 个显示帧 `pts+k`；`show_existing` 用显示包 PTS（TD-14 关闭） |
+| VP9 超帧多可见帧交付 | ✅ | 引擎先拆超帧再喂 libvpx（单输出槽会丢帧） |
+| dav1d 一包多帧 PTS | ✅ | 首帧包 PTS，后续 +1 |
 | h264/HEVC B 帧显示序 PTS | ✅ | NVDEC 与 OpenH264 均钉 0..N-1 + 逐像素 |
 | 参数集缺失/损坏 AU 后可恢复 | ✅ | 返回 OK、后续 IDR 完整解码 |
 | 平面数/stride/linesize 越界 | ⚠️ | 校验并拒绝 |

@@ -10,12 +10,23 @@
  * kf_max_dist = the session GOP, threads = UCODEC_ENC_THREADS or cpu
  * count, VP8E_SET_CPUUSED = 8 (low latency) / 4 (recording), deadline
  * realtime/good per the codec row's option lists. Decoder = vpx
- * defaults + threads, NULL-decode drains (libvpxdec.c shape). */
+ * defaults + threads, NULL-decode drains (libvpxdec.c shape).
+ *
+ * Decoder PTS (TD-14/P0-3b): vpx_image_t carries no timestamp, so the
+ * adapter numbers the frames of each decode() call itself: the k-th
+ * displayed frame of a packet carries pts + k. Superframes (several
+ * displayable subframes) and show_existing_frame (a held picture shown
+ * in this packet's display slot) both fall out of that rule, and it is
+ * the same rule the VA adapter applies from its own subframe parse.
+ * The packet is pre-split with the host superframe parser before it
+ * reaches libvpx - the decoder has one output slot per call and would
+ * silently drop every visible frame but the last of a superframe. */
 #include "../encode/encoder_impl.h"
 #include "../decode/decoder_impl.h"
 
 #include "../common/codec_table.h"
 #include "../common/uc_log.h"
+#include "../parse/vp9_frame.h"
 
 #include <vpx/vpx_encoder.h>
 #include <vpx/vpx_decoder.h>
@@ -26,6 +37,7 @@
 #include <unistd.h>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace ucodec {
 
@@ -202,13 +214,44 @@ public:
                          const FrameCb& cb) override {
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         if (!cb.ram) return UCODEC_OK;
-        return feed_and_drain(data, static_cast<unsigned int>(size), pts, cb);
+        /* Split the packet's superframe ourselves and feed one subframe
+         * per libvpx call: its decoder keeps a single output slot per
+         * decode call, so handing it a superframe with several VISIBLE
+         * frames silently drops all but the last (measured: a
+         * two-visible-frame superframe returns only the second picture;
+         * the vp9_superframe_split_bsf exists in the wrapper world for
+         * exactly this reason). Hidden frames and show_existing frames
+         * feed the same way - hidden ones display nothing and the
+         * show_existing one displays here.
+         *
+         * Display-time PTS (TD-14/P0-3b): the k-th frame the packet
+         * displays carries pts + k. That covers superframes and
+         * show_existing_frame with the rule the VA adapter applies; the
+         * held slot's own pts is NOT used (vp90-2-10 measured: it
+         * yields duplicates and a backwards step, see
+         * src/hw/va/va_dec_vp9.cpp). */
+        std::vector<parse::Vp9Subframe> frames;
+        if (parse::split_vp9_frames(data, size, &frames) == 0) {
+            err_ = "malformed vp9 superframe index";
+            ULOG_DEBUG("vpx-direct: %s", err_.c_str());
+            return UCODEC_ERR_SW_FAILED;
+        }
+        call_pts_ = pts;
+        call_out_ = 0;
+        for (const parse::Vp9Subframe& sf : frames) {
+            const ucodec_status st =
+                feed_and_drain(data + sf.offset,
+                               static_cast<unsigned int>(sf.size), cb);
+            if (st != UCODEC_OK) return st;
+        }
+        return UCODEC_OK;
     }
 
     ucodec_status flush(const FrameCb& cb) override {
         if (!cb.ram) return UCODEC_OK;
-        /* NULL decode = EOS marker: buffered frames drain below. */
-        return feed_and_drain(nullptr, 0, 0, cb);
+        /* NULL decode = EOS marker: buffered frames drain below,
+         * continuing the last packet's display sequence. */
+        return feed_and_drain(nullptr, 0, cb);
     }
 
     ucodec_path path() const override { return UCODEC_PATH_SW; }
@@ -217,7 +260,7 @@ public:
 
 private:
     ucodec_status feed_and_drain(const uint8_t* data, unsigned int size,
-                                 int64_t pts, const FrameCb& cb) {
+                                 const FrameCb& cb) {
         if (vpx_codec_decode(&decoder_, data, size, nullptr, 0) !=
             VPX_CODEC_OK) {
             err_ = std::string("vpx_codec_decode: ") +
@@ -228,7 +271,7 @@ private:
         vpx_codec_iter_t iter = nullptr;
         while (const vpx_image_t* img =
                    vpx_codec_get_frame(&decoder_, &iter)) {
-            deliver(img, pts, cb);
+            deliver(img, call_pts_ + call_out_++, cb);
         }
         return UCODEC_OK;
     }
@@ -264,6 +307,10 @@ private:
     DecConfig cfg_;
     vpx_codec_ctx_t decoder_{};
     std::string err_;
+    /* current packet's display base + frames it has displayed so far
+     * (TD-14/P0-3b: pts + k, see decode()) */
+    int64_t call_pts_ = 0;
+    int call_out_ = 0;
 };
 
 } // namespace

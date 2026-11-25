@@ -415,6 +415,189 @@ TEST(DecoderRam, PtsPassthrough) {
     ucodec_decoder_destroy(d);
 }
 
+/* ---- TD-14/P0-3b/P0-3d: display-time PTS on multi-frame packets ---- */
+
+/* Low-latency session packets: one visible frame per packet, pts = i. */
+std::vector<ucodec_test::Packet> encode_packets(const char* codec, int n) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 800000;
+    c.low_latency = 1;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    if (ucodec_encoder_create(&c, &e) != UCODEC_OK || !e) return {};
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    for (int i = 0; i < n; ++i) {
+        yuv.fill(i);
+        yuv.frame.pts = i;
+        if (ucodec_encoder_encode_ram(e, &yuv.frame, ucodec_test::PacketSink::cb,
+                                      &sink) != UCODEC_OK) {
+            ucodec_encoder_destroy(e);
+            return {};
+        }
+    }
+    if (ucodec_encoder_flush(e, ucodec_test::PacketSink::cb, &sink) !=
+        UCODEC_OK) {
+        ucodec_encoder_destroy(e);
+        return {};
+    }
+    ucodec_encoder_destroy(e);
+    return sink.packets;
+}
+
+/* VP9 superframe framing (superframe_index in the VP9 bitstream: marker
+ * 0b110 | (size_bytes-1)<<3 | (frames-1), the EXACT frame sizes, and the
+ * marker echoed at the index head). Exact sizes verified against 59
+ * libvpx-encoder superframes and 226 conformance files: the stored
+ * sizes always sum to the data area. */
+std::vector<uint8_t> vp9_superframe(const std::vector<uint8_t>& a,
+                                    const std::vector<uint8_t>& b) {
+    const size_t max_sz = std::max(a.size(), b.size());
+    int width = 1;
+    while (width < 4 && (static_cast<size_t>(1) << (8 * width)) <= max_sz)
+        ++width;
+    std::vector<uint8_t> out = a;
+    out.insert(out.end(), b.begin(), b.end());
+    const uint8_t marker =
+        static_cast<uint8_t>(0xc0 | ((width - 1) << 3) | (2 - 1));
+    out.push_back(marker);
+    for (const std::vector<uint8_t>* f : {&a, &b})
+        for (int j = 0; j < width; ++j)
+            out.push_back(static_cast<uint8_t>(f->size() >> (8 * j)));
+    out.push_back(marker);
+    return out;
+}
+
+/* Superframes with several visible frames: every visible frame is
+ * delivered and the k-th one carries pts + k. The libvpx decoder keeps
+ * one output slot per call and silently returns only the last visible
+ * frame of a superframe, so the engine must split the packet itself -
+ * the frame count assertion is the regression gate for that. */
+TEST(DecoderRam, Vp9SuperframeDeliversEveryVisibleFrame) {
+    const auto pkts = encode_packets("vp9", 8);
+    if (pkts.empty()) GTEST_SKIP() << "vp9 SW encoder not in build";
+    ASSERT_GE(pkts.size(), 8u) << "low-latency vp9 emits one packet per frame";
+
+    ucodec_decoder* d = make_dec("vp9");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (int i = 0; i < 4; ++i) {
+        const std::vector<uint8_t> sf =
+            vp9_superframe(pkts[static_cast<size_t>(2 * i)].bytes,
+                           pkts[static_cast<size_t>(2 * i + 1)].bytes);
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, sf.data(),
+                                                   static_cast<int>(sf.size()),
+                                                   1000 * i))
+            << "superframe " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+
+    ASSERT_EQ(8u, fs.frames.size()) << "one output per visible subframe";
+    for (size_t k = 0; k < fs.frames.size(); ++k) {
+        /* pts = packet base + display index inside the packet */
+        EXPECT_EQ(static_cast<int64_t>((k / 2) * 1000 + (k % 2)),
+                  fs.frames[k].pts)
+            << "frame " << k;
+        EXPECT_EQ(320, fs.frames[k].width) << "frame " << k;
+        EXPECT_EQ(240, fs.frames[k].height) << "frame " << k;
+    }
+}
+
+/* show_existing_frame: the held picture is re-displayed in the current
+ * packet's display slot, so it carries the displaying packet's pts (not
+ * the held frame's). The picture itself must be the slot-0 holder
+ * (frame 5). */
+TEST(DecoderRam, Vp9ShowExistingUsesDisplayPts) {
+    const auto pkts = encode_packets("vp9", 6);
+    if (pkts.empty()) GTEST_SKIP() << "vp9 SW encoder not in build";
+    ASSERT_GE(pkts.size(), 6u);
+
+    ucodec_decoder* d = make_dec("vp9");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (int i = 0; i < 6; ++i)
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, pkts[static_cast<size_t>(i)].bytes.data(),
+                                        static_cast<int>(
+                                            pkts[static_cast<size_t>(i)].bytes.size()),
+                                        i));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ASSERT_EQ(6u, fs.frames.size()) << "low-latency packets hide nothing";
+    ASSERT_EQ(5, fs.frames[5].pts) << "one-frame packets keep their pts";
+
+    /* 0x88 = frame_marker + profile 0 + show_existing_frame + slot 0.
+     * Each packet re-displays the slot-0 picture under its own pts. */
+    const uint8_t se = 0x88;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, &se, 1, 500));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, &se, 1, 700));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+
+    ASSERT_EQ(8u, fs.frames.size());
+    EXPECT_EQ(500, fs.frames[6].pts) << "show_existing carries the "
+                                        "displaying packet's pts";
+    EXPECT_EQ(700, fs.frames[7].pts);
+    /* slot 0 holds frame 5 (each inter frame refreshes slot 0) */
+    ASSERT_EQ(fs.frames[5].planes[0].size(), fs.frames[6].planes[0].size());
+    EXPECT_EQ(0, std::memcmp(fs.frames[5].planes[0].data(),
+                             fs.frames[6].planes[0].data(),
+                             fs.frames[5].planes[0].size()))
+        << "show_existing must re-display the held picture";
+    EXPECT_EQ(0, std::memcmp(fs.frames[5].planes[0].data(),
+                             fs.frames[7].planes[0].data(),
+                             fs.frames[5].planes[0].size()));
+}
+
+/* dav1d multi-frame packets (TD-14/P0-3d): two temporal units in one
+ * buffer carry one timestamp, so the engine steps the display ordinal -
+ * first frame the packet pts, each further frame one tick. Frame
+ * threading may delay the outputs to later calls; the timestamp value
+ * is what classifies them. */
+TEST(DecoderRam, Av1MultiFramePacketStepsPts) {
+    const auto pkts = encode_packets("av1", 4);
+    if (pkts.empty()) GTEST_SKIP() << "av1 SW encoder not in build";
+    ASSERT_GE(pkts.size(), 4u);
+
+    ucodec_decoder* d = make_dec("av1");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, pkts[0].bytes.data(),
+                                               static_cast<int>(pkts[0].bytes.size()),
+                                               0));
+    /* dav1d takes one or more OBUs per send: concatenated temporal units
+     * (each with its own temporal delimiter) are the multi-frame shape */
+    std::vector<uint8_t> two = pkts[1].bytes;
+    two.insert(two.end(), pkts[2].bytes.begin(), pkts[2].bytes.end());
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, two.data(),
+                                               static_cast<int>(two.size()),
+                                               100));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, pkts[3].bytes.data(),
+                                               static_cast<int>(pkts[3].bytes.size()),
+                                               103));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+
+    ASSERT_EQ(4u, fs.frames.size());
+    EXPECT_EQ(0, fs.frames[0].pts);
+    EXPECT_EQ(100, fs.frames[1].pts) << "first frame of the packet";
+    EXPECT_EQ(101, fs.frames[2].pts) << "second frame steps one tick";
+    EXPECT_EQ(103, fs.frames[3].pts) << "following packet keeps its pts";
+    for (const auto& f : fs.frames) {
+        EXPECT_EQ(320, f.width);
+        EXPECT_EQ(240, f.height);
+    }
+}
+
 /* Consecutive-error fallback: injection hook simulates a dying hw path.
  * On VAAPI machines (path==VAAPI) the machine must switch to SW; on
  * SW-only machines it must keep reporting errors without wedging. */

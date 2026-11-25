@@ -31,7 +31,6 @@
 | TD-11 | 关键帧请求 / 动态码率 / RC 重配 | 无公共 API；bitrate 只在 create 时给一次 | 加性 API；全引擎（至少 x264/x265/VA/NV/vpx/SVT） |
 | TD-12 | 编码器运行期回退 | 只有创建期回退；运行期 `HW_FAILED` 直接返回 | SW 重建 + 强制 IDR + 丢帧语义文档化 |
 | TD-13 | HDR / 色彩元数据 | 无公共面；编码不写 VUI 色彩信息 | 旁路 setter/query；先 SDR 三要素，再 HDR10 |
-| TD-14 | 解码 PTS 正确性（剩余） | NVDEC B 帧与 OpenH264 已实证正确（P600/580.173.02、OpenH264 2.3.1；B 帧测试在案）；剩余 VP9 show_existing/超帧、dav1d 一包多帧仍按当前包 PTS 标注 | VP9 槽内 PTS 映射；dav1d 多帧包规则；各加 altref/多帧测试 |
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
 | TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 20 个（核心 18 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
 | TD-19 | fuzz / CI | 无 libFuzzer 目标、无 CI 配置 | 解析器 fuzz + 默认/ASan/编译门禁 |

@@ -336,7 +336,11 @@ struct Vp9CorpusShape {
 
 const Vp9CorpusShape kVp9Corpus[] = {
     {"default", "g=16", "320x240", 24},
-    {"altref", "g=30:lag-in-frames=15", "320x240", 40},
+    /* passes=2 is what makes this an alt-ref stream at all: libvpx
+     * emits auto-alt-ref (invisible ARF subframes, two subframes per
+     * superframe) only on the last pass - one-pass lag=15 measured 0
+     * hidden frames (TD-14) */
+    {"altref", "g=30:lag-in-frames=15:passes=2", "320x240", 40},
     {"tiles2", "g=16:tile-columns=2", "512x240", 24},
     {"lossless", "g=16:lossless=1", "320x240", 16},
     {"er", "g=16:error-resilient=1", "320x240", 16},
@@ -421,8 +425,16 @@ TEST(VaDirectCrossvalVp9, DecodePixelExactVsSoftware) {
         const std::vector<uint8_t> stream =
             read_file(vp9_corpus_dir() + "/" + shape.name + ".ivf");
         ASSERT_FALSE(stream.empty()) << shape.name;
-        compare_frames(decode_with("va", "vp9", stream.data(),
-                                   static_cast<unsigned>(stream.size())),
+        const auto direct = decode_with("va", "vp9", stream.data(),
+                                        static_cast<unsigned>(stream.size()));
+        /* the 2-pass altref stream rides [invisible ARF, visible frame]
+         * superframes: one delivery per block, hidden frames never
+         * surface (TD-14/P0-3b) */
+        if (std::strcmp(shape.name, "altref") == 0) {
+            ASSERT_EQ(static_cast<size_t>(shape.frames), direct.size())
+                << "altref: one display per block, hidden ARFs suppressed";
+        }
+        compare_frames(direct,
                        decode_with("vpx-vp9", "vp9", stream.data(),
                                    static_cast<unsigned>(stream.size())),
                        shape.name);
@@ -676,6 +688,48 @@ TEST(VaDirectCrossvalVp9P2, ConformanceProfile2Vector) {
                    decode_with("vpx-vp9", "vp9", stream.data(),
                                static_cast<unsigned>(stream.size())),
                    "vp92-2-20-10bit-yuv420");
+}
+
+/* TD-14/P0-3b: the libvpx conformance shapes with hidden frames and
+ * show_existing_frame re-displays. Each block displays exactly one
+ * frame, so the display sequence is the block order 0..n-1; both
+ * engines must agree on pixels too (the show_existing frame shows the
+ * held slot's picture, which is where a wrong slot mapping would show
+ * up). The audit's "reuse the held slot's pts" rule measures
+ * 0 1 1 3 3 3 6 6 7 9 10 9 10 on vp90-2-10 - the tail walks
+ * backwards, hence the display-time rule in the engines. */
+TEST(VaDirectCrossvalVp9, ShowExistingConformancePts) {
+    const char* dir = ::getenv("UCODEC_VP9_CONFORMANCE_DIR");
+    if (!dir || !*dir) GTEST_SKIP() << "conformance vectors not staged";
+    if (!va_vp9_available())
+        UC_SKIP_NO_HW("va", "no VAAPI vp9 decode on this machine");
+    struct Vector {
+        const char* name;
+        size_t frames;
+    };
+    static const Vector kVecs[] = {
+        {"vp90-2-10-show-existing-frame.ivf", 13},
+        {"vp90-2-10-show-existing-frame2.ivf", 16},
+        {"vp90-2-16-intra-only.ivf", 7},
+    };
+    for (const Vector& v : kVecs) {
+        const std::string path = std::string(dir) + "/" + v.name;
+        const std::vector<uint8_t> stream = read_file(path);
+        if (stream.empty()) {
+            fprintf(stderr, "[vp9] vector not staged: %s\n", path.c_str());
+            continue;
+        }
+        const auto direct = decode_with("va", "vp9", stream.data(),
+                                        static_cast<unsigned>(stream.size()));
+        const auto sw = decode_with("vpx-vp9", "vp9", stream.data(),
+                                    static_cast<unsigned>(stream.size()));
+        ASSERT_EQ(v.frames, direct.size()) << v.name << " direct frames";
+        ASSERT_EQ(v.frames, sw.size()) << v.name << " sw frames";
+        for (size_t k = 0; k < direct.size(); ++k)
+            EXPECT_EQ(static_cast<int64_t>(k), direct[k].pts)
+                << v.name << " display pts at frame " << k;
+        compare_frames(direct, sw, v.name);
+    }
 }
 
 TEST(VaDirectCrossvalHevc, DecodePixelExactVsSoftware) {

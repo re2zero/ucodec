@@ -142,8 +142,9 @@ does not pre-announce a 1.x package name.
   (TECH-DEBT TD-01/02/03).
 - NVDEC has no DMA-BUF export; mid-stream resolution changes are not
   supported on NVDEC.
-- PTS caveats on NVDEC B-frames, VP9 show_existing/superframes, OpenH264
-  B-frames, and dav1d multi-frame packets.
+- Decoder PTS follows the display position; the multi-frame packet rules
+  (VP9 superframes/show_existing, dav1d multi-TU, B-frame reorder) are
+  pinned by tests — see API.md "PTS semantics".
 - Encoder has no runtime auto-fallback; no keyframe-request or dynamic
   bitrate/RC API; no HDR/color metadata surface.
 - Default build links GPL x264/x265; GPL-free build switch not landed.

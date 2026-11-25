@@ -198,6 +198,12 @@ static void ModernSwRoundTrip(const char* codec, int frames) {
         EXPECT_EQ(320, fs.frames[0].width) << codec;
         EXPECT_EQ(240, fs.frames[0].height) << codec;
     }
+    /* TD-14: a one-frame-per-packet stream keeps the caller's pts on
+     * every delivered frame (the multi-frame rules extend this
+     * contract, they do not replace it) */
+    for (size_t k = 0; k < fs.frames.size(); ++k)
+        EXPECT_EQ(sink.packets[k].pts, fs.frames[k].pts)
+            << codec << " frame " << k;
     ucodec_decoder_destroy(d);
     ucodec_encoder_destroy(e);
 }

@@ -129,8 +129,8 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 - 无 10-bit 编码；H.264 10-bit、12-bit、4:2:2/4:4:4、场编码不在当前契约。
 - VA-API VP9/AV1 编码与 VA-API AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
-- PTS 在 NVDEC B 帧、VP9 show_existing/超帧、OpenH264 B 帧、dav1d 多帧包
-  路径有已知偏差。
+- 解码 PTS 按显示位交付；多帧包规则（VP9 超帧/show_existing、dav1d 多 TU、
+  B 帧重排）均有测试钉死，语义见 API.md「PTS 语义」。
 - 编码器无运行期自动回退；无关键帧请求、动态码率/RC API；无 HDR/色彩
   元数据面。
 - 默认构建直链 GPL x264/x265；GPL-free 构建开关尚未落地。

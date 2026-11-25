@@ -10,7 +10,17 @@
  * all_layers 0 (the wrapper's option default) - so decode output is the
  * same dav1d output. 8/10-bit I420: 8-bit maps to YUV420P, 10-bit to
  * the YUV420P10 public face (dav1d's 16-bit samples are low-bit
- * aligned). */
+ * aligned).
+ *
+ * PTS (TD-14/P0-3d): dav1d carries the input packet's timestamp on
+ * every picture, so one-frame packets (the container norm) deliver the
+ * caller's PTS verbatim even when frame threading delays the output.
+ * A packet holding several frames (concatenated temporal units - the
+ * dav1d API accepts "one or multiple AV1 OBUs") stamps them all with
+ * the same timestamp; the engine then applies the documented rule
+ * "first frame keeps the packet PTS, each further frame steps one
+ * tick" (display_pts below). EAGAIN from dav1d_send_data never drops
+ * or leaks the packet: feed() follows dav1d.h's send/get retry loop. */
 #include "../decode/decoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -21,6 +31,8 @@
 #include <cstring>
 #include <new>
 #include <vector>
+
+#include <unistd.h>
 
 namespace ucodec {
 
@@ -71,17 +83,7 @@ public:
             return UCODEC_ERR_SW_FAILED;
         }
         d.m.timestamp = pts;
-
-        const int sent = dav1d_send_data(ctx_, &d);
-        /* send_data consumes the reference on success; on EAGAIN the
-         * data stays queued inside dav1d - both fine. */
-        if (sent < 0 && sent != DAV1D_ERR(EAGAIN)) {
-            dav1d_data_unref(&d);
-            err_ = "dav1d_send_data failed";
-            ULOG_DEBUG("dav1d-direct: %s", err_.c_str());
-            return UCODEC_ERR_SW_FAILED;
-        }
-        return drain(cb);
+        return feed(&d, cb);
     }
 
     ucodec_status flush(const FrameCb& cb) override {
@@ -101,6 +103,54 @@ private:
         delete[] static_cast<uint8_t*>(cookie);
     }
 
+    /* dav1d.h's documented loop (TD-14/P0-3d): send, and while the
+     * packet still has bytes, drain one picture and retry the send.
+     * EAGAIN from dav1d_send_data means the reference was NOT consumed
+     * (dav1d.h: "The reference remains owned by the caller") - the
+     * pre-fix shape unref'd nothing and never retried, losing the
+     * packet and leaking the copy. `d->sz` is the "not consumed" marker
+     * (dav1d zeroes it on success, and may keep a parsed prefix on
+     * EAGAIN, so the retry continues where it stopped). */
+    ucodec_status feed(Dav1dData* d, const FrameCb& cb) {
+        int stalls = 0;
+        while (d->sz > 0) {
+            const int sent = dav1d_send_data(ctx_, d);
+            if (sent == 0) break; /* consumed: dav1d owns the reference */
+            if (sent != DAV1D_ERR(EAGAIN)) {
+                dav1d_data_unref(d);
+                err_ = "dav1d_send_data failed";
+                ULOG_DEBUG("dav1d-direct: %s", err_.c_str());
+                return UCODEC_ERR_SW_FAILED;
+            }
+            /* queue full: one output picture has to come out first */
+            Dav1dPicture pic{};
+            const int got = dav1d_get_picture(ctx_, &pic);
+            if (got == 0) {
+                deliver(pic, cb);
+                dav1d_picture_unref(&pic);
+                stalls = 0;
+                continue;
+            }
+            if (got != DAV1D_ERR(EAGAIN)) {
+                dav1d_data_unref(d);
+                err_ = "dav1d_get_picture failed";
+                ULOG_DEBUG("dav1d-direct: %s", err_.c_str());
+                return UCODEC_ERR_SW_FAILED;
+            }
+            /* send wants a picture drained and get has none: the frame
+             * threads are still finishing one. Bounded wait, then an
+             * honest failure - never a silent drop. */
+            if (++stalls > kStallLimit) {
+                dav1d_data_unref(d);
+                err_ = "dav1d queue stalled (send EAGAIN, no picture)";
+                ULOG_WARN("dav1d-direct: %s", err_.c_str());
+                return UCODEC_ERR_SW_FAILED;
+            }
+            ::usleep(1000);
+        }
+        return drain(cb);
+    }
+
     ucodec_status drain(const FrameCb& cb) {
         while (true) {
             Dav1dPicture pic{};
@@ -118,7 +168,28 @@ private:
         }
     }
 
+    /* Multi-frame packets (TD-14/P0-3d rule): dav1d stamps every
+     * picture in one buffer with that buffer's single input timestamp,
+     * so the k-th frame sharing a timestamp gets base + k - "first
+     * frame keeps the packet PTS, the rest step one frame tick" (the
+     * caller's pts unit is one frame tick, API.md). One-frame packets,
+     * the container norm, keep the caller's PTS verbatim; the
+     * classification uses the timestamp VALUE, not the delivery call,
+     * so frame-threading delay cannot shift it. INT64_MIN is dav1d's
+     * "no timestamp" and keeps its historical 0 face. */
+    int64_t display_pts(int64_t ts) {
+        if (ts == INT64_MIN) ts = 0;
+        if (have_ts_ && ts == last_ts_) return last_ts_ + (++dup_);
+        have_ts_ = true;
+        last_ts_ = ts;
+        dup_ = 0;
+        return ts;
+    }
+
     void deliver(const Dav1dPicture& pic, const FrameCb& cb) {
+        /* consume the display slot even when the shape gate drops the
+         * frame: the packet's remaining frames keep their ordinals */
+        const int64_t pts = display_pts(pic.m.timestamp);
         if (pic.p.layout != DAV1D_PIXEL_LAYOUT_I420 ||
             (pic.p.bpc != 8 && pic.p.bpc != 10)) {
             err_ = "dav1d direct: 8/10-bit I420 output only (honest refusal)";
@@ -136,17 +207,23 @@ private:
             pic.p.bpc == 10 ? UCODEC_FMT_YUV420P10 : UCODEC_FMT_YUV420P;
         out.width = pic.p.w;
         out.height = pic.p.h;
-        out.pts = pic.m.timestamp == INT64_MIN
-                      ? 0
-                      : pic.m.timestamp;
+        out.pts = pts;
         cb.ram(&out, cb.user);
     }
+
+    /* send-EAGAIN / get-EAGAIN bound: a full queue with no picture to
+     * drain is a broken state, not something to spin on */
+    static constexpr int kStallLimit = 1000;
 
     DecConfig cfg_;
     const CodecDesc* desc_ = nullptr;
     Dav1dSettings settings_{};
     Dav1dContext* ctx_ = nullptr;
     std::string err_;
+    /* display-ordinal state for multi-frame packets (display_pts) */
+    bool have_ts_ = false;
+    int64_t last_ts_ = 0;
+    int64_t dup_ = 0;
 };
 
 } // namespace
