@@ -81,6 +81,11 @@ endforeach()
 # Packet-format tests read the src/ parse headers directly.
 target_include_directories(uc-test-pkts PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# api_boundary pins the internal IEncoderImpl::request_keyframe() default
+# (P1-1): no shipped engine leaves it un-overridden, so the "no knob =>
+# UNSUPPORTED" contract is only observable through the interface itself.
+target_include_directories(uc-test-api PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 # decoder_ram generates its HEVC corpus through the x265 API directly
 # (reorder-tail EOF counts, 10-bit 4:2:0, unsupported-shape refusal).
 target_link_libraries(uc-test-decoder-ram PRIVATE ${UCODEC_TEST_CORPUS_LIBS})

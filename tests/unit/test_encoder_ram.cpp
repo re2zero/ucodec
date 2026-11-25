@@ -266,20 +266,28 @@ TEST(EncoderRam, Av1InputRetentionBounded) {
 
 TEST(EncoderRam, LowLatencyDeliversImmediately) {
     /* zerolatency tune: every frame must produce its packet in the same
-     * encode call (no B-frame reordering delay). */
-    ucodec_encoder* e = make_enc("h264", 320, 240, 800000, /*low_latency=*/1);
-    ASSERT_NE(nullptr, e);
-    ucodec_test::YuvFrame yuv;
-    yuv.alloc(320, 240);
-    ucodec_test::PacketSink sink;
-    for (int i = 0; i < 10; ++i) {
-        sink.clear();
-        yuv.fill(i);
-        ASSERT_EQ(UCODEC_OK,
-                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb, &sink));
-        EXPECT_GE(sink.packets.size(), 1u) << "frame " << i;
+     * encode call (no B-frame reordering delay). h264/x265 zerolatency
+     * and libvpx realtime with lag 0 all have this shape; SVT-AV1 keeps
+     * its PPCS pipeline (preset 10 measured 2 frames of latency), so the
+     * av1 row is covered by the round-trip tests instead. */
+    for (const char* codec : {"h264", "hevc", "vp9"}) {
+        ucodec_encoder* e = make_enc(codec, 320, 240, 800000,
+                                     /*low_latency=*/1);
+        ASSERT_NE(nullptr, e) << codec;
+        ucodec_test::YuvFrame yuv;
+        yuv.alloc(320, 240);
+        ucodec_test::PacketSink sink;
+        for (int i = 0; i < 10; ++i) {
+            sink.clear();
+            yuv.fill(i);
+            ASSERT_EQ(UCODEC_OK,
+                      ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                                &sink))
+                << codec;
+            EXPECT_GE(sink.packets.size(), 1u) << codec << " frame " << i;
+        }
+        ucodec_encoder_destroy(e);
     }
-    ucodec_encoder_destroy(e);
 }
 
 TEST(EncoderRam, BFrameRecordingSemantics) {
@@ -348,6 +356,255 @@ TEST(EncoderRam, BFrameRecordingSemantics) {
     for (int64_t i = 0; i < n; ++i)
         ASSERT_EQ(i, dec_pts[static_cast<size_t>(i)]);
     ucodec_decoder_destroy(d);
+    ucodec_encoder_destroy(e);
+}
+
+/* ---------------- P1-1: keyframe request ---------------- */
+
+/* Decode a complete SW packet stream back through the same codec's
+ * software decoder (the engines' own round-trip reference). */
+static std::vector<ucodec_test::FrameSink::Frame> decode_sw_stream(
+    const char* codec, const std::vector<ucodec_test::Packet>& packets) {
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ucodec_test::FrameSink fs;
+    if (ucodec_decoder_create(&dc, &d) != UCODEC_OK) return fs.frames;
+    ucodec_decoder_set_ram_cb(d, ucodec_test::FrameSink::cb, &fs);
+    for (const auto& p : packets)
+        ucodec_decoder_decode(d, p.bytes.data(),
+                              static_cast<int>(p.bytes.size()), p.pts);
+    ucodec_decoder_flush(d);
+    ucodec_decoder_destroy(d);
+    return fs.frames;
+}
+
+/* P1-1 scenario: `warmup` frames (GOP is 60 at 30 fps, so no periodic
+ * IDR yet), then `requests` queued IDRs, then `after` frames + flush. */
+static std::vector<ucodec_test::Packet> keyframe_run(
+    ucodec_encoder* e, ucodec_test::YuvFrame* yuv, int warmup, int requests,
+    int after) {
+    ucodec_test::PacketSink sink;
+    for (int i = 0; i < warmup; ++i) {
+        yuv->fill(i);
+        EXPECT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 e, &yuv->frame, PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    for (int r = 0; r < requests; ++r)
+        EXPECT_EQ(UCODEC_OK, ucodec_encoder_request_keyframe(e));
+    for (int i = warmup; i < warmup + after; ++i) {
+        yuv->fill(i);
+        EXPECT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 e, &yuv->frame, PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    return sink.packets;
+}
+
+/* P1-1 low-latency case, all SW engines. Delivery timing differs by
+ * engine: x264/x265 emit the forced IDR in the same call, libvpx keeps
+ * g_lag_in_frames (default 25) worth of packets, and SVT-AV1 restarts
+ * its session (1.7 refuses in-session force_key_frames), so its
+ * buffered packets surface first. The contract asserted here is the
+ * submission-order one: exactly the requested pictures are key, no
+ * earlier/later key leaks in, dts stays strictly monotonic, the
+ * low-latency dts == pts identity holds, and the stream still decodes
+ * through its own decoder. */
+static void keyframe_request_sw(const char* codec) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 800000;
+    c.low_latency = 1;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    const ucodec_status st = ucodec_encoder_create(&c, &e);
+    if (st != UCODEC_OK) {
+        ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+        ASSERT_EQ(nullptr, e);
+        GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+    }
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e)) << codec;
+
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    constexpr int kWarmup = 5;
+    constexpr int kAfter = 5;
+    auto packets = keyframe_run(e, &yuv, kWarmup, /*requests=*/1, kAfter);
+    ucodec_encoder_destroy(e);
+
+    /* Exactly one post-warmup key packet, at the requested frame. */
+    int keys = 0;
+    for (const auto& p : packets) {
+        if (p.pts < kWarmup) continue;
+        keys += p.key;
+        if (p.key) {
+            EXPECT_EQ(kWarmup, p.pts) << codec;
+        }
+    }
+    EXPECT_EQ(1, keys) << codec;
+    EXPECT_EQ(static_cast<size_t>(kWarmup + kAfter), packets.size())
+        << codec;
+
+    /* dts strictly monotonic; low latency keeps dts == pts. */
+    for (size_t i = 1; i < packets.size(); ++i)
+        EXPECT_LT(packets[i - 1].dts, packets[i].dts) << codec;
+    for (const auto& p : packets) EXPECT_EQ(p.pts, p.dts) << codec;
+
+    /* The mid-stream IDR keeps the stream decodable, all frames. */
+    const auto frames = decode_sw_stream(codec, packets);
+    ASSERT_EQ(static_cast<size_t>(kWarmup + kAfter), frames.size())
+        << codec;
+    for (size_t i = 0; i < frames.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), frames[i].pts) << codec;
+}
+
+/* Two queued requests = the next two submitted pictures are IDRs. */
+static void keyframe_request_sw_two(const char* codec) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 800000;
+    c.low_latency = 1;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    const ucodec_status st = ucodec_encoder_create(&c, &e);
+    if (st != UCODEC_OK) {
+        ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+        ASSERT_EQ(nullptr, e);
+        GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+    }
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    constexpr int kWarmup = 5;
+    constexpr int kAfter = 5;
+    auto packets = keyframe_run(e, &yuv, kWarmup, /*requests=*/2, kAfter);
+    ucodec_encoder_destroy(e);
+
+    std::vector<int64_t> key_pts;
+    for (const auto& p : packets)
+        if (p.key && p.pts >= kWarmup) key_pts.push_back(p.pts);
+    ASSERT_EQ(2u, key_pts.size()) << codec;
+    EXPECT_EQ(kWarmup, key_pts[0]) << codec;
+    EXPECT_EQ(kWarmup + 1, key_pts[1]) << codec;
+    for (size_t i = 1; i < packets.size(); ++i)
+        EXPECT_LT(packets[i - 1].dts, packets[i].dts) << codec;
+    EXPECT_EQ(static_cast<size_t>(kWarmup + kAfter),
+              decode_sw_stream(codec, packets).size())
+        << codec;
+}
+
+/* Recording sessions (B-frames) keep the forced-IDR promise too: the
+ * requested picture's own packet is the IDR; earlier reorder-window
+ * packets are still delivered first, and dts stays monotonic. */
+static void keyframe_request_recording(const char* codec) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 2000000;
+    c.low_latency = 0;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    const ucodec_status st = ucodec_encoder_create(&c, &e);
+    if (st != UCODEC_OK) {
+        ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+        ASSERT_EQ(nullptr, e);
+        GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+    }
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    constexpr int kWarmup = 10;
+    constexpr int kAfter = 10;
+    auto packets = keyframe_run(e, &yuv, kWarmup, /*requests=*/1, kAfter);
+    ucodec_encoder_destroy(e);
+
+    std::vector<int64_t> key_pts;
+    for (const auto& p : packets)
+        if (p.key) key_pts.push_back(p.pts);
+    ASSERT_EQ(2u, key_pts.size()) << codec; /* frame 0 + the request */
+    EXPECT_EQ(0, key_pts[0]) << codec;
+    EXPECT_EQ(kWarmup, key_pts[1]) << codec;
+
+    /* decode order: dts strictly increasing, pts a permutation of 0..N-1 */
+    for (size_t i = 1; i < packets.size(); ++i)
+        EXPECT_LT(packets[i - 1].dts, packets[i].dts) << codec;
+    std::vector<int64_t> pts;
+    for (const auto& p : packets) pts.push_back(p.pts);
+    std::sort(pts.begin(), pts.end());
+    for (int64_t i = 0; i < kWarmup + kAfter; ++i)
+        ASSERT_EQ(i, pts[static_cast<size_t>(i)]) << codec;
+
+    const auto frames = decode_sw_stream(codec, packets);
+    ASSERT_EQ(static_cast<size_t>(kWarmup + kAfter), frames.size())
+        << codec;
+    std::vector<int64_t> dec_pts;
+    for (const auto& f : frames) dec_pts.push_back(f.pts);
+    std::sort(dec_pts.begin(), dec_pts.end());
+    for (int64_t i = 0; i < kWarmup + kAfter; ++i)
+        ASSERT_EQ(i, dec_pts[static_cast<size_t>(i)]) << codec;
+}
+
+TEST(EncoderRam, KeyframeRequestH264) { keyframe_request_sw("h264"); }
+TEST(EncoderRam, KeyframeRequestHevc) { keyframe_request_sw("hevc"); }
+TEST(EncoderRam, KeyframeRequestVp9) { keyframe_request_sw("vp9"); }
+TEST(EncoderRam, KeyframeRequestAv1) { keyframe_request_sw("av1"); }
+TEST(EncoderRam, KeyframeRequestQueuedH264) {
+    keyframe_request_sw_two("h264");
+}
+TEST(EncoderRam, KeyframeRequestQueuedVp9) {
+    keyframe_request_sw_two("vp9");
+}
+TEST(EncoderRam, KeyframeRequestQueuedAv1) {
+    keyframe_request_sw_two("av1");
+}
+TEST(EncoderRam, KeyframeRequestRecordingH264) {
+    keyframe_request_recording("h264");
+}
+TEST(EncoderRam, KeyframeRequestRecordingHevc) {
+    keyframe_request_recording("hevc");
+}
+
+TEST(EncoderRam, KeyframeRequestSurvivesEmptyFlush) {
+    /* A request queued on a session that has not submitted a frame is
+     * not consumed by flush; the first picture is an IDR anyway and the
+     * request is consumed by it (no extra IDR on frame 1). */
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000, 1);
+    ASSERT_NE(nullptr, e);
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_request_keyframe(e));
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    EXPECT_TRUE(sink.packets.empty());
+    for (int i = 0; i < 3; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    int key_pts_after_zero = 0;
+    for (const auto& p : sink.packets) {
+        if (p.pts == 0) {
+            EXPECT_EQ(1, p.key);
+        }
+        if (p.pts > 0) key_pts_after_zero += p.key;
+    }
+    EXPECT_EQ(0, key_pts_after_zero);
     ucodec_encoder_destroy(e);
 }
 

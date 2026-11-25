@@ -43,6 +43,14 @@ public:
         return UCODEC_ERR_UNSUPPORTED;
     }
     virtual ucodec_status flush(PacketCb cb, void* user) = 0;
+    /* Queue one forced IDR (P1-1): the next accepted submission encodes
+     * its picture as an IDR, and the request stays queued when the
+     * submission is refused. Implementations count requests (two calls
+     * => two IDRs). The default is the honest "no knob on this engine"
+     * answer - never a silent no-op. */
+    virtual ucodec_status request_keyframe() {
+        return UCODEC_ERR_UNSUPPORTED;
+    }
     /* Does this implementation accept UCODEC_FMT_* as RAM input? */
     virtual bool accepts_format(int ucodec_fmt) const = 0;
     virtual ucodec_path path() const = 0;

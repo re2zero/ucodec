@@ -39,65 +39,10 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "svt-av1 engine serves av1 only");
         }
-        EbSvtAv1EncConfiguration config{};
-        if (svt_av1_enc_init_handle(&enc_, nullptr, &config) != EB_ErrorNone ||
-            !enc_) {
-            return fail(reason, UCODEC_ERR_SW_FAILED,
-                        "svt_av1_enc_init_handle failed");
-        }
-        config.enc_mode = static_cast<int8_t>(preset());
-        config.source_width = static_cast<uint32_t>(cfg_.width);
-        config.source_height = static_cast<uint32_t>(cfg_.height);
-        config.frame_rate_numerator = static_cast<uint32_t>(cfg_.fps);
-        config.frame_rate_denominator = 1;
-        config.encoder_bit_depth = 8;
-        config.encoder_color_format = EB_YUV420;
-        config.rate_control_mode = cfg_.low_latency
-                                       ? SVT_AV1_RC_MODE_CBR
-                                       : SVT_AV1_RC_MODE_VBR;
-        config.target_bit_rate =
-            static_cast<uint32_t>(cfg_.bitrate > 0 ? cfg_.bitrate : 2000000);
-        config.intra_period_length =
-            cfg_.fps > 0 ? cfg_.fps * (cfg_.low_latency ? 2 : 10) : 250;
-        config.pred_structure = cfg_.low_latency
-                                    ? SVT_AV1_PRED_LOW_DELAY_P
-                                    : SVT_AV1_PRED_RANDOM_ACCESS;
-        config.hierarchical_levels = cfg_.low_latency ? 0 : 5;
-        if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
-            config.logical_processors =
-                static_cast<uint32_t>(std::max(0, std::atoi(t)));
-        config.channel_id = 0;
-        config.active_channel_count = 1;
-        if (svt_av1_enc_set_parameter(enc_, &config) != EB_ErrorNone) {
-            /* LOW_DELAY_P is marked inactive in newer headers; the B
-             * low-delay structure with flat hierarchy is the supported
-             * no-reorder shape. Retry once before failing. */
-            if (cfg_.low_latency) {
-                config.pred_structure = SVT_AV1_PRED_LOW_DELAY_B;
-                config.hierarchical_levels = 0;
-                if (svt_av1_enc_set_parameter(enc_, &config) !=
-                    EB_ErrorNone) {
-                    return fail(reason, UCODEC_ERR_SW_FAILED,
-                                "svt_av1_enc_set_parameter failed");
-                }
-            } else {
-                return fail(reason, UCODEC_ERR_SW_FAILED,
-                            "svt_av1_enc_set_parameter failed");
-            }
-        }
-        if (svt_av1_enc_init(enc_) != EB_ErrorNone) {
-            return fail(reason, UCODEC_ERR_SW_FAILED,
-                        "svt_av1_enc_init failed");
-        }
-        return UCODEC_OK;
+        return open_session(reason);
     }
 
-    ~SvtAv1Encoder() override {
-        if (enc_) {
-            svt_av1_enc_deinit(enc_);
-            svt_av1_enc_deinit_handle(enc_);
-        }
-    }
+    ~SvtAv1Encoder() override { close_session(); }
 
     bool accepts_format(int fmt) const override {
         return fmt == UCODEC_FMT_YUV420P;
@@ -118,6 +63,29 @@ public:
         if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
             return fail(nullptr, UCODEC_ERR_INVALID_ARG,
                         "svt-av1 needs even dimensions");
+
+        /* P1-1: SVT-AV1 1.7 has no working in-session force point.
+         * config.force_key_frames is refused outside RA+CRF/CQP
+         * ("Force key frame is only supported with RA CRF/CQP mode"),
+         * and a picture-level EB_AV1_KEY_PICTURE without it is ignored
+         * (measured: the packet for the requested pts came back
+         * non-key). A fresh session always starts on a key picture, so
+         * restart at this frame: drain the current session first (its
+         * buffered packets are delivered in decode order through the
+         * caller's callback), then open a new one and submit this frame
+         * as its first picture. */
+        if (pending_keyframes_ != 0) {
+            const ucodec_status fst = flush_session(cb, user);
+            if (fst != UCODEC_OK) return fst;
+            close_session();
+            std::string restart_reason;
+            if (open_session(&restart_reason) != UCODEC_OK) {
+                return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                            "svt-av1 session restart failed: " +
+                                restart_reason);
+            }
+            --pending_keyframes_;
+        }
 
         auto pending = std::make_unique<Pending>();
         const size_t y_size = static_cast<size_t>(w) * h;
@@ -172,6 +140,102 @@ public:
     }
 
     ucodec_status flush(PacketCb cb, void* user) override {
+        return flush_session(cb, user);
+    }
+
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "svt-av1"; }
+    const std::string& last_error() const override { return err_; }
+
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
+
+private:
+    struct Pending {
+        std::vector<uint8_t> buffer;
+        EbSvtIOFormat input{};
+        EbBufferHeaderType header{};
+    };
+
+    int preset() {
+        const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
+                                                : desc_->sw_rec_opts;
+        for (; o && *o; o += 2) {
+            if (std::strcmp(o[0], "preset") == 0)
+                return std::atoi(o[1]);
+        }
+        return cfg_.low_latency ? 10 : 6;
+    }
+
+    /* One SVT session = one open encoder. P1-1 restarts it in place (a
+     * fresh session begins on a key picture), so open/close are
+     * separable from the engine's lifetime. */
+    ucodec_status open_session(std::string* reason) {
+        EbSvtAv1EncConfiguration config{};
+        if (svt_av1_enc_init_handle(&enc_, nullptr, &config) != EB_ErrorNone ||
+            !enc_) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        "svt_av1_enc_init_handle failed");
+        }
+        config.enc_mode = static_cast<int8_t>(preset());
+        config.source_width = static_cast<uint32_t>(cfg_.width);
+        config.source_height = static_cast<uint32_t>(cfg_.height);
+        config.frame_rate_numerator = static_cast<uint32_t>(cfg_.fps);
+        config.frame_rate_denominator = 1;
+        config.encoder_bit_depth = 8;
+        config.encoder_color_format = EB_YUV420;
+        config.rate_control_mode = cfg_.low_latency
+                                       ? SVT_AV1_RC_MODE_CBR
+                                       : SVT_AV1_RC_MODE_VBR;
+        config.target_bit_rate =
+            static_cast<uint32_t>(cfg_.bitrate > 0 ? cfg_.bitrate : 2000000);
+        config.intra_period_length =
+            cfg_.fps > 0 ? cfg_.fps * (cfg_.low_latency ? 2 : 10) : 250;
+        config.pred_structure = cfg_.low_latency
+                                    ? SVT_AV1_PRED_LOW_DELAY_P
+                                    : SVT_AV1_PRED_RANDOM_ACCESS;
+        config.hierarchical_levels = cfg_.low_latency ? 0 : 5;
+        if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
+            config.logical_processors =
+                static_cast<uint32_t>(std::max(0, std::atoi(t)));
+        config.channel_id = 0;
+        config.active_channel_count = 1;
+        if (svt_av1_enc_set_parameter(enc_, &config) != EB_ErrorNone) {
+            /* LOW_DELAY_P is marked inactive in newer headers; the B
+             * low-delay structure with flat hierarchy is the supported
+             * no-reorder shape. Retry once before failing. */
+            if (cfg_.low_latency) {
+                config.pred_structure = SVT_AV1_PRED_LOW_DELAY_B;
+                config.hierarchical_levels = 0;
+                if (svt_av1_enc_set_parameter(enc_, &config) !=
+                    EB_ErrorNone) {
+                    return fail(reason, UCODEC_ERR_SW_FAILED,
+                                "svt_av1_enc_set_parameter failed");
+                }
+            } else {
+                return fail(reason, UCODEC_ERR_SW_FAILED,
+                            "svt_av1_enc_set_parameter failed");
+            }
+        }
+        if (svt_av1_enc_init(enc_) != EB_ErrorNone) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        "svt_av1_enc_init failed");
+        }
+        submitted_frames_ = false;
+        return UCODEC_OK;
+    }
+
+    void close_session() {
+        if (!enc_) return;
+        svt_av1_enc_deinit(enc_);
+        svt_av1_enc_deinit_handle(enc_);
+        enc_ = nullptr;
+        submitted_frames_ = false;
+    }
+
+    ucodec_status flush_session(PacketCb cb, void* user) {
         if (!enc_) return UCODEC_OK;
         /* A session that never accepted a picture has nothing to drain.
          * SVT-AV1 1.7's EOS path never becomes ready in this shape: the
@@ -191,27 +255,6 @@ public:
             return fail(nullptr, UCODEC_ERR_SW_FAILED,
                         "svt_av1_enc_send_picture(EOS) failed");
         return drain(cb, user, true);
-    }
-
-    ucodec_path path() const override { return UCODEC_PATH_SW; }
-    const char* engine_id() const override { return "svt-av1"; }
-    const std::string& last_error() const override { return err_; }
-
-private:
-    struct Pending {
-        std::vector<uint8_t> buffer;
-        EbSvtIOFormat input{};
-        EbBufferHeaderType header{};
-    };
-
-    int preset() {
-        const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
-                                                : desc_->sw_rec_opts;
-        for (; o && *o; o += 2) {
-            if (std::strcmp(o[0], "preset") == 0)
-                return std::atoi(o[1]);
-        }
-        return cfg_.low_latency ? 10 : 6;
     }
 
     ucodec_status drain(PacketCb cb, void* user, bool send_done) {
@@ -246,6 +289,7 @@ private:
     const CodecDesc* desc_ = nullptr;
     EbComponentType* enc_ = nullptr;
     bool submitted_frames_ = false; /* flush fast-path: nothing to drain */
+    uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::string err_;
 };
 

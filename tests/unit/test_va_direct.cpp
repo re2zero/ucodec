@@ -14,8 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
+#include <set>
 #include <string>
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 using namespace ucodec_test;
@@ -188,6 +190,7 @@ const std::string& corpus_dir() {
             return std::string();
         }
         const std::string d = tmp;
+        ucodec_corpus::register_temp_dir(d);
         for (const CorpusShape& shape : kCorpus) {
             int w = 0, h = 0;
             if (!ucodec_corpus::parse_size(shape.size, &w, &h))
@@ -255,6 +258,7 @@ const std::string& hevc_corpus_dir() {
             return std::string();
         }
         const std::string d = tmp;
+        ucodec_corpus::register_temp_dir(d);
         for (const HevcCorpusShape& shape : kHevcCorpus) {
             int w = 0, h = 0;
             if (!ucodec_corpus::parse_size(shape.size, &w, &h))
@@ -299,6 +303,7 @@ const std::string& hevc10_corpus_dir() {
         char tmp[] = "/tmp/uc-e5d-crossval-XXXXXX";
         if (!::mkdtemp(tmp)) return std::string();
         const std::string d = tmp;
+        ucodec_corpus::register_temp_dir(d);
         for (const HevcCorpusShape& shape : kHevc10Corpus) {
             int w = 0, h = 0;
             if (!ucodec_corpus::parse_size(shape.size, &w, &h))
@@ -355,6 +360,7 @@ const std::string& vp9_corpus_dir() {
             return std::string();
         }
         const std::string d = tmp;
+        ucodec_corpus::register_temp_dir(d);
         for (const Vp9CorpusShape& shape : kVp9Corpus) {
             int w = 0, h = 0;
             if (!ucodec_corpus::parse_size(shape.size, &w, &h))
@@ -385,6 +391,7 @@ const std::string& vp9_p2_corpus_dir() {
         char tmp[] = "/tmp/uc-e5d-vp9-crossval-XXXXXX";
         if (!::mkdtemp(tmp)) return std::string();
         const std::string d = tmp;
+        ucodec_corpus::register_temp_dir(d);
         for (const Vp9CorpusShape& shape : kVp9P2Corpus) {
             int w = 0, h = 0;
             if (!ucodec_corpus::parse_size(shape.size, &w, &h))
@@ -1310,4 +1317,128 @@ TEST(VaDirectCrossval, DmabufOutputLeg) {
     EXPECT_EQ(sink.last_planes, 2); /* NV12 flatten */
     EXPECT_EQ(sink.last_w, 320);
     EXPECT_EQ(sink.last_h, 240);
+}
+
+/* ---------------- P1-1: keyframe request on the va encoder ----------------
+ *
+ * The direct VA encoders rewrite the slice header/POC/DPB for the forced
+ * IDR (h264: nal 5, frame_num 0, POC reset, idr_pic_id++; hevc: nal 19,
+ * POC 0, empty RPS). The stream must decode back through the va VLD leg
+ * (SW fallback denied) with every picture present. Segments are counted
+ * as bytes, not callbacks: one picture can arrive as several segments
+ * and every segment carries the picture's key flag. */
+namespace {
+
+struct VaKeySink {
+    std::vector<uint8_t> stream;
+    std::vector<std::pair<int64_t, int>> pkts; /* pts, key per segment */
+
+    static void cb(const uint8_t* data, int size, int64_t pts, int64_t dts,
+                   int key, void* user) {
+        auto* s = static_cast<VaKeySink*>(user);
+        s->stream.insert(s->stream.end(), data, data + size);
+        s->pkts.emplace_back(pts, key);
+        /* low_latency=1 keeps the dts == pts identity on every packet */
+        EXPECT_EQ(pts, dts);
+    }
+};
+
+void va_keyframe_request_case(const char* codec) {
+    const bool hevc = std::strcmp(codec, "hevc") == 0;
+    if (hevc ? !va_hevc_available() : !va_h264_available())
+        UC_SKIP_NO_HW("va", "no VAAPI VLD on this machine");
+
+    constexpr int kWidth = 320, kHeight = 240;
+    constexpr int kWarmup = 5, kAfter = 3;
+    ucodec_enc_config ec{};
+    ec.codec = codec;
+    ec.width = kWidth;
+    ec.height = kHeight;
+    ec.fps = 30;
+    ec.bitrate = 4000000;
+    ec.low_latency = 1;
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    ASSERT_EQ(ucodec_encoder_create(&ec, &enc), UCODEC_OK);
+    if (ucodec_encoder_get_path(enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(enc);
+        ucodec_encoder_destroy(enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+
+    VaKeySink sink;
+    YuvFrame src;
+    src.alloc(kWidth, kHeight);
+    for (int i = 0; i < kWarmup; ++i) {
+        src.fill(i);
+        src.frame.pts = i;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaKeySink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_request_keyframe(enc));
+    for (int i = kWarmup; i < kWarmup + kAfter; ++i) {
+        src.fill(i);
+        src.frame.pts = i;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaKeySink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, VaKeySink::cb, &sink));
+    ucodec_encoder_destroy(enc);
+
+    /* Periodic GOP is fps*2 = 60: the only key pictures are frame 0 and
+     * the requested frame, once each (per-picture, not per-segment). */
+    std::set<int64_t> key_pts;
+    for (const auto& p : sink.pkts)
+        if (p.second) key_pts.insert(p.first);
+    ASSERT_EQ(2u, key_pts.size());
+    EXPECT_EQ(1u, key_pts.count(0));
+    EXPECT_EQ(1u, key_pts.count(kWarmup));
+    for (const auto& p : sink.pkts) {
+        if (p.first != 0 && p.first != kWarmup) {
+            EXPECT_EQ(0, p.second) << "pts " << p.first;
+        }
+    }
+
+    /* Decode through the va VLD leg (denied SW fallback). */
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 1;
+    dc.allow_sw_fallback = 0;
+    ucodec_decoder* dec = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &dec));
+    EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(dec));
+    FrameSink frames;
+    ucodec_decoder_set_ram_cb(
+        dec,
+        [](const ucodec_frame* f, void* user) { FrameSink::cb(f, user); },
+        &frames);
+    int64_t pts = 0;
+    for (const std::vector<uint8_t>& au :
+         hevc ? split_annexb_aus_hevc(sink.stream.data(), sink.stream.size())
+              : split_annexb_aus(sink.stream.data(), sink.stream.size())) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(dec, au.data(), (int)au.size(),
+                                        pts++));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(dec));
+    ucodec_decoder_destroy(dec);
+
+    ASSERT_EQ(static_cast<size_t>(kWarmup + kAfter), frames.frames.size());
+    for (size_t k = 0; k < frames.frames.size(); ++k) {
+        EXPECT_EQ(static_cast<int64_t>(k), frames.frames[k].pts)
+            << "pts order at " << k;
+        EXPECT_EQ(kWidth, frames.frames[k].width);
+        EXPECT_EQ(kHeight, frames.frames[k].height);
+    }
+}
+
+} // namespace
+
+TEST(VaDirectCrossval, KeyframeRequestH264) {
+    va_keyframe_request_case("h264");
+}
+
+TEST(VaDirectCrossvalHevc, KeyframeRequestHevc) {
+    va_keyframe_request_case("hevc");
 }

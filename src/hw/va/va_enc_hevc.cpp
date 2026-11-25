@@ -507,6 +507,11 @@ public:
     const char* engine_id() const override { return "va"; }
     const std::string& last_error() const override { return err_; }
 
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
+
 private:
     ucodec_status fail(std::string* reason, ucodec_status st,
                        const std::string& msg) {
@@ -576,7 +581,8 @@ private:
 
     ucodec_status submit_and_collect(int64_t pts, VASurfaceID input,
                                      PacketCb cb, void* user) {
-        const bool idr = ::getenv("UCODEC_VA_ALLIDR") != nullptr ||
+        const bool force_idr = pending_keyframes_ != 0;
+        const bool idr = force_idr || ::getenv("UCODEC_VA_ALLIDR") != nullptr ||
                          frame_num_ == 0 || frames_since_idr_ >= gop();
         const int poc = idr ? 0 : (prev_poc_ + 1) & 0xff;
         std::vector<VABufferID> bufs;
@@ -768,6 +774,9 @@ private:
             ULOG_WARN("va-hevc: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
+        /* Driver accepted the picture as an IDR: consume the queued
+         * request (the IDR reset below is authoritative). */
+        if (force_idr) --pending_keyframes_;
         VAStatus sync = vaSyncBuffer(dpy_, coded, VA_TIMEOUT_INFINITE);
         if (sync != VA_STATUS_SUCCESS)
             sync = vaSyncSurface(dpy_, input);
@@ -837,6 +846,7 @@ private:
     int frames_since_idr_ = 0;
     int level_ = 120;
     uint32_t rc_mode_ = VA_RC_VBR;
+    uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::string err_;
 };
 

@@ -1,6 +1,6 @@
 # ucodec 测试与边界验证（当前门禁）
 
-> 状态：**当前有效（2026-11-24，0.3.2）**。
+> 状态：**当前有效（2026-11-25，0.3.2）**。
 > 本文件只记录当前测试矩阵、边界清单与通过标准；历史测试计数/旧硬件
 > 矩阵已归档到 [docs/archive/](archive/)，**不作为当前门禁依据**。
 > 目标：每次会话用同一套可复现命令判断“是否真的通过”，避免多轮会话后
@@ -106,10 +106,10 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | # | 名称 | 层 | 硬件要求 | 期望 |
 |---|---|---|---|---|
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
-| 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用 |
-| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key |
+| 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe` = `UNSUPPORTED` |
+| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢） |
 | 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k` |
-| 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；无硬件 SKIP |
+| 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；无硬件 SKIP |
 | 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期 |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
 | 8 | `format_map` | unit | 无 | plane_count/格式映射 |
@@ -117,7 +117,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 13 | `va_h264_host` | host | 无 | SPS/PPS/DPB/切片解析 + 语料 |
 | 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
 | 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料（altref 用 2-pass 才真出隐藏 ARF 子帧） |
-| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1 |
+| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环） |
 | 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
 | 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
@@ -246,7 +246,8 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 录屏 B 帧 dts/pts/key | ✅ | 解码回环无损 |
 | 码率影响输出体积 | ✅ | 窗口级断言 |
 | 零帧 flush（未提交帧） | ✅ | 快速返回 OK，后续编码可用（SVT EOS 短路） |
-| 关键帧请求 | ❌ | 全引擎（TD-11） |
+| 关键帧请求 | ✅ | 全引擎：目标帧 `key=1`、`dts` 单调、LL `dts==pts`、解码回环（SW 四路 + NVENC 真机 + Intel VA 真机；SVT-AV1 1.7 用会话重启） |
+| LL 逐帧交付 | ✅ | h264/hevc/vp9 每个 encode 调用出包（libvpx 显式 lag=0；SVT-AV1 保留 PPCS 流水线，按回环断言） |
 | 动态码率/RC 重配 | ❌ | 全引擎（TD-11） |
 | 10-bit 输入/输出 | ❌ | x265/SVT 先行（TD-10） |
 | 奇数尺寸/最小尺寸 | ⚠️ | 各引擎明确拒绝 |

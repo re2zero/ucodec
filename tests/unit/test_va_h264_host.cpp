@@ -698,6 +698,7 @@ TEST(H264Host, X264CorpusHostGate) {
     char tmp[] = "/tmp/uc-e5-corpus-XXXXXX";
     ASSERT_NE(::mkdtemp(tmp), nullptr);
     const std::string dir = tmp;
+    ucodec_corpus::register_temp_dir(dir);
 
     for (const CorpusShape& shape : kCorpus) {
         int w = 0, h = 0;

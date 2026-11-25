@@ -581,6 +581,7 @@ const std::string& corpus_dir() {
             return std::string();
         }
         const std::string d = tmp;
+        ucodec_corpus::register_temp_dir(d);
         for (const CorpusShape& shape : kCorpus) {
             int w = 0, h = 0;
             if (!ucodec_corpus::parse_size(shape.size, &w, &h)) return std::string();

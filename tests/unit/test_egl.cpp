@@ -231,6 +231,7 @@ std::vector<uint8_t> read_all(const std::string& path) {
 std::string vp9_gray_ivf(bool ten_bit) {
     char tmp[] = "/tmp/uc-e5d-egl-XXXXXX";
     if (!::mkdtemp(tmp)) return std::string();
+    ucodec_corpus::register_temp_dir(tmp);
     const std::string out =
         std::string(tmp) + (ten_bit ? "/gray10.ivf" : "/gray8.ivf");
     if (!ucodec_corpus::encode_vp9_ivf(out, 320, 240, 6, "g=8", ten_bit,

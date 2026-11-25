@@ -491,6 +491,11 @@ public:
     const char* engine_id() const override { return "va"; }
     const std::string& last_error() const override { return err_; }
 
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
+
 private:
     ucodec_status fail(std::string* reason, ucodec_status st,
                        const std::string& msg) {
@@ -565,7 +570,8 @@ private:
 
     ucodec_status submit_and_collect(int64_t pts, VASurfaceID input,
                                      PacketCb cb, void* user) {
-        const bool idr = ::getenv("UCODEC_VA_ALLIDR") != nullptr ||
+        const bool force_idr = pending_keyframes_ != 0;
+        const bool idr = force_idr || ::getenv("UCODEC_VA_ALLIDR") != nullptr ||
                          frame_num_ == 0 || frames_since_idr_ >= gop();
         /* H.264 7.4.3: the frame_num of an IDR picture shall be 0. The
          * session counter is rebased on every IDR so the stream follows
@@ -844,6 +850,10 @@ private:
             ULOG_WARN("va-direct: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
+        /* The driver accepted the picture as an IDR: consume the queued
+         * request here (a failure after this point still submitted an
+         * IDR; not consuming would only force the next frame too). */
+        if (force_idr) --pending_keyframes_;
         /* Sync on the coded buffer = full encode completion (the
          * recon surfaces become safe to reference / recycle). */
         VAStatus sync = vaSyncBuffer(dpy_, coded, VA_TIMEOUT_INFINITE);
@@ -921,6 +931,7 @@ private:
     int pic_order_cnt_ = 0;
     int frames_since_idr_ = 0;
     int idr_pic_id_ = 0;
+    uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::vector<uint8_t> slice_header_;
     std::string err_;
 };

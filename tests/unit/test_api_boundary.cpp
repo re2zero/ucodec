@@ -4,6 +4,8 @@
  * Everything must return UCODEC_ERR_INVALID_ARG - never segfault. */
 #include "test_util.h"
 
+#include "encode/encoder_impl.h"
+
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -120,6 +122,51 @@ TEST(ApiBoundary, GarbageHandle) {
                                         nullptr));
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_decoder_decode(bogus_dec, nullptr, 0, 0));
+}
+
+/* The internal engine interface's default request_keyframe() is the
+ * honest "no knob" answer (P1-1). Every shipped engine overrides it, so
+ * this pins the contract that future engine slots inherit. */
+namespace {
+class StubEncoderImpl final : public ucodec::IEncoderImpl {
+public:
+    ucodec_status encode_ram(const ucodec_frame*, ucodec::PacketCb,
+                             void*) override {
+        return UCODEC_OK;
+    }
+    ucodec_status flush(ucodec::PacketCb, void*) override {
+        return UCODEC_OK;
+    }
+    bool accepts_format(int) const override { return false; }
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "stub"; }
+    const std::string& last_error() const override { return err_; }
+
+private:
+    std::string err_;
+};
+} // namespace
+
+TEST(ApiBoundary, EncoderImplDefaultKeyframeRequestIsUnsupported) {
+    StubEncoderImpl impl;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, impl.request_keyframe());
+}
+
+TEST(ApiBoundary, EncoderRequestKeyframeHandleChecks) {
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_request_keyframe(nullptr));
+    int dummy = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_request_keyframe(
+                                          reinterpret_cast<ucodec_encoder*>(
+                                              &dummy)));
+
+    /* A live session answers OK (every shipped engine implements the
+     * knob); once destroyed the handle is invalid again. */
+    ucodec_enc_config c = good_enc();
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_request_keyframe(e));
+    ucodec_encoder_destroy(e);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_request_keyframe(e));
 }
 
 /* ---------------- use-after-destroy ---------------- */

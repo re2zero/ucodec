@@ -81,6 +81,14 @@ public:
             static_cast<unsigned int>(cfg_.bitrate / 1000); /* kbps */
         enccfg_.kf_max_dist = static_cast<unsigned int>(
             cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10);
+        /* P1-1 measured: libvpx's default g_lag_in_frames (25) applies
+         * even under the realtime deadline - a low-latency session
+         * withheld its first five packets until flush, so a keyframe
+         * request surfaced only behind the buffered frames. Low latency
+         * means one packet per submitted frame (the x264/x265
+         * zerolatency shape); recording keeps libvpx's default lag for
+         * quality. */
+        if (cfg_.low_latency) enccfg_.g_lag_in_frames = 0;
         deadline_ = cfg_.low_latency ? VPX_DL_REALTIME : VPX_DL_GOOD_QUALITY;
         cpu_used_ = cfg_.low_latency ? 8 : 4;
 
@@ -128,13 +136,20 @@ public:
         img.stride[VPX_PLANE_Y] = frame->linesize[0];
         img.stride[VPX_PLANE_U] = frame->linesize[1];
         img.stride[VPX_PLANE_V] = frame->linesize[2];
+        /* P1-1: VPX_EFLAG_FORCE_KF (vpx_encoder.h) makes this submitted
+         * picture the key frame of its GOP; VP8_EFLAG_* are the decoder
+         * flags and do not exist in this API surface. Consumed only
+         * after libvpx accepted the picture. */
+        const bool force_key = pending_keyframes_ != 0;
+        const long flags = force_key ? VPX_EFLAG_FORCE_KF : 0;
         if (vpx_codec_encode(&encoder_, &img, static_cast<int64_t>(frame->pts),
-                             1, 0, deadline_) != VPX_CODEC_OK) {
+                             1, flags, deadline_) != VPX_CODEC_OK) {
             err_ = std::string("vpx_codec_encode: ") +
                    vpx_codec_error_detail(&encoder_);
             ULOG_DEBUG("vpx-direct: %s", err_.c_str());
             return UCODEC_ERR_SW_FAILED;
         }
+        if (force_key) --pending_keyframes_;
         return drain(cb, user);
     }
 
@@ -150,6 +165,11 @@ public:
     ucodec_path path() const override { return UCODEC_PATH_SW; }
     const char* engine_id() const override { return "vpx-vp9"; }
     const std::string& last_error() const override { return err_; }
+
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
 
 private:
     ucodec_status fail(std::string* reason, ucodec_status st,
@@ -182,6 +202,7 @@ private:
     vpx_codec_enc_cfg_t enccfg_{};
     unsigned long deadline_ = 0; /* VPX_DL_* */
     int cpu_used_ = 4;
+    uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::string err_;
 };
 

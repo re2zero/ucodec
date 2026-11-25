@@ -1,6 +1,6 @@
 # 直调引擎契约（当前状态）
 
-> 状态：**当前有效（2026-11-24，0.3.2）**。
+> 状态：**当前有效（2026-11-25，0.3.2）**。
 > 全部链位均为直调引擎；不存在 libavcodec/libavformat/libavutil 适配器。
 > 历史批次（E0-E6、旧对照引擎、旧版本行为）已归档到
 > [docs/archive/](archive/)，**非当前行为依据**。
@@ -80,6 +80,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   YUV420P/NV12（库内交织为 NV12），要求偶数尺寸；低延迟/录屏 bf=0。
 - HEVC Main profile、8-bit 4:2:0、one slice/picture；iHD 对齐 CTU 32、
   transform 3/3、SAO/符号隐藏关闭、surface 16 对齐 + conformance window。
+- 关键帧请求（P1-1）：下一帧改写为 IDR。H.264：`idr_pic_flag=1`、
+  `frame_num=0`、切片头带 `idr_pic_id`（IDR 后自增）、POC/参考链重置；
+  HEVC：`IDR_W_RADL`(nal 19)、POC=0、显式 RPS 清空、VPS/SPS/PPS 随
+  IDR 重发。请求按次排队，`vaEndPicture` 接受后消费一个。
 - 不提供 10-bit、4:2:2/4:4:4、VP9/AV1 编码。
 
 解码：
@@ -104,6 +108,9 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 - H.264/HEVC/AV1 8-bit 4:2:0；输入 NV12（库内交织 YUV420P）。
 - 同步模式（`enableEncodeAsync=0`）；提交序交付，dts 由提交 pts FIFO
   推算；低延迟 CBR、录屏 VBR；H.264 录屏 bf=3，HEVC/AV1 bf=0（表行数据）。
+- 关键帧请求（P1-1）：`NV_ENC_PIC_FLAG_FORCEIDR` 作用于下一次提交；
+  dts 仍按提交序 FIFO 推算（LL delay=0 保持 `dts==pts`；录屏 bf=3 下
+  强制 IDR 不改变时间戳算术，P600 已实测 dts 严格递增）。
 - 无 VP9 编码、无 10-bit、无 DMA-BUF 输入。
 
 解码：
@@ -128,6 +135,14 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 | OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（显示序），flush 先 EOS 再排空重排尾部 |
 | libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝 |
 | SVT-AV1 | YUV420P → low-overhead OBU | 8-bit；`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长）；零帧会话的 flush 快速返回（1.7 的 EOS 路径在该形状永不就绪） |
+
+关键帧请求（P1-1）落点：x264 `X264_TYPE_IDR`、x265 `X265_TYPE_IDR`、
+libvpx `VPX_EFLAG_FORCE_KF`（不是 `VP8_EFLAG_*`）、SVT-AV1 **会话重启**
+（1.7 的会话级 `force_key_frames` 只允许 RA+CRF/CQP，单帧 `pic_type`
+被忽略；重建前先把旧会话 EOS 排空，新会话首帧即 key）。libvpx 低延迟
+会话显式 `g_lag_in_frames=0`（默认 25 会让实时会话也缓冲，P1-1 实测
+5 帧 0 包）；录屏保留默认 lag 以保画质。SVT-AV1 保留 PPCS 流水线
+（preset 10 约 2 帧延迟），key 仍落在目标帧的包位。
 
 软件引擎输出不承诺与任何外部实现逐位一致；交叉验证以“逐像素/帧数/PTS”
 为门禁，不比较码流字节。

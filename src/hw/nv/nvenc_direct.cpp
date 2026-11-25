@@ -208,12 +208,18 @@ public:
         pic.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.inputTimeStamp = static_cast<uint64_t>(frame->pts);
+        /* P1-1: NV_ENC_PIC_FLAG_FORCEIDR (nvEncodeAPI.h) applies to this
+         * submission. The dts arithmetic below is unchanged - the IDR
+         * only changes what is coded, not the submission-order FIFO. */
+        const bool force_idr = pending_keyframes_ != 0;
+        if (force_idr) pic.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
         st = funcs_.nvEncEncodePicture(encoder_, &pic);
         if (st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT) {
             err_ = "nvEncEncodePicture: " + nv::nv_enc_err(st);
             ULOG_DEBUG("nvenc-direct: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
+        if (force_idr) --pending_keyframes_;
         submit_pts_.push_back(frame->pts);
         ring_[idx].pending = true;
         pending_.push_back(idx);
@@ -251,6 +257,11 @@ public:
     ucodec_path path() const override { return UCODEC_PATH_NVENC; }
     const char* engine_id() const override { return "nvenc"; }
     const std::string& last_error() const override { return err_; }
+
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
 
 private:
     static constexpr unsigned kNoSlot = 0xffffffffu;
@@ -489,6 +500,7 @@ private:
     std::deque<unsigned> ready_;   /* finished, waiting for the lock */
     std::vector<int64_t> submit_pts_;
     size_t delivered_ = 0;
+    uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::string init_reason_;
     std::string err_;
 };

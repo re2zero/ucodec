@@ -1,6 +1,6 @@
 # 技术债与已知缺口台账
 
-> 状态：**当前有效（2026-11-24，0.3.2）**。
+> 状态：**当前有效（2026-11-25，0.3.2）**。
 > 本文件只登记**当前仍未完成**的能力缺口与约束；已完成的历史批次记录
 > 已归档到 [docs/archive/](archive/)，不作为当前依据。
 > 规则：没有真机证据不实现、不声明能力位、不用占位代码填充。
@@ -28,11 +28,11 @@
 | ID | 缺口 | 当前状态 | 目标 |
 |---|---|---|---|
 | TD-10 | 10-bit 编码 | 所有编码器 8-bit；P010/YUV420P10 输入被 `INVALID_ARG`/拒绝 | x265/SVT/libvpx 先做，VA/NV 按硬件；编码→解码 PSNR/像素门禁 |
-| TD-11 | 关键帧请求 / 动态码率 / RC 重配 | 无公共 API；bitrate 只在 create 时给一次 | 加性 API；全引擎（至少 x264/x265/VA/NV/vpx/SVT） |
+| TD-11 | 动态码率 / RC 重配 | 无公共 API；bitrate 只在 create 时给一次（**关键帧请求已由 P1-1 落地**，见 API.md） | 加性 API；全引擎（至少 x264/x265/VA/NV/vpx/SVT） |
 | TD-12 | 编码器运行期回退 | 只有创建期回退；运行期 `HW_FAILED` 直接返回 | SW 重建 + 强制 IDR + 丢帧语义文档化 |
 | TD-13 | HDR / 色彩元数据 | 无公共面；编码不写 VUI 色彩信息 | 旁路 setter/query；先 SDR 三要素，再 HDR10 |
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
-| TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 20 个（核心 18 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
+| TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 21 个（核心 19 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
 | TD-19 | fuzz / CI | 无 libFuzzer 目标、无 CI 配置 | 解析器 fuzz + 默认/ASan/编译门禁 |
 | TD-20 | NVDEC DMA-BUF 导出 | 仅 VAAPI 解码可导出；NVDEC 固定 DtoH 下载 | cuvid→cuMemCreate→EGL；P600 验证 |
 | TD-21 | 硬件首包 `UNSUPPORTED` 不续链 | 只在创建期回退；首包/首帧才发现形状不支持时直接 `UNSUPPORTED`，不会落到下一引擎（如 VA 无 Main10、de265 可解） | 运行期 `UNSUPPORTED` 继续有序链；链尽按错误语义返回；VA Main10/VP9 P2 边界测试 |

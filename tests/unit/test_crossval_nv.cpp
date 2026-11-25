@@ -46,6 +46,7 @@ const std::vector<uint8_t>& hevc10_corpus() {
     static const std::vector<uint8_t> stream = [] {
         char tmp[] = "/tmp/uc-nv-hevc10-XXXXXX";
         if (!::mkdtemp(tmp)) return std::vector<uint8_t>();
+        ucodec_corpus::register_temp_dir(tmp);
         const std::string path = std::string(tmp) + "/main10.hevc";
         if (!ucodec_corpus::encode_x265(
                 path, 320, 240, 10,
@@ -60,6 +61,7 @@ const std::vector<uint8_t>& vp9p2_corpus() {
     static const std::vector<uint8_t> stream = [] {
         char tmp[] = "/tmp/uc-nv-vp9p2-XXXXXX";
         if (!::mkdtemp(tmp)) return std::vector<uint8_t>();
+        ucodec_corpus::register_temp_dir(tmp);
         const std::string path = std::string(tmp) + "/p2.ivf";
         if (!ucodec_corpus::encode_vp9_ivf(path, 320, 240, 10, "g=10",
                                            true))
@@ -196,6 +198,7 @@ TEST(CuvidCrossval, OutOfContractChromaIsUnsupported) {
         UC_SKIP_NO_HW("nv", "no NVDEC hevc on this machine/build");
     char tmp[] = "/tmp/uc-nv-422-XXXXXX";
     if (!::mkdtemp(tmp)) GTEST_SKIP() << "mkdtemp failed";
+    ucodec_corpus::register_temp_dir(tmp);
     const std::string path = std::string(tmp) + "/p422_10.hevc";
     if (!ucodec_corpus::encode_x265(
             path, 320, 240, 4,
@@ -244,6 +247,7 @@ TEST(CuvidCrossval, HevcBframesDisplayOrderPts) {
         UC_SKIP_NO_HW("nv", "no NVDEC hevc on this machine/build");
     char tmp[] = "/tmp/uc-nv-hevc-bf3-XXXXXX";
     if (!::mkdtemp(tmp)) GTEST_SKIP() << "mkdtemp failed";
+    ucodec_corpus::register_temp_dir(tmp);
     const std::string path = std::string(tmp) + "/bf3.hevc";
     std::vector<int64_t> au_pts;
     if (!ucodec_corpus::encode_x265(
@@ -262,6 +266,7 @@ TEST(CuvidCrossval, H264BframesDisplayOrderPts) {
         UC_SKIP_NO_HW("nv", "no NVDEC h264 on this machine/build");
     char tmp[] = "/tmp/uc-nv-h264-bf3-XXXXXX";
     if (!::mkdtemp(tmp)) GTEST_SKIP() << "mkdtemp failed";
+    ucodec_corpus::register_temp_dir(tmp);
     const std::string path = std::string(tmp) + "/bf3.h264";
     std::vector<int64_t> au_pts;
     if (!ucodec_corpus::encode_x264(path, 320, 240, 30,

@@ -1,6 +1,6 @@
 # ucodec API 参考（当前状态）
 
-> 状态：**当前有效（2026-11-24，0.3.2）**。
+> 状态：**当前有效（2026-11-25，0.3.2）**。
 > 公共头：`ucodec/ucodec.h`（C 兼容，`extern "C"` 可选）。所有入口返回
 > `ucodec_status`，不跨 C 边界抛异常。链接：`-lucodec`。
 > 版本变更历史见 `debian/changelog`；旧 API 记录已归档到
@@ -53,6 +53,7 @@ ucodec_status ucodec_encoder_encode_dmabuf(ucodec_encoder*,
                                            const ucodec_dmabuf_frame*,
                                            ucodec_packet_cb, void*);
 ucodec_status ucodec_encoder_flush(ucodec_encoder*, ucodec_packet_cb, void*);
+ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder*);
 ucodec_path     ucodec_encoder_get_path(ucodec_encoder*);
 const char*     ucodec_encoder_get_path_reason(ucodec_encoder*);
 void            ucodec_encoder_destroy(ucodec_encoder*);
@@ -94,6 +95,31 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 所有 plane 共享同一 fd、尺寸与会话一致。成功时零拷贝导入；多 object/非
 NV12 → `UNSUPPORTED`；结构坏输入 → `INVALID_ARG`；导入失败 →
 `UCODEC_ERR_DMABUF`。SW/NVENC 返回 `UNSUPPORTED`，不隐式下载。
+
+### 关键帧请求（P1-1）
+
+`ucodec_encoder_request_keyframe(enc)` 是加性 API（不改任何结构/签名，
+SOVERSION 0）：每次调用**排队一个强制 IDR**，在下一次
+`encode_ram`/`encode_dmabuf` 提交时消费；两次调用 = 接下来两帧各一个
+IDR。提交被引擎拒绝（参数/尺寸错误等）时请求不消费，留给下一次成功提交。
+NULL/已销毁/非法句柄 → `INVALID_ARG`；引擎没有该开关时
+`UNSUPPORTED`（原因进日志；当前 7 个编码引擎全部实现，该分支是后续
+引擎槽的诚实兜底）。会话 API 单线程，勿与 encode/destroy 并发。
+
+语义是**提交序承诺**：被请求的那一帧编码为 IDR。低延迟（无 B）会话里
+x264/x265/vpx-vp9 的下一个回调包就是它；SVT-AV1 保留自己的 PPCS 流水线
+（preset 10 实测约 2 帧延迟），key 仍落在目标帧的包位。录屏（B 帧/前视）
+会话里重排窗口内已提交的包仍先交付，IDR 出现在目标帧自己的包位
+（`pts` 不变）。`dts` 单调性与 `low_latency=1 ⇒ dts==pts` 恒等式都不因
+强制 IDR 改变。
+
+引擎实现：x264 `X264_TYPE_IDR`、x265 `X265_TYPE_IDR`、libvpx
+`VPX_EFLAG_FORCE_KF`（低延迟会话同时显式 `g_lag_in_frames=0`；默认 25
+会让实时会话也缓冲，P1-1 实测）、NVENC `NV_ENC_PIC_FLAG_FORCEIDR`、
+VA h264/hevc 自写 IDR 切片头（frame_num/POC/RPS 重置，参数集随 IDR
+重发）。SVT-AV1 1.7 的会话级 `force_key_frames` 只允许 RA+CRF/CQP、
+单帧 `pic_type` 被忽略，引擎用**会话重启**实现（先 EOS 排空旧会话，
+再新开会话，首帧即 key）。
 
 ### 路径与销毁
 
@@ -255,7 +281,8 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
   AV1 P1/P2 不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
-- 编码器无运行期自动回退；无关键帧请求、动态码率/RC 重配 API。
+- 编码器无运行期自动回退；无动态码率/RC 重配 API（关键帧请求已提供，
+  见上文「关键帧请求（P1-1）」）。
 - 无 HDR/色彩元数据公共面。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 为 FFmpeg n6.1 语义移植，provenance/许可审计未完成。

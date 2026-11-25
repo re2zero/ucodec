@@ -233,6 +233,18 @@ extern "C" ucodec_status ucodec_encoder_encode_dmabuf(
     return st;
 }
 
+extern "C" ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc) {
+    if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
+    const ucodec_status st = enc->impl->request_keyframe();
+    /* Every shipped engine implements the knob; this branch is the
+     * honest answer if a future engine slot does not (same shape as
+     * encode_dmabuf's UNSUPPORTED reporting above). */
+    if (st == UCODEC_ERR_UNSUPPORTED)
+        ULOG_INFO("encoder: keyframe request not supported on engine %s",
+                  enc->impl->engine_id());
+    return st;
+}
+
 extern "C" ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc) {
     if (!ucodec::handle_registry_contains(enc)) {
         ULOG_ERROR("encoder: get_path on invalid handle");

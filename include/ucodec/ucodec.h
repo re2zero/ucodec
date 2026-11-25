@@ -212,6 +212,21 @@ ucodec_status ucodec_encoder_encode_dmabuf(
     ucodec_encoder* enc, const ucodec_dmabuf_frame* frame,
     ucodec_packet_cb on_packet, void* user);
 
+/* Request an IDR at the next submission (P1-1, additive). Each call
+ * queues one forced IDR: two calls before the next encode_ram /
+ * encode_dmabuf make the next two frames IDRs. The queue is consumed by
+ * the next accepted submission, so the request survives a failed encode
+ * call. With B-frame reordering (low_latency=0) the forced IDR is a
+ * submission-order promise: packets already pending in the encoder's
+ * reorder window are still delivered first, so the IDR is the key frame
+ * for the next submitted picture, not necessarily the next callback.
+ * Low-latency sessions (no B-frames) emit it immediately, keeping the
+ * dts == pts identity. Requesting on a session whose engine has no knob
+ * returns UCODEC_ERR_UNSUPPORTED (reason in the log); every shipped
+ * engine implements it. Session APIs are single-threaded: do not call
+ * this concurrently with encode/destroy. */
+ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
+
 ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);
 
 /* Why the session runs on its current path ("hw-ok" / "vaapi-trial-encode-

@@ -117,6 +117,11 @@ public:
             pic.img.i_stride[i] = frame->linesize[i];
         }
         pic.i_pts = frame->pts;
+        /* P1-1: a queued request makes this picture an IDR. x264's
+         * forced-type contract (x264.h IS_X264_TYPE_I): i_type alone,
+         * no qp override. Consumed only after x264 accepted it. */
+        const bool force_idr = pending_keyframes_ != 0;
+        if (force_idr) pic.i_type = X264_TYPE_IDR;
 
         x264_nal_t* nal = nullptr;
         int nnal = 0;
@@ -126,6 +131,7 @@ public:
             ULOG_DEBUG("x264-direct: %s", err_.c_str());
             return UCODEC_ERR_SW_FAILED;
         }
+        if (force_idr) --pending_keyframes_;
         /* b_annexb stays 1: NAL payloads carry Annex-B start codes and
          * are delivered verbatim (wrapper's encode_nals shape). */
         if (nnal > 0) {
@@ -181,6 +187,11 @@ public:
     const char* engine_id() const override { return "x264"; }
     const std::string& last_error() const override { return err_; }
 
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
+
 private:
     int env_threads() {
         if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
@@ -201,6 +212,7 @@ private:
     x264_param_t params_{};
     x264_t* encoder_ = nullptr;
     bool opened_ = false;
+    uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::vector<uint8_t> out_;
     std::string err_;
 };

@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <vector>
 
 using namespace ucodec_test;
@@ -216,4 +217,134 @@ TEST(Nvenc, PtsOrderPreserved) {
         EXPECT_GT(packets[i].pts, packets[i - 1].pts)
             << "packet pts must be strictly increasing (" << i << ")";
     }
+}
+
+/* P1-1: force one IDR on the next submission through the public API.
+ * Low-latency (bf=0) sessions deliver in submission order, so the
+ * requested frame's packet is the IDR and dts == pts stays intact. */
+TEST(Nvenc, KeyframeRequestLowLatency) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    ucodec_enc_config c = enc_cfg("h264");
+    c.allow_sw_fallback = 0; /* demand the NVENC leg */
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < 5; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_request_keyframe(e));
+    for (int i = 5; i < 8; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    /* Exactly the requested frame is key after warmup. */
+    int keys = 0;
+    for (const auto& p : sink.packets) {
+        if (p.pts < 5) continue;
+        keys += p.key;
+        if (p.key) {
+            EXPECT_EQ(5, p.pts);
+        }
+    }
+    EXPECT_EQ(1, keys);
+    /* bf=0: dts == pts and the IDR is the next delivered packet. */
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+    for (size_t i = 0; i < sink.packets.size(); ++i) {
+        if (sink.packets[i].pts != 5) continue;
+        EXPECT_EQ(1, sink.packets[i].key);
+        ASSERT_GT(sink.packets.size(), i + 1);
+        EXPECT_FALSE(sink.packets[i + 1].key);
+    }
+
+    /* The mid-stream IDR decodes: SW round trip, all eight pictures. */
+    ucodec_dec_config dc{};
+    dc.codec = "h264";
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &d));
+    FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : sink.packets)
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, p.bytes.data(),
+                                                   (int)p.bytes.size(), p.pts));
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+    ASSERT_EQ(8u, fs.frames.size());
+}
+
+/* P1-1 on a recording session (H.264 bf=3): the forced IDR is the
+ * requested picture's packet; the submission-order dts FIFO stays
+ * monotonic and the reorder window keeps presenting every frame. */
+TEST(Nvenc, KeyframeRequestRecording) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    ucodec_enc_config c = enc_cfg("h264");
+    c.low_latency = 0; /* recording shape: B-frames allowed */
+    c.allow_sw_fallback = 0;
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < 10; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_request_keyframe(e));
+    for (int i = 10; i < 20; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    std::vector<int64_t> key_pts;
+    for (const auto& p : sink.packets)
+        if (p.key) key_pts.push_back(p.pts);
+    ASSERT_EQ(2u, key_pts.size()); /* frame 0 + the request */
+    EXPECT_EQ(0, key_pts[0]);
+    EXPECT_EQ(10, key_pts[1]);
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
+    std::vector<int64_t> pts;
+    for (const auto& p : sink.packets) pts.push_back(p.pts);
+    std::sort(pts.begin(), pts.end());
+    ASSERT_EQ(20u, pts.size());
+    for (int64_t i = 0; i < 20; ++i)
+        ASSERT_EQ(i, pts[static_cast<size_t>(i)]);
 }

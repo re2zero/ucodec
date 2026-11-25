@@ -1,6 +1,6 @@
 # ucodec 设计（当前状态）
 
-> 状态：**当前有效（2026-11-24，0.3.2）**。
+> 状态：**当前有效（2026-11-25，0.3.2）**。
 > 本文只描述现有实现与已定不变式，不记录历史批次、旧分支或旧版本行为。
 > 历史设计/批次记录已归档到 [docs/archive/](archive/)，**非当前行为依据**。
 > 代码与公共头 `include/ucodec/ucodec.h` 是最终权威；文档与实现冲突时以代码
@@ -156,9 +156,10 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
   AV1 P1/P2 不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
-- 解码 PTS 在部分路径有已知偏差（NVDEC B 帧、VP9 show_existing/超帧、
-  OpenH264 B 帧、dav1d 多帧包）；详见 API.md。
-- 编码器无运行期自动回退；无关键帧请求、动态码率/RC 重配 API。
+- 解码 PTS 按显示位规则交付（超帧/show_existing/多 TU/B 帧重排），
+  语义与证据见 API.md「PTS 语义」。
+- 编码器无运行期自动回退；动态码率/RC 重配 API 尚未提供（关键帧请求
+  已提供，见 API.md「关键帧请求（P1-1）」）。
 - 无 HDR/色彩元数据公共面。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 的 H.264/HEVC/VP9 解析为 FFmpeg n6.1 语义移植，provenance/许可

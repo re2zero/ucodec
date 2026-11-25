@@ -147,6 +147,11 @@ public:
         pic_in.pts = frame->pts; /* wrapper: x265pic.pts = pic->pts */
         pic_in.userData = reinterpret_cast<void*>(
             static_cast<intptr_t>(frame->pts));
+        /* P1-1: picture_init() set X265_TYPE_AUTO; override it for one
+         * queued request. The input field is the documented force point
+         * (x265.h: "Must be specified on input pictures"). */
+        const bool force_idr = pending_keyframes_ != 0;
+        if (force_idr) pic_in.sliceType = X265_TYPE_IDR;
 
         x265_nal* nal = nullptr;
         uint32_t nnal = 0;
@@ -158,6 +163,7 @@ public:
             ULOG_DEBUG("x265-direct: %s", err_.c_str());
             return UCODEC_ERR_SW_FAILED;
         }
+        if (force_idr) --pending_keyframes_;
         if (nnal > 0) deliver(nal, nnal, pic_out, cb, user);
         return UCODEC_OK;
     }
@@ -184,6 +190,11 @@ public:
     ucodec_path path() const override { return UCODEC_PATH_SW; }
     const char* engine_id() const override { return "x265"; }
     const std::string& last_error() const override { return err_; }
+
+    ucodec_status request_keyframe() override {
+        ++pending_keyframes_;
+        return UCODEC_OK;
+    }
 
 private:
     /* Wrapper's key detection (libx265.c is_keyframe): the output NAL
@@ -245,6 +256,7 @@ private:
     const x265_api* api_ = nullptr;
     x265_param* params_ = nullptr; /* param_alloc'd, param_free'd */
     x265_encoder* encoder_ = nullptr;
+    uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::vector<uint8_t> out_;
     std::string err_;
 };

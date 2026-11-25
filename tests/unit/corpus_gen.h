@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 /* x264.h requires a stdint/inttypes header first. */
@@ -23,6 +25,40 @@
 #include <vpx/vpx_image.h>
 
 namespace ucodec_corpus {
+
+/* Corpus temporaries: the tests create their streams under a mkdtemp
+ * directory that outlives the helper (the path is handed out by
+ * const&), so nothing used to own it - every host/crossval run left a
+ * "/tmp/uc-e5..." or "/tmp/uc-nv-..." tree behind (session-27 debt).
+ * Register the created path here; the process-exit destructor removes
+ * each tree. Dirs are unique per mkdtemp, so concurrent ctest jobs never
+ * collide. */
+class TempDirRegistry {
+public:
+    static TempDirRegistry& instance() {
+        static TempDirRegistry registry;
+        return registry;
+    }
+    void add(const std::string& dir) {
+        if (!dir.empty()) dirs_.push_back(dir);
+    }
+    ~TempDirRegistry() {
+        for (const std::string& dir : dirs_) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+    TempDirRegistry(const TempDirRegistry&) = delete;
+    TempDirRegistry& operator=(const TempDirRegistry&) = delete;
+
+private:
+    TempDirRegistry() = default;
+    std::vector<std::string> dirs_;
+};
+
+inline void register_temp_dir(const std::string& dir) {
+    TempDirRegistry::instance().add(dir);
+}
 
 inline void fill_yuv420(uint8_t* y, uint8_t* u, uint8_t* v, int w, int h,
                         int frame, int stride) {
