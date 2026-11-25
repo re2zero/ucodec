@@ -165,6 +165,7 @@ public:
             return fail(nullptr, UCODEC_ERR_SW_FAILED,
                         "svt_av1_enc_send_picture failed");
         }
+        submitted_frames_ = true;
         /* The library copied the planes inside send_picture; the staging
          * buffer dies with `pending` at the end of this call. */
         return drain(cb, user, false);
@@ -172,6 +173,15 @@ public:
 
     ucodec_status flush(PacketCb cb, void* user) override {
         if (!enc_) return UCODEC_OK;
+        /* A session that never accepted a picture has nothing to drain.
+         * SVT-AV1 1.7's EOS path never becomes ready in this shape: the
+         * EOS header is accepted, no output packet is ever queued, and
+         * the blocking get_packet the normal flush uses waits forever
+         * (measured: a fresh av1 session + flush does not return in 20 s;
+         * a session with frames flushes normally). Answer the empty
+         * flush without touching the encoder, so a later encode call
+         * still works. */
+        if (!submitted_frames_) return UCODEC_OK;
         EbBufferHeaderType eos{};
         eos.size = sizeof(EbBufferHeaderType);
         eos.p_buffer = nullptr;
@@ -235,6 +245,7 @@ private:
     EncConfig cfg_;
     const CodecDesc* desc_ = nullptr;
     EbComponentType* enc_ = nullptr;
+    bool submitted_frames_ = false; /* flush fast-path: nothing to drain */
     std::string err_;
 };
 

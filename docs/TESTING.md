@@ -106,7 +106,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | # | 名称 | 层 | 硬件要求 | 期望 |
 |---|---|---|---|---|
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
-| 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态 |
+| 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用 |
 | 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key |
 | 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死） |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；无硬件 SKIP |
@@ -243,6 +243,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 低延迟 dts==pts | ✅ | 恒等式 |
 | 录屏 B 帧 dts/pts/key | ✅ | 解码回环无损 |
 | 码率影响输出体积 | ✅ | 窗口级断言 |
+| 零帧 flush（未提交帧） | ✅ | 快速返回 OK，后续编码可用（SVT EOS 短路） |
 | 关键帧请求 | ❌ | 全引擎（TD-11） |
 | 动态码率/RC 重配 | ❌ | 全引擎（TD-11） |
 | 10-bit 输入/输出 | ❌ | x265/SVT 先行（TD-10） |

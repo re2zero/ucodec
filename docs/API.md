@@ -75,6 +75,9 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 - `on_packet` 不可为 NULL；`data` 仅在回调内有效。
 - 包按**解码顺序**输出，`dts` 单调递增；`low_latency=1` 恒 `dts==pts`。
 - `pts` 与输入帧同单位；`key` 是编码器真实关键帧标志。
+- `ucodec_encoder_flush` 在从未提交过帧的会话上快速返回 `UCODEC_OK`
+  （零包），会话之后仍可正常编码；有帧的会话按引擎排空（SVT-AV1
+  1.7 的零帧 EOS 路径会永久阻塞，引擎自行短路）。
 - h264/hevc 输出 Annex-B；vp9 输出裸帧序列；av1 输出 low-overhead OBU。
 
 ### 帧输入

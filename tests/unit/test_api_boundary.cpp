@@ -6,6 +6,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 using namespace ucodec_test;
 
 namespace {
@@ -148,6 +152,71 @@ TEST(ApiBoundary, UseAfterDestroyDecoder) {
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_flush(d));
     EXPECT_EQ(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
     ucodec_decoder_destroy(d); /* double destroy */
+}
+
+/* ---------------- zero-frame flush (SVT-AV1 EOS hang) ---------------- */
+
+/* A fresh encoder must be flushable without ever submitting a frame.
+ * SVT-AV1 1.7 blocks forever on the EOS path in that shape, so the
+ * engine answers the empty flush itself. The call runs on a watchdog
+ * thread: a regression fails this leg instead of wedging the binary. */
+TEST(ApiBoundary, EncoderZeroFrameFlushDoesNotBlock) {
+    ucodec_enc_config c = good_enc();
+    c.codec = "av1";
+    c.width = 320;
+    c.height = 240;
+    c.bitrate = 800000;
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    /* Static sink: if the flush regresses the detached thread must not
+     * write into a dead stack frame while later tests run. */
+    static ucodec_test::PacketSink sink;
+
+    std::atomic<bool> done{false};
+    ucodec_status st = UCODEC_ERR_INTERNAL;
+    std::thread runner([&] {
+        st = ucodec_encoder_flush(e, PacketSink::cb, &sink);
+        done.store(true);
+    });
+    for (int i = 0; i < 200 && !done.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!done.load()) {
+        runner.detach(); /* process exit reaps the stuck thread */
+        ADD_FAILURE() << "zero-frame flush blocked for 10 s (SVT EOS hang)";
+        /* Deliberately leak `e`: destroying a blocked encoder would
+         * wedge the test in the same place. */
+        return;
+    }
+    runner.join();
+    EXPECT_EQ(UCODEC_OK, st);
+    EXPECT_TRUE(sink.packets.empty())
+        << "an empty session cannot produce packets";
+    ucodec_encoder_destroy(e);
+}
+
+/* Flushing an empty session must leave it usable: a later encode+flush
+ * pair still yields the stream (the fast path must not consume EOS). */
+TEST(ApiBoundary, EncoderFlushBeforeUseKeepsSessionUsable) {
+    ucodec_enc_config c = good_enc();
+    c.codec = "av1";
+    c.width = 320;
+    c.height = 240;
+    c.bitrate = 800000;
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    EXPECT_TRUE(sink.packets.empty());
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    yuv.sync(0);
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb, &sink));
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    EXPECT_FALSE(sink.packets.empty())
+        << "a flushed-empty session must still encode afterwards";
+    ucodec_encoder_destroy(e);
 }
 
 /* ---------------- live handle, bad per-call args ---------------- */
