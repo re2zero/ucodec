@@ -290,3 +290,71 @@ TEST(DmabufInput, DescriptorValidationAndSessionShape) {
     EXPECT_GT(sink.packets.size(), 0u);
     ucodec_encoder_destroy(enc);
 }
+
+/* ---- P1-3: DMA-BUF input has no software hop ------------------------
+ *
+ * A hardware encode failure on a DMABUF session must surface as
+ * HW_FAILED and never rebuild on software (a software session cannot
+ * import the descriptor). The injection hook fires before the impl, so
+ * the bogus descriptor below is never inspected by the driver; after the
+ * window the same descriptor gets the normal validation answer and the
+ * session stays fit for RAM encoding. */
+TEST(DmabufInput, HwFailureNeverFallsBackToSw) {
+    if (!vaapi_available()) UC_SKIP_NO_HW("va", "no VAAPI on this machine");
+
+    ucodec_enc_config cfg{};
+    cfg.codec = "h264";
+    cfg.width = 320;
+    cfg.height = 240;
+    cfg.fps = 30;
+    cfg.bitrate = 500000;
+    cfg.low_latency = 1;
+    cfg.prefer_hw = 1;
+    cfg.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&cfg, &enc));
+    if (ucodec_encoder_get_path(enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(enc);
+        ucodec_encoder_destroy(enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+
+    PacketSink sink;
+    ucodec_dmabuf_frame f{};
+    f.plane_count = 2;
+    f.width = 320;
+    f.height = 240;
+    f.drm_format = 0x3231564e; /* DRM_FORMAT_NV12 */
+    f.stride[0] = 320;
+    f.stride[1] = 320;
+    f.modifier = (1ULL << 56) - 1; /* DRM_FORMAT_MOD_INVALID */
+    f.fd[0] = f.fd[1] = -1;
+
+    ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+    EXPECT_EQ(UCODEC_ERR_HW_FAILED,
+              ucodec_encoder_encode_dmabuf(enc, &f, PacketSink::cb, &sink));
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+
+    EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_encoder_get_path(enc))
+        << "dmabuf input never rebuilds on software";
+    const char* why = ucodec_encoder_get_path_reason(enc);
+    ASSERT_NE(nullptr, why);
+    EXPECT_NE(nullptr, std::strstr(why, "dmabuf input has no sw fallback"))
+        << why;
+
+    /* Window over: normal descriptor validation applies, nothing changed. */
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_dmabuf(enc, &f, PacketSink::cb, &sink));
+    EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_encoder_get_path(enc));
+
+    /* The session is still fully usable for RAM encoding. */
+    YuvFrame yuv;
+    yuv.alloc(cfg.width, cfg.height);
+    yuv.fill(0);
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(enc, &yuv.frame, PacketSink::cb,
+                                        &sink));
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, PacketSink::cb, &sink));
+    EXPECT_GT(sink.packets.size(), 0u);
+    ucodec_encoder_destroy(enc);
+}

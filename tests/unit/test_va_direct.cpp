@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
+#include <map>
 #include <set>
 #include <string>
 #include <algorithm>
@@ -1563,4 +1564,249 @@ TEST(VaDirectCrossval, BitrateReconfigureH264) {
 
 TEST(VaDirectCrossvalHevc, BitrateReconfigureHevc) {
     va_bitrate_reconfigure_case("hevc");
+}
+
+/* ---------------- P1-3: runtime fallback on the va encoder -------------
+ *
+ * UCODEC_INJECT_ENCODE_HW_FAIL makes the next submission answer
+ * HW_FAILED before the impl runs. With allow_sw_fallback=1 the public
+ * layer rebuilds on the codec row's software engine and hands it the
+ * same picture (nothing was delivered), so no frame is lost and the
+ * resumed stream starts with a key picture. The mixed stream must still
+ * decode through the va VLD leg (SW fallback denied). */
+namespace {
+
+struct VaFallbackSink {
+    std::vector<uint8_t> stream;
+    struct Seg {
+        int64_t pts;
+        int64_t dts;
+        int key;
+    };
+    std::vector<Seg> segs;
+
+    static void cb(const uint8_t* data, int size, int64_t pts, int64_t dts,
+                   int key, void* user) {
+        auto* s = static_cast<VaFallbackSink*>(user);
+        s->stream.insert(s->stream.end(), data, data + size);
+        s->segs.push_back({pts, dts, key});
+    }
+};
+
+/* Decode a concatenated elementary stream through the va VLD slot with
+ * software fallback denied; returns the delivered frame count and pts. */
+std::vector<int64_t> va_vld_pts(const char* codec,
+                                const std::vector<uint8_t>& stream) {
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 1;
+    dc.allow_sw_fallback = 0;
+    ucodec_decoder* dec = nullptr;
+    std::vector<int64_t> out;
+    if (ucodec_decoder_create(&dc, &dec) != UCODEC_OK) return out;
+    FrameSink frames;
+    ucodec_decoder_set_ram_cb(
+        dec,
+        [](const ucodec_frame* f, void* user) { FrameSink::cb(f, user); },
+        &frames);
+    int64_t pts = 0;
+    const auto aus =
+        std::strcmp(codec, "hevc") == 0
+            ? split_annexb_aus_hevc(stream.data(), stream.size())
+            : split_annexb_aus(stream.data(), stream.size());
+    for (const std::vector<uint8_t>& au : aus) {
+        ucodec_decoder_decode(dec, au.data(), (int)au.size(), pts);
+        ++pts;
+    }
+    ucodec_decoder_flush(dec);
+    ucodec_decoder_destroy(dec);
+    for (const auto& f : frames.frames) out.push_back(f.pts);
+    return out;
+}
+
+/* The same stream through the software decoder. Used where the va VLD
+ * leg has a known mid-stream limitation: a same-size SPS content change
+ * that introduces B-frames (a va encoder segment followed by a software
+ * recording segment) makes the va DPB deliver only one picture of the
+ * new segment (TECH-DEBT TD-29). The encoder-side fallback contract is
+ * asserted on the packets themselves; this leg proves the mixed stream
+ * is a complete, decodable stream. */
+std::vector<int64_t> sw_decode_pts(const char* codec,
+                                   const std::vector<uint8_t>& stream) {
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    ucodec_decoder* dec = nullptr;
+    std::vector<int64_t> out;
+    if (ucodec_decoder_create(&dc, &dec) != UCODEC_OK) return out;
+    FrameSink frames;
+    ucodec_decoder_set_ram_cb(
+        dec,
+        [](const ucodec_frame* f, void* user) { FrameSink::cb(f, user); },
+        &frames);
+    int64_t pts = 0;
+    const auto aus =
+        std::strcmp(codec, "hevc") == 0
+            ? split_annexb_aus_hevc(stream.data(), stream.size())
+            : split_annexb_aus(stream.data(), stream.size());
+    for (const std::vector<uint8_t>& au : aus) {
+        ucodec_decoder_decode(dec, au.data(), (int)au.size(), pts);
+        ++pts;
+    }
+    ucodec_decoder_flush(dec);
+    ucodec_decoder_destroy(dec);
+    for (const auto& f : frames.frames) out.push_back(f.pts);
+    return out;
+}
+
+void va_runtime_fallback_case(const char* codec) {
+    const bool hevc = std::strcmp(codec, "hevc") == 0;
+    if (hevc ? !va_hevc_available() : !va_h264_available())
+        UC_SKIP_NO_HW("va", "no VAAPI VLD on this machine");
+
+    constexpr int kFrames = 12, kSwitch = 6;
+    ucodec_enc_config ec{};
+    ec.codec = codec;
+    ec.width = 320;
+    ec.height = 240;
+    ec.fps = 30;
+    ec.bitrate = 4000000;
+    ec.low_latency = 1;
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&ec, &enc));
+    if (ucodec_encoder_get_path(enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(enc);
+        ucodec_encoder_destroy(enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+
+    VaFallbackSink sink;
+    YuvFrame src;
+    src.alloc(320, 240);
+    for (int i = 0; i < kFrames; ++i) {
+        if (i == kSwitch) ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+        src.fill(i);
+        src.frame.pts = i;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaFallbackSink::cb, &sink))
+            << "frame " << i;
+    }
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, VaFallbackSink::cb, &sink));
+
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(enc));
+    const char* why = ucodec_encoder_get_path_reason(enc);
+    ASSERT_NE(nullptr, why);
+    EXPECT_NE(nullptr, std::strstr(why, "-> sw fallback")) << why;
+    EXPECT_NE(nullptr, std::strstr(why, "hw-failed(va")) << why;
+    ucodec_encoder_destroy(enc);
+
+    /* Every picture exactly once; 0..11 all present (LL: the va session
+     * buffered nothing). dts == pts survives the switch. */
+    std::set<int64_t> pts;
+    std::map<int64_t, int> keys_per_pts;
+    for (const auto& s : sink.segs) {
+        pts.insert(s.pts);
+        if (s.key) ++keys_per_pts[s.pts];
+        EXPECT_EQ(s.pts, s.dts) << "LL dts == pts at " << s.pts;
+    }
+    for (int64_t i = 0; i < kFrames; ++i)
+        ASSERT_EQ(1u, pts.count(i)) << "picture " << i;
+    ASSERT_EQ(2u, keys_per_pts.size());
+    EXPECT_EQ(1, keys_per_pts[0]);
+    EXPECT_EQ(1, keys_per_pts[kSwitch]);
+
+    /* The mixed stream (va segment + software segment) decodes on the va
+     * VLD leg with every picture in presentation order. */
+    const auto dec_pts = va_vld_pts(codec, sink.stream);
+    ASSERT_EQ(static_cast<size_t>(kFrames), dec_pts.size());
+    for (size_t i = 0; i < dec_pts.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), dec_pts[i]) << "decode pts " << i;
+}
+
+} // namespace
+
+TEST(VaDirectCrossval, RuntimeFallbackH264) {
+    va_runtime_fallback_case("h264");
+}
+
+TEST(VaDirectCrossvalHevc, RuntimeFallbackHevc) {
+    va_runtime_fallback_case("hevc");
+}
+
+/* Recording shape: the va session delivers dts == pts while the rebuilt
+ * x264 recording session derives dts from its own reorder window (below
+ * the va values). The public layer shifts the resumed segment by one
+ * constant so decode order stays strictly increasing; no picture is lost
+ * (the va encoder buffered nothing) and the switch frame is the key
+ * picture of the resumed stream. */
+TEST(VaDirectCrossval, RuntimeFallbackRecordingH264) {
+    if (!va_h264_available())
+        UC_SKIP_NO_HW("va", "no VAAPI VLD on this machine");
+
+    constexpr int kFrames = 20, kSwitch = 10;
+    ucodec_enc_config ec{};
+    ec.codec = "h264";
+    ec.width = 320;
+    ec.height = 240;
+    ec.fps = 30;
+    ec.bitrate = 4000000;
+    ec.low_latency = 0; /* recording: B-frames allowed on the software leg */
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&ec, &enc));
+    if (ucodec_encoder_get_path(enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(enc);
+        ucodec_encoder_destroy(enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+
+    VaFallbackSink sink;
+    YuvFrame src;
+    src.alloc(320, 240);
+    for (int i = 0; i < kFrames; ++i) {
+        if (i == kSwitch) ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+        src.fill(i);
+        src.frame.pts = i;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaFallbackSink::cb, &sink))
+            << "frame " << i;
+    }
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, VaFallbackSink::cb, &sink));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(enc));
+    EXPECT_NE(nullptr, std::strstr(ucodec_encoder_get_path_reason(enc),
+                                   "-> sw fallback"));
+    ucodec_encoder_destroy(enc);
+
+    std::set<int64_t> pts;
+    std::map<int64_t, int> keys_per_pts;
+    for (size_t i = 0; i < sink.segs.size(); ++i) {
+        const auto& s = sink.segs[i];
+        pts.insert(s.pts);
+        if (s.key) ++keys_per_pts[s.pts];
+        if (i > 0) {
+            EXPECT_LT(sink.segs[i - 1].dts, s.dts)
+                << "dts not increasing at packet " << i;
+        }
+    }
+    for (int64_t i = 0; i < kFrames; ++i)
+        ASSERT_EQ(1u, pts.count(i)) << "picture " << i;
+    ASSERT_EQ(2u, keys_per_pts.size());
+    EXPECT_EQ(1, keys_per_pts[0]);
+    EXPECT_EQ(1, keys_per_pts[kSwitch]);
+
+    /* Software leg: a same-size SPS content change that introduces
+     * B-frames is a known va VLD limitation (TD-29), so the "the mixed
+     * stream is complete and decodable" assertion runs on the software
+     * decoder. */
+    auto dec_pts = sw_decode_pts("h264", sink.stream);
+    ASSERT_EQ(static_cast<size_t>(kFrames), dec_pts.size());
+    std::sort(dec_pts.begin(), dec_pts.end());
+    for (size_t i = 0; i < dec_pts.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), dec_pts[i]) << "decode pts " << i;
 }

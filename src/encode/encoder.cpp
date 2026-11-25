@@ -7,6 +7,16 @@
  * registry) is tried engine by engine under prefer_hw; probe gates each
  * engine (skipped engines explain themselves in path_reason, never
  * silently), allow_sw_fallback denies the software leg by engine kind.
+ *
+ * Runtime fallback (P1-3, docs/API.md): a hardware session that answers
+ * HW_FAILED/SW_FAILED is rebuilt on the codec row's software engine,
+ * exactly once, when allow_sw_fallback is set. A picture the failing
+ * engine never delivered is encoded by the fresh software session (its
+ * first picture is a key picture by construction); a picture that was
+ * already delivered is not submitted twice - the next picture carries
+ * the forced IDR instead. Frames still buffered inside the failed
+ * hardware session are lost (there is no way to drain a broken encoder),
+ * so the switch is a stream discontinuity and path_reason says why.
  */
 #include "encoder_impl.h"
 
@@ -16,15 +26,32 @@
 #include "../common/uc_log.h"
 #include "../engine/engine_registry.h"
 
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include <new>
 
 struct ucodec_encoder {
-    ucodec::EncConfig cfg;
+    ucodec::EncConfig cfg; /* cfg.bitrate tracks the live target (P1-2) */
     std::unique_ptr<ucodec::IEncoderImpl> impl;
     ucodec_path path = UCODEC_PATH_SW;
     std::string path_reason;
+    /* ---- P1-3 runtime fallback state ---- */
+    bool switched_to_sw = false;   /* one rebuild per session, like decode */
+    int injected_failures = 0;     /* UCODEC_INJECT_ENCODE_HW_FAIL window */
+    int injected_after_output = 0; /* ..._FAIL_AFTER_OUTPUT window */
+    /* dts continuity across the switch: a fresh software session derives
+     * dts from the pictures it sees, which can land below the last dts
+     * the failed session delivered (VA delivers dts==pts, x264 recording
+     * delivers pts-2). The resumed segment carries one constant shift so
+     * decode order stays strictly increasing for the muxer; the shift is
+     * zero whenever the new dts already continues the old ones (always
+     * the case for low_latency sessions, keeping dts == pts). */
+    bool bias_pending = false;
+    int64_t dts_bias = 0;
+    bool has_last_dts = false;
+    int64_t last_dts = 0;
 };
 
 namespace ucodec {
@@ -63,6 +90,94 @@ bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
     out->low_latency = c->low_latency != 0;
     out->prefer_hw = c->prefer_hw != 0;
     out->allow_sw_fallback = c->allow_sw_fallback != 0;
+    return true;
+}
+
+/* Per-call packet wrapper (P1-3). It counts how many packets the impl
+ * delivered for *this* picture (the caller's frame pts), so the fallback
+ * machine can tell "the engine failed before delivering this frame"
+ * (re-submit it on software) from "it failed after delivering it"
+ * (re-submitting would duplicate - the next picture carries the IDR).
+ * It also applies the post-switch dts bias below. */
+struct EncCbCtx {
+    ucodec_encoder* enc = nullptr;
+    ucodec_packet_cb user_cb = nullptr;
+    void* user = nullptr;
+    int64_t frame_pts = INT64_MIN; /* flush: no per-picture counting */
+    int packets_for_frame = 0;
+};
+
+void enc_cb_trampoline(const uint8_t* data, int size, int64_t pts,
+                       int64_t dts, int key, void* user) {
+    auto* c = static_cast<EncCbCtx*>(user);
+    ucodec_encoder* enc = c->enc;
+    if (c->frame_pts != INT64_MIN && pts == c->frame_pts)
+        ++c->packets_for_frame;
+    if (enc->bias_pending) {
+        enc->bias_pending = false;
+        enc->dts_bias = 0;
+        if (enc->has_last_dts && enc->last_dts + 1 > dts) {
+            enc->dts_bias = enc->last_dts + 1 - dts;
+            ULOG_INFO("encoder: dts bias +%lld across the path switch",
+                      static_cast<long long>(enc->dts_bias));
+        }
+    }
+    const int64_t out_dts = dts + enc->dts_bias;
+    enc->last_dts = out_dts;
+    enc->has_last_dts = true;
+    if (c->user_cb) c->user_cb(data, size, pts, out_dts, key, c->user);
+}
+
+/* P1-3: rebuild the session on the codec row's software engine slot
+ * (same row lookup the create chain and the decoder's error machine
+ * use). Called only after the caller decided the hardware path is
+ * unhealthy. The failed impl is replaced only when the rebuild actually
+ * succeeded; a denied or failed rebuild leaves the session exactly as
+ * it was and appends the reason once. Returns true on success. */
+bool maybe_fallback_to_sw(ucodec_encoder* enc, const std::string& why) {
+    if (enc->switched_to_sw) return false;
+    if (enc->path != UCODEC_PATH_VAAPI && enc->path != UCODEC_PATH_NVENC)
+        return false;
+    /* One note per failure class: the why string carries the frame pts,
+     * so matching it would append a note for every failed frame. */
+    const bool denied_note =
+        enc->path_reason.find("(sw fallback denied)") != std::string::npos;
+    if (!enc->cfg.allow_sw_fallback) {
+        if (!denied_note)
+            enc->path_reason += "; " + why + " (sw fallback denied)";
+        ULOG_WARN("encoder: %s (sw fallback denied)", why.c_str());
+        return false;
+    }
+
+    const CodecDesc* row = find_codec(enc->cfg.codec);
+    const EngineDesc* swd = row ? sw_chain_engine(*row, true) : nullptr;
+    std::string reason;
+    std::unique_ptr<IEncoderImpl> sw;
+    if (swd && swd->create_encoder) {
+        /* cfg.bitrate carries the live target: a P1-2 retarget that the
+         * failed session had not applied yet is honored by the rebuilt
+         * session (the target applies from the next submission). */
+        sw = swd->create_encoder(swd->id, enc->cfg, probe_cached(), &reason);
+    } else {
+        reason = "no software encoder in the codec chain";
+    }
+    if (!sw) {
+        if (enc->path_reason.find("(sw fallback failed") == std::string::npos)
+            enc->path_reason +=
+                "; " + why + " (sw fallback failed: " + reason + ")";
+        ULOG_ERROR("encoder: %s (sw fallback failed: %s)", why.c_str(),
+                   reason.c_str());
+        return false;
+    }
+
+    enc->impl = std::move(sw);
+    enc->path = UCODEC_PATH_SW;
+    enc->switched_to_sw = true;
+    enc->bias_pending = true;
+    enc->path_reason = why + " -> sw fallback";
+    ULOG_WARN("encoder: %s; pictures buffered in the failed session are "
+              "lost, the stream resumes at a key picture",
+              enc->path_reason.c_str());
     return true;
 }
 
@@ -200,13 +315,97 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
     return UCODEC_OK;
 }
 
+namespace ucodec {
+
+/* RAM submission body (P1-3): the fallback machine lives here; the
+ * DMA-BUF entry point has its own wrapper because that input kind never
+ * falls back. */
+static ucodec_status encode_ram_common(ucodec_encoder* enc,
+                                       const ucodec_frame* frame,
+                                       ucodec_packet_cb cb, void* user) {
+    EncCbCtx ctx{enc, cb, user, frame->pts};
+    const bool on_hw = enc->path != UCODEC_PATH_SW;
+
+    /* Internal test hook (docs/TESTING.md): the next N submissions fail
+     * the way a broken hw session would - before the impl sees the
+     * frame. Read per call so a test can arm it at a chosen frame. */
+    const char* inject_env = ::getenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    const int inject = inject_env ? std::atoi(inject_env) : 0;
+    const bool injected = inject > 0 && enc->injected_failures < inject;
+    ucodec_status st;
+    if (injected) {
+        ++enc->injected_failures;
+        st = UCODEC_ERR_HW_FAILED;
+    } else {
+        st = enc->impl->encode_ram(frame, enc_cb_trampoline, &ctx);
+    }
+
+    /* Internal test hook: the next N failures land *after* the engine
+     * delivered this picture (NVENC drains earlier ready frames, then a
+     * lock can fail). Only meaningful on a hardware session - on a
+     * software session there would be nothing to rebuild. */
+    const char* after_env =
+        ::getenv("UCODEC_INJECT_ENCODE_FAIL_AFTER_OUTPUT");
+    const int after = after_env ? std::atoi(after_env) : 0;
+    bool after_output = false;
+    if (!injected && on_hw && st == UCODEC_OK && after > 0 &&
+        enc->injected_after_output < after && ctx.packets_for_frame > 0) {
+        ++enc->injected_after_output;
+        st = UCODEC_ERR_HW_FAILED;
+        after_output = true;
+    }
+
+    if (st != UCODEC_ERR_HW_FAILED && st != UCODEC_ERR_SW_FAILED) return st;
+
+    /* Runtime fallback (P1-3): only a hardware session can lose its
+     * path. A software failure is reported as-is - there is no second
+     * hop. UNSUPPORTED/INVALID_ARG never reach this machine: they are
+     * input-shape answers, not path health. */
+    if (!on_hw) return st;
+
+    std::string why = "hw-failed(";
+    why += enc->impl->engine_id();
+    why += " @ pts=" + std::to_string(frame->pts) + "): ";
+    if (injected || after_output)
+        why += "injected";
+    else if (!enc->impl->last_error().empty())
+        why += enc->impl->last_error();
+    else
+        why += "engine error";
+    if (!maybe_fallback_to_sw(enc, why)) return st;
+
+    if (ctx.packets_for_frame > 0) {
+        /* The picture already reached the callback before the path
+         * broke; submitting it to the new session would duplicate it.
+         * The next picture becomes the resumed stream's first key
+         * picture instead. */
+        if (enc->impl->request_keyframe() != UCODEC_OK) {
+            /* No shipped software engine refuses (P1-1: all implement
+             * the knob); a future slot that does leaves the resumed
+             * segment without a forced IDR - say so instead of hiding
+             * it. */
+            enc->path_reason +=
+                "; forced IDR after fallback refused: " +
+                enc->impl->last_error();
+            ULOG_WARN("encoder: %s", enc->path_reason.c_str());
+        }
+        return UCODEC_OK;
+    }
+    /* Nothing for this picture reached the callback: encode it on the
+     * fresh software session. Its first picture is a key picture by
+     * construction (measured for every shipped software engine). */
+    return enc->impl->encode_ram(frame, enc_cb_trampoline, &ctx);
+}
+
+} // namespace ucodec
+
 extern "C" ucodec_status ucodec_encoder_encode_ram(
     ucodec_encoder* enc, const ucodec_frame* frame,
     ucodec_packet_cb on_packet, void* user) {
     if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
     if (!frame) return UCODEC_ERR_INVALID_ARG;
     if (!on_packet) return UCODEC_ERR_INVALID_ARG;
-    return enc->impl->encode_ram(frame, on_packet, user);
+    return ucodec::encode_ram_common(enc, frame, on_packet, user);
 }
 
 extern "C" ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
@@ -214,7 +413,11 @@ extern "C" ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
                                                void* user) {
     if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
     if (!on_packet) return UCODEC_ERR_INVALID_ARG;
-    return enc->impl->flush(on_packet, user);
+    /* Flush packets go through the same wrapper (dts bias after a
+     * fallback); no fallback is attempted from flush - a broken session
+     * has nothing left to encode, so the status is reported as-is. */
+    ucodec::EncCbCtx ctx{enc, on_packet, user, INT64_MIN};
+    return enc->impl->flush(ucodec::enc_cb_trampoline, &ctx);
 }
 
 extern "C" ucodec_status ucodec_encoder_encode_dmabuf(
@@ -222,13 +425,33 @@ extern "C" ucodec_status ucodec_encoder_encode_dmabuf(
     ucodec_packet_cb on_packet, void* user) {
     if (!ucodec::handle_registry_contains(enc)) return UCODEC_ERR_INVALID_ARG;
     if (!frame || !on_packet) return UCODEC_ERR_INVALID_ARG;
-    const ucodec_status st = enc->impl->encode_dmabuf(frame, on_packet, user);
+    /* The P1-3 test hook covers DMA-BUF submissions too: the point of the
+     * leg is that this input kind never rebuilds on software. */
+    const char* inject_env = ::getenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    const int inject = inject_env ? std::atoi(inject_env) : 0;
+    ucodec_status st;
+    if (inject > 0 && enc->injected_failures < inject) {
+        ++enc->injected_failures;
+        st = UCODEC_ERR_HW_FAILED;
+    } else {
+        ucodec::EncCbCtx ctx{enc, on_packet, user, frame->pts};
+        st = enc->impl->encode_dmabuf(frame, ucodec::enc_cb_trampoline, &ctx);
+    }
     /* Non-VAAPI paths take system memory only (S2/S4 decisions): say so
      * in the log instead of leaving a bare UNSUPPORTED. The session stays
      * fully usable for encode_ram. */
     if (st == UCODEC_ERR_UNSUPPORTED && enc->path != UCODEC_PATH_VAAPI) {
         ULOG_INFO("encoder: dmabuf input not supported on the %s path",
                   enc->path == UCODEC_PATH_NVENC ? "nvenc" : "software");
+    }
+    /* DMA-BUF input has no software hop (a software session cannot import
+     * the descriptor), so a broken hardware session reports the failure
+     * instead of rebuilding - P1-3 keeps that leg honest. */
+    if (st == UCODEC_ERR_HW_FAILED && enc->path != UCODEC_PATH_SW) {
+        const char note[] = "hw encode failed (dmabuf input has no sw fallback)";
+        if (enc->path_reason.find(note) == std::string::npos)
+            enc->path_reason += std::string("; ") + note;
+        ULOG_WARN("encoder: %s", note);
     }
     return st;
 }
@@ -256,12 +479,15 @@ extern "C" ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc,
         return UCODEC_ERR_INVALID_ARG;
     }
     const ucodec_status st = enc->impl->set_bitrate(bps);
-    if (st == UCODEC_ERR_UNSUPPORTED) {
-        ULOG_INFO("encoder: bitrate retarget not supported on engine %s",
-                  enc->impl->engine_id());
-    } else if (st == UCODEC_OK) {
+    if (st == UCODEC_OK) {
+        /* The live target follows the accepted retarget: a later P1-3
+         * rebuild opens the software session with this bitrate. */
+        enc->cfg.bitrate = bps;
         ULOG_INFO("encoder: %s target bitrate -> %lld bps",
                   enc->impl->engine_id(), static_cast<long long>(bps));
+    } else if (st == UCODEC_ERR_UNSUPPORTED) {
+        ULOG_INFO("encoder: bitrate retarget not supported on engine %s",
+                  enc->impl->engine_id());
     } else {
         ULOG_WARN("encoder: %s bitrate retarget failed: %s",
                   enc->impl->engine_id(), enc->impl->last_error().c_str());

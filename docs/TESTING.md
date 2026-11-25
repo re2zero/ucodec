@@ -107,17 +107,17 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 |---|---|---|---|---|
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
 | 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe`/`set_bitrate` = `UNSUPPORTED`；`set_bitrate` 越界（0/负/2^31/INT64_MAX）与销毁后句柄 → `INVALID_ARG` |
-| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op） |
+| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
 | 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k` |
-| 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；无硬件 SKIP |
-| 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期 |
+| 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提）；无硬件 SKIP |
+| 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变） |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
 | 8 | `format_map` | unit | 无 | plane_count/格式映射 |
 | 9-12 | `fallback_hw_ok/no_hw/hw_fail/dmabuf_no_hw` | unit | 视形态 | 三态回退/禁止回退/DMABUF 无 SW |
 | 13 | `va_h264_host` | host | 无 | SPS/PPS/DPB/切片解析 + 语料 |
 | 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
 | 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料（altref 用 2-pass 才真出隐藏 ARF 子帧） |
-| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环）；动态码率（h264/hevc 窗口跟随、无额外 IDR、VA VLD 回环） |
+| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环）；动态码率（h264/hevc 窗口跟随、无额外 IDR、VA VLD 回环）；**运行期回退**（h264/hevc LL 混合流 VA VLD 回环；h264 录屏 dts 偏移 +2、SW 解码腿） |
 | 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
 | 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
@@ -211,7 +211,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 连续错误/错误密度回退 | ✅ | 切换 reason/路径可见 |
 | 硬件首包 `UNSUPPORTED` | ⚠️ | 链继续到下一引擎（TD-21） |
 | “OK + 连续 0 帧”静默会话 | ✅ | 看门狗（64 包）回退/报错；reason 含 `no-output-watchdog=64` |
-| 编码器运行期硬件失败 | ❌ | SW 重建/明确 HW_FAILED（TD-12） |
+| 编码器运行期硬件失败 | ✅ | 软件重建一次：未交付帧重提（新会话首帧 key）、已交付帧不重提（下一帧强制 IDR）、`dts` 跨会话严格递增（常量偏移）、DMABUF 输入不回退；禁止回退/重建失败原样报错。SW-only 机断言不误触发 |
 | 错误注入不误伤坏输入 | ✅ | 转换期 `INVALID_ARG` 不进健康计数 |
 
 ### 5.5 资源与生命周期
@@ -249,6 +249,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 关键帧请求 | ✅ | 全引擎：目标帧 `key=1`、`dts` 单调、LL `dts==pts`、解码回环（SW 四路 + NVENC 真机 + Intel VA 真机；SVT-AV1 1.7 用会话重启） |
 | LL 逐帧交付 | ✅ | h264/hevc/vp9 每个 encode 调用出包（libvpx 显式 lag=0；SVT-AV1 保留 PPCS 流水线，按回环断言） |
 | 动态码率/RC 重配 | ✅ | 7 引擎：libvpx/NVENC/VA 原地改参；x264/x265/SVT-AV1 会话重启（库不支持运行期 ABR 改目标，实测见 API.md）。窗口跟随、不丢帧、`dts` 单调、LL `dts==pts`；framerate/RC-mode 重配仍未提供 |
+| 运行期回退（注入） | ✅ | `UCODEC_INJECT_ENCODE_HW_FAIL` 在任意机器可复现：SW 会话只报错不重建；NVENC（P600，LL/录屏/禁止回退/交付后失败）与 Intel VA（h264/hevc LL、h264 录屏 dts 偏移 +2）重建软件腿。断言失败帧恰交付一次、续传 key、`dts` 严格递增、混合流可解码；DMABUF 输入 `HW_FAILED` 且路径不变 |
 | 10-bit 输入/输出 | ❌ | x265/SVT 先行（TD-10） |
 | 奇数尺寸/最小尺寸 | ⚠️ | 各引擎明确拒绝 |
 
@@ -283,7 +284,11 @@ HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。
    （`va`/`nv`/`egl` 或其列表），硬件腿 SKIP 视为失败。
 3. **环境覆盖**：`UCODEC_RENDER_NODE`、`LIBVA_DRIVER_NAME=iHD`、
    `UCODEC_FORCE_NO_HW`、`UCODEC_FORCE_HW_FAIL`、`UCODEC_INJECT_*`
-   （`UCODEC_INJECT_DECODE_ERRORS` / `UCODEC_INJECT_SILENT_DECODE`）、
+   （解码：`UCODEC_INJECT_DECODE_ERRORS` / `UCODEC_INJECT_SILENT_DECODE`；
+   编码：`UCODEC_INJECT_ENCODE_HW_FAIL=N`（arm 之后的前 N 次提交按“硬件会话坏了”
+   返回 `HW_FAILED`，impl 不被调用）、
+   `UCODEC_INJECT_ENCODE_FAIL_AFTER_OUTPUT=N`（arm 之后前 N 次**已交付本帧**的
+   硬件提交改判为失败，用于钉住“不重提、下一帧强制 IDR”分支））、
    `UCODEC_LOG` 按测试需要设置；不要用环境变量掩盖真实失败。
 4. **长稳**：ctest 默认 60s/相；取证跑用 `UCODEC_SOAK_SECS=600` /
    `UCODEC_RA_SECS=600`，≥10min/相，独占 CPU。

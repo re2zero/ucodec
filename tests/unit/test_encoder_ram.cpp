@@ -973,3 +973,72 @@ TEST(EncoderRam, Nv12InputAccepted) {
               ucodec_encoder_encode_ram(e, &f, PacketSink::cb, &sink));
     ucodec_encoder_destroy(e);
 }
+
+/* ---- P1-3: runtime fallback injection on a software session ----------
+ *
+ * UCODEC_INJECT_ENCODE_HW_FAIL makes the next N submissions answer
+ * HW_FAILED before the impl runs - the shape of a hw session that breaks
+ * mid-stream. On a software session there is no second hop: the failure
+ * must surface as-is (one lost picture each), the path must stay SW, no
+ * fallback marker may appear in the reason, and the session must keep
+ * encoding once the injection window is over. This is the honest
+ * no-false-positive half of the machine; the hw half (rebuild, forced
+ * IDR, no duplicates) lives in the NVENC/VA suites. */
+TEST(EncoderRam, InjectHwFailOnSwSessionReportsAndContinues) {
+    ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "2", 1);
+
+    ucodec_enc_config c{};
+    c.codec = "h264";
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 800000;
+    c.low_latency = 1;
+    c.prefer_hw = 0; /* forced software: nothing to fall back to */
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    int failures = 0;
+    for (int i = 0; i < 10; ++i) {
+        yuv.fill(i);
+        const ucodec_status st = ucodec_encoder_encode_ram(
+            e, &yuv.frame, ucodec_test::PacketSink::cb, &sink);
+        if (st != UCODEC_OK) {
+            EXPECT_EQ(UCODEC_ERR_HW_FAILED, st) << "frame " << i;
+            ++failures;
+        }
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, ucodec_test::PacketSink::cb,
+                                              &sink));
+
+    EXPECT_EQ(2, failures) << "exactly the injected submissions report";
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    const char* why = ucodec_encoder_get_path_reason(e);
+    ASSERT_NE(nullptr, why);
+    EXPECT_EQ(nullptr, std::strstr(why, "sw fallback"))
+        << "no rebuild may be attempted from a software session, got: "
+        << why;
+
+    /* Injection window is over; every later frame is delivered and the
+     * stream still decodes (the two injected pictures are the only
+     * losses, and they were reported). */
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    std::vector<int64_t> pts;
+    for (const auto& p : sink.packets) pts.push_back(p.pts);
+    std::sort(pts.begin(), pts.end());
+    ASSERT_EQ(8u, pts.size());
+    for (size_t i = 0; i < pts.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i + 2), pts[i]);
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+
+    const auto frames = decode_sw_stream("h264", sink.packets);
+    ASSERT_EQ(8u, frames.size());
+    ucodec_encoder_destroy(e);
+}

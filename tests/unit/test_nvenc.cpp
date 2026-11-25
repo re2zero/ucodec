@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <set>
 #include <vector>
 
 using namespace ucodec_test;
@@ -497,4 +498,369 @@ TEST(Nvenc, BitrateReconfigureRecording) {
     ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
     ucodec_decoder_destroy(d);
     ASSERT_EQ(20u, fs.frames.size());
+}
+
+/* ---------------- P1-3: runtime fallback on NVENC sessions -------------
+ *
+ * UCODEC_INJECT_ENCODE_HW_FAIL makes the next submission answer
+ * HW_FAILED before the impl runs (a hw session breaking mid-stream).
+ * With allow_sw_fallback=1 the public layer must rebuild on the codec
+ * row's software engine, hand the *same* picture to it when nothing was
+ * delivered (its first picture is a key picture), keep dts strictly
+ * increasing, and report the switch through get_path/get_path_reason.
+ * The failed NVENC session buffered nothing in low_latency mode, so no
+ * picture may be lost. */
+
+namespace {
+
+/* SW round trip for a packet sequence; returns the delivered frames. */
+std::vector<FrameSink::Frame> decode_packets_sw(
+    const char* codec, const std::vector<Packet>& packets) {
+    FrameSink fs;
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    if (ucodec_decoder_create(&dc, &d) != UCODEC_OK) return fs.frames;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : packets)
+        ucodec_decoder_decode(d, p.bytes.data(), (int)p.bytes.size(), p.pts);
+    ucodec_decoder_flush(d);
+    ucodec_decoder_destroy(d);
+    return fs.frames;
+}
+
+/* Creates an NVENC-only session (VAAPI must not answer first). */
+ucodec_encoder* make_nvenc_session(const ucodec_enc_config& cfg) {
+    ucodec_encoder* e = nullptr;
+    if (ucodec_encoder_create(&cfg, &e) != UCODEC_OK) return nullptr;
+    return e;
+}
+
+} // namespace
+
+TEST(Nvenc, RuntimeFallbackLowLatency) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    constexpr int kFrames = 20, kSwitch = 10;
+    ucodec_enc_config c = enc_cfg("h264");
+    ucodec_encoder* e = make_nvenc_session(c);
+    ASSERT_NE(nullptr, e);
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < kFrames; ++i) {
+        if (i == kSwitch) ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    const char* why = ucodec_encoder_get_path_reason(e);
+    ASSERT_NE(nullptr, why);
+    EXPECT_NE(nullptr, std::strstr(why, "-> sw fallback")) << why;
+    EXPECT_NE(nullptr, std::strstr(why, "nvenc")) << why;
+    ucodec_encoder_destroy(e);
+
+    /* Every picture exactly once (the failing frame was re-submitted to
+     * the fresh software session, not dropped). */
+    ASSERT_EQ(static_cast<size_t>(kFrames), sink.packets.size());
+    std::vector<int64_t> pts;
+    std::vector<int64_t> key_pts;
+    for (const auto& p : sink.packets) {
+        pts.push_back(p.pts);
+        if (p.key) key_pts.push_back(p.pts);
+    }
+    std::sort(pts.begin(), pts.end());
+    for (int64_t i = 0; i < kFrames; ++i)
+        ASSERT_EQ(i, pts[static_cast<size_t>(i)]);
+    /* Key pictures: frame 0 (NVENC session start) and the switch frame
+     * (fresh software session's first picture). */
+    std::sort(key_pts.begin(), key_pts.end());
+    ASSERT_EQ(2u, key_pts.size());
+    EXPECT_EQ(0, key_pts[0]);
+    EXPECT_EQ(kSwitch, key_pts[1]);
+    /* Low latency keeps dts == pts across the switch, strictly increasing. */
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts) << i;
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+
+    EXPECT_EQ(static_cast<size_t>(kFrames),
+              decode_packets_sw("h264", sink.packets).size());
+}
+
+/* Recording shape (bf=3): the failed NVENC session may hold pictures in
+ * its reorder window - they are lost with the session (documented
+ * discontinuity). Everything submitted from the switch on must arrive
+ * exactly once, the switch frame is the resumed stream's key picture,
+ * and the gap stays inside the reorder window. */
+TEST(Nvenc, RuntimeFallbackRecording) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    constexpr int kFrames = 20, kSwitch = 10;
+    ucodec_enc_config c = enc_cfg("h264");
+    c.low_latency = 0;
+    ucodec_encoder* e = make_nvenc_session(c);
+    ASSERT_NE(nullptr, e);
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < kFrames; ++i) {
+        if (i == kSwitch) ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    const char* why = ucodec_encoder_get_path_reason(e);
+    ASSERT_NE(nullptr, why);
+    EXPECT_NE(nullptr, std::strstr(why, "-> sw fallback")) << why;
+    ucodec_encoder_destroy(e);
+
+    /* Delivered set: a contiguous prefix from 0, then the complete
+     * suffix from the switch point. Every pts at most once. */
+    std::set<int64_t> delivered;
+    std::vector<int64_t> pts;
+    std::vector<int64_t> key_pts_seen;
+    for (const auto& p : sink.packets) {
+        ASSERT_TRUE(delivered.insert(p.pts).second)
+            << "duplicate pts " << p.pts;
+        pts.push_back(p.pts);
+        if (p.key) key_pts_seen.push_back(p.pts);
+    }
+    int64_t prefix = 0;
+    while (delivered.count(prefix) && prefix < kSwitch) ++prefix;
+    const int64_t lost = kSwitch - prefix;
+    EXPECT_LE(lost, 4) << "reorder window is bf=3, lost " << lost;
+    for (int64_t p = kSwitch; p < kFrames; ++p)
+        EXPECT_EQ(1u, delivered.count(p)) << "picture " << p << " lost";
+    EXPECT_EQ(1u, delivered.count(0));
+
+    /* Exactly one key at the switch: the re-submitted picture starts the
+     * software session (frame 0's key belongs to the NVENC session). */
+    std::sort(key_pts_seen.begin(), key_pts_seen.end());
+    for (int64_t k : key_pts_seen)
+        EXPECT_TRUE(k == 0 || k == kSwitch) << "unexpected key " << k;
+    EXPECT_EQ(1, std::count(key_pts_seen.begin(), key_pts_seen.end(), 0));
+    EXPECT_EQ(1, std::count(key_pts_seen.begin(), key_pts_seen.end(), kSwitch));
+
+    /* Decode order keeps increasing across the documented gap; the
+     * stream decodes with exactly the delivered pictures. */
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts) << i;
+    const auto frames = decode_packets_sw("h264", sink.packets);
+    ASSERT_EQ(delivered.size(), frames.size());
+}
+
+/* allow_sw_fallback=0: the failure is reported, the hw path stays put
+ * (the injected call never reached the impl, so the session keeps
+ * working once the window is over), and the reason names the denial. */
+TEST(Nvenc, RuntimeFallbackDenied) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    ucodec_enc_config c = enc_cfg("h264");
+    c.allow_sw_fallback = 0;
+    ucodec_encoder* e = make_nvenc_session(c);
+    ASSERT_NE(nullptr, e);
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < 10; ++i) {
+        if (i == 5) ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+        yuv.fill(i);
+        const ucodec_status st = ucodec_encoder_encode_ram(
+            e, &yuv.frame, PacketSink::cb, &sink);
+        if (i == 5)
+            EXPECT_EQ(UCODEC_ERR_HW_FAILED, st);
+        else
+            EXPECT_EQ(UCODEC_OK, st) << "frame " << i;
+    }
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+
+    EXPECT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e))
+        << "fallback denied: the path must not change";
+    const char* why = ucodec_encoder_get_path_reason(e);
+    ASSERT_NE(nullptr, why);
+    EXPECT_NE(nullptr, std::strstr(why, "sw fallback denied")) << why;
+    /* Nine of ten pictures arrived; the failing submission is the one
+     * loss and it was reported. */
+    std::set<int64_t> pts;
+    for (const auto& p : sink.packets) pts.insert(p.pts);
+    EXPECT_EQ(0u, pts.count(5));
+    EXPECT_EQ(9u, pts.size());
+    ucodec_encoder_destroy(e);
+}
+
+/* Failure arriving *after* the engine delivered the picture (the shape
+ * of an NVENC drain that emits ready frames and then fails to lock the
+ * next one): the picture must not be submitted twice, and the next
+ * picture must carry the forced IDR of the rebuilt session. */
+TEST(Nvenc, RuntimeFallbackAfterOutput) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    constexpr int kFrames = 20, kSwitch = 10;
+    ucodec_enc_config c = enc_cfg("h264");
+    ucodec_encoder* e = make_nvenc_session(c);
+    ASSERT_NE(nullptr, e);
+    ASSERT_EQ(UCODEC_PATH_NVENC, ucodec_encoder_get_path(e));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < kFrames; ++i) {
+        if (i == kSwitch)
+            ::setenv("UCODEC_INJECT_ENCODE_FAIL_AFTER_OUTPUT", "1", 1);
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    ::unsetenv("UCODEC_INJECT_ENCODE_FAIL_AFTER_OUTPUT");
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    const char* why = ucodec_encoder_get_path_reason(e);
+    ASSERT_NE(nullptr, why);
+    EXPECT_NE(nullptr, std::strstr(why, "-> sw fallback")) << why;
+    ucodec_encoder_destroy(e);
+
+    /* No duplicate: frame 10 was delivered by NVENC before the failure,
+     * so 0..19 arrive exactly once (the software session starts at 11). */
+    ASSERT_EQ(static_cast<size_t>(kFrames), sink.packets.size());
+    std::vector<int64_t> pts;
+    std::vector<int64_t> key_pts;
+    for (const auto& p : sink.packets) {
+        pts.push_back(p.pts);
+        if (p.key) key_pts.push_back(p.pts);
+    }
+    std::sort(pts.begin(), pts.end());
+    for (int64_t i = 0; i < kFrames; ++i)
+        ASSERT_EQ(i, pts[static_cast<size_t>(i)]);
+    /* Keys: frame 0 and frame 11 (the first picture the rebuilt session
+     * encodes, forced by request_keyframe). */
+    std::sort(key_pts.begin(), key_pts.end());
+    ASSERT_EQ(2u, key_pts.size());
+    EXPECT_EQ(0, key_pts[0]);
+    EXPECT_EQ(kSwitch + 1, key_pts[1]);
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts) << i;
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+
+    EXPECT_EQ(static_cast<size_t>(kFrames),
+              decode_packets_sw("h264", sink.packets).size());
+}
+
+/* P1-2 x P1-3: a retarget accepted before the fallback must reach the
+ * rebuilt software session (the live target, not the create-time one).
+ * Same fallback shape twice; only the second run retargets to 4 Mbps
+ * before the switch, and its post-switch window must spend distinctly
+ * more bits. */
+TEST(Nvenc, RuntimeFallbackKeepsLiveBitrate) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_probe_result r;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    const ucodec_codec_caps* h264 = caps_for(r, "h264");
+    ASSERT_NE(nullptr, h264);
+    if (r.has_vaapi && h264->vaapi_enc)
+        GTEST_SKIP() << "VAAPI takes priority over NVENC here";
+
+    constexpr int kWarmup = 10, kWindow = 20;
+    auto run = [&](int64_t target, long long* bytes_out) -> bool {
+        ucodec_enc_config c = enc_cfg("h264");
+        c.bitrate = 200000;
+        ucodec_encoder* e = make_nvenc_session(c);
+        if (!e) return false;
+        if (ucodec_encoder_get_path(e) != UCODEC_PATH_NVENC) {
+            ucodec_encoder_destroy(e);
+            return false;
+        }
+        PacketSink sink;
+        YuvFrame yuv;
+        yuv.alloc(c.width, c.height);
+        for (int i = 0; i < kWarmup; ++i) {
+            fill_textured(&yuv, i);
+            if (ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                          &sink) != UCODEC_OK) {
+                ucodec_encoder_destroy(e);
+                return false;
+            }
+        }
+        if (target > 0 &&
+            ucodec_encoder_set_bitrate(e, target) != UCODEC_OK) {
+            ucodec_encoder_destroy(e);
+            return false;
+        }
+        for (int i = kWarmup; i < kWarmup + kWindow; ++i) {
+            if (i == kWarmup)
+                ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+            fill_textured(&yuv, i);
+            if (ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                          &sink) != UCODEC_OK) {
+                ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+                ucodec_encoder_destroy(e);
+                return false;
+            }
+        }
+        ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+        if (ucodec_encoder_flush(e, PacketSink::cb, &sink) != UCODEC_OK) {
+            ucodec_encoder_destroy(e);
+            return false;
+        }
+        const bool ok = ucodec_encoder_get_path(e) == UCODEC_PATH_SW;
+        ucodec_encoder_destroy(e);
+        long long bytes = 0;
+        for (const auto& p : sink.packets)
+            if (p.pts >= kWarmup) bytes += static_cast<long long>(p.bytes.size());
+        *bytes_out = bytes;
+        return ok;
+    };
+
+    long long low = 0, high = 0;
+    ASSERT_TRUE(run(0, &low));
+    ASSERT_TRUE(run(4000000, &high));
+    EXPECT_GT(low, 0);
+    EXPECT_GT(high, low * 2)
+        << "the rebuilt session kept the create-time target: low=" << low
+        << " high=" << high;
 }

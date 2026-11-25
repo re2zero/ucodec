@@ -89,7 +89,7 @@ VP9 P1/P3、AV1 P1/P2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。硬件门槛�
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # GBM/EGL 可用时 31 项；硬件腿诚实 SKIP
+cd build && ctest        # GBM/EGL 可用时 32 项；硬件腿诚实 SKIP
 ```
 
 门禁：默认 / NVENC+Werror / ASan 构建（测试数随构建形状变化）；
@@ -131,9 +131,12 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
 - 解码 PTS 按显示位交付；多帧包规则（VP9 超帧/show_existing、dav1d 多 TU、
   B 帧重排）均有测试钉死，语义见 API.md「PTS 语义」。
-- 编码器无运行期自动回退；关键帧请求与动态码率
-  （`ucodec_encoder_set_bitrate`，按引擎原地改参或内部会话重启）已提供，
-  见 API.md；无 framerate/RC-mode 重配、无 HDR/色彩元数据面。
+- 编码器运行期回退会把失败的硬件会话重建到同一 codec 行的软件引擎
+  （每会话一次；未交付的那一帧重新提交，不丢帧；续传首帧为关键帧，
+  `dts` 跨切换严格递增；失败会话内部缓冲的帧会丢失、产生流不连续，语义
+  见 API.md）。DMA-BUF 输入会话不回退。关键帧请求与动态码率
+  （`ucodec_encoder_set_bitrate`，按引擎原地改参或内部会话重启）已提供；
+  无 framerate/RC-mode 重配、无 HDR/色彩元数据面。
 - 默认构建直链 GPL x264/x265；GPL-free 构建开关尚未落地。
 - `src/parse/` provenance/许可审计未完成。
 

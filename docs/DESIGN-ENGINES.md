@@ -88,6 +88,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   编码；不重启会话、不产生额外 IDR。H.264 打包 SPS 的 level 随下一个
   IDR 更新（结构化 sequence buffer 每帧携带新 level）。
 - 不提供 10-bit、4:2:2/4:4:4、VP9/AV1 编码。
+- 运行期回退（P1-3）：本引擎运行期错误返回 `HW_FAILED`，公共层重建到
+  软件腿。VA 恒 `dts==pts`，续传段若落到 x264/x265 录屏（首包
+  `pts-2`，实测）会触发公共层常量偏移（Intel 实测
+  `dts bias +2 across the path switch`）。
 
 解码：
 
@@ -103,6 +107,9 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   libvpx conformance `vp90-2-10-show-existing-frame`：槽内 PTS 规则实测
   `0 1 1 3 3 3 6 6 7 9 10 9 10`（重复 + 尾部回退），显示位规则 0..12。
 - SPS/几何变化：H.264/HEVC/VP9 重建池（VP9 几何变化可能先报包错再重建）。
+  同尺寸 SPS **内容**变化只更新 `active_sps_`、不重建 DPB；若变化引入
+  B 帧（VA 段后接 x264 录屏段），iHD 实测 20 个 AU 只交付 11 帧且状态
+  全 `OK`（静默，TD-29 在案）。测该形状用软件解码腿。
 
 ### 5.2 NVENC / NVDEC
 
@@ -119,6 +126,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   VBV（CBR 一帧、VBR 2 秒目标）；无重启、无额外 IDR、dts FIFO 不变
   （P600 实测 LL 与 bf=3 录屏均通过）。
 - 无 VP9 编码、无 10-bit、无 DMA-BUF 输入。
+- 运行期回退（P1-3）：运行期错误返回 `HW_FAILED`，公共层重建到软件腿。
+  低延迟无缓冲，重提失败帧即不丢帧；录屏 bf=3 最多丢一个重排窗口
+  （P600 实测前缀连续、间隙 ≤ 重排深度）。NVENC 续传首包
+  `pts-(frameIntervalP-1)` 不低于失败会话最后 dts，偏移通常为 0。
 
 解码：
 
@@ -158,6 +169,13 @@ libvpx `VPX_EFLAG_FORCE_KF`（不是 `VP8_EFLAG_*`）、SVT-AV1 **会话重启**
 `reconfigureRC()` 不更新目标），引擎因此在**下一次提交**时排空旧会话、
 用新目标重开，该帧成为新会话首帧（关键帧）；不丢帧、`dts` 单调、
 LL 仍 `dts==pts`。
+
+运行期回退目标（P1-3）：公共层只重建到本表的软件引擎槽。重建后
+**首帧天然是关键帧**（x264/x265 IDR、libvpx keyframe、SVT-AV1 key），
+未交付的失败帧因此可以直接重提而不丢帧；录屏形态的续传首包 `dts`
+实测 x264/x265 为 `pts-2`（VA 失败会话最后 dts 为 `pts-1`，公共层
+补 +2 偏移）。已交付的失败帧不重提，下一帧由
+`request_keyframe()` 强制为 IDR。
 
 软件引擎输出不承诺与任何外部实现逐位一致；交叉验证以“逐像素/帧数/PTS”
 为门禁，不比较码流字节。

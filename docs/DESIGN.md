@@ -69,7 +69,9 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
    形状如实报 0，链落到下一跳。不伪造能力、不静默软解。
 2. **回退显式**：创建期按 codec 行的有序引擎链尝试；每次跳过/失败都写入
    `get_path_reason()`。`allow_sw_fallback=0` 只禁止 `kind==Software`
-   的引擎，不禁止 hw→hw 跳。
+   的引擎，不禁止 hw→hw 跳。运行期硬件失败同样可重建到软件腿（编码器
+   P1-3、解码器错误机），切换原因与“丢失/不连续”语义都写入
+   `get_path_reason()`。
 3. **RAM 统一底座**：软件/硬件 RAM 输出都填同一 `ucodec_frame`
    （format/linesize/plane 指针）。VAAPI/NVDEC 的 RAM 模式显式下载；不做
    隐藏转换。
@@ -103,8 +105,19 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
 5. 链尽：禁止 SW 时按 probe 是否见过硬件返回 `HW_FAILED`/`NO_DEVICE`，
    否则返回 `SW_FAILED`。
 
-运行期：`encode_ram`/`encode_dmabuf` 直接交给当前 impl；**编码器没有运行期
-自动回退**（已知限制，见 API.md）。`flush` 排干编码器内部延迟帧。
+运行期：`encode_ram` 交给当前 impl，外包一层包计数/时间戳包装器。硬件
+会话返回 `HW_FAILED`/`SW_FAILED` 且 `allow_sw_fallback=1` 时，按同一
+codec 行的软件引擎槽**重建一次**（P1-3）：
+
+- 本帧未交付 → 把同一帧提交给新会话（新会话首帧即关键帧）；
+- 本帧已交付 → 不重提，下一帧被强制为关键帧；
+- 失败会话缓冲的帧随会话丢失（流不连续，reason 记录）；
+- 续传段整体加常量 `dts` 偏移，保证解码序严格递增（`low_latency=1`
+  偏移为 0，`dts==pts` 不变）；
+- `encode_dmabuf` 不参与回退（软件会话无法导入描述符），失败原样返回。
+
+`flush` 排干编码器内部延迟帧，不触发回退。语义细节见 API.md
+「运行期回退（P1-3）」。
 
 ### 5.2 解码器
 
@@ -158,8 +171,9 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
 - 解码 PTS 按显示位规则交付（超帧/show_existing/多 TU/B 帧重排），
   语义与证据见 API.md「PTS 语义」。
-- 编码器无运行期自动回退；动态码率由 `ucodec_encoder_set_bitrate` 提供
-  （见 API.md「动态码率（P1-2）」），无 framerate/RC-mode 重配。
+- 编码器运行期回退只重建到软件腿（不试链上下一个硬件引擎），失败会话
+  缓冲的帧丢失并产生流不连续；动态码率由 `ucodec_encoder_set_bitrate`
+  提供（见 API.md「动态码率（P1-2）」），无 framerate/RC-mode 重配。
 - 无 HDR/色彩元数据公共面。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 的 H.264/HEVC/VP9 解析为 FFmpeg n6.1 语义移植，provenance/许可

@@ -32,7 +32,9 @@ typedef enum {
     UCODEC_ERR_INVALID_ARG,   /* NULL args, bad config, destroyed handle */
     UCODEC_ERR_NO_DEVICE,     /* no usable GPU render node was found     */
     UCODEC_ERR_UNSUPPORTED,   /* capability genuinely missing (not faked)*/
-    UCODEC_ERR_HW_FAILED,     /* hw path chosen, failed, fallback denied */
+    UCODEC_ERR_HW_FAILED,     /* hw path chosen and failed; could not be
+                                 recovered (fallback denied/unavailable,
+                                 dmabuf input, or the rebuild failed) */
     UCODEC_ERR_SW_FAILED,     /* software path runtime failure           */
     UCODEC_ERR_DMABUF,        /* dma-buf import/export failure           */
     UCODEC_ERR_INTERNAL,      /* unexpected internal error               */
@@ -171,7 +173,10 @@ typedef struct {
                                dts == pts); 0: recording-friendly
                                defaults, B-frames allowed (S7)          */
     int prefer_hw;          /* 1: try VAAPI first                        */
-    int allow_sw_fallback;  /* 0: hw failure => UCODEC_ERR_HW_FAILED     */
+    int allow_sw_fallback;  /* 0: hw failure => UCODEC_ERR_HW_FAILED.
+                               With 1, a hardware encode failure at run
+                               time rebuilds the session on the software
+                               engine (see ucodec_encoder_encode_ram). */
 } ucodec_enc_config;
 
 ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
@@ -191,7 +196,20 @@ typedef void (*ucodec_packet_cb)(const uint8_t* data, int size, int64_t pts,
 /* Encode one frame from RAM. `frame->format` must be one of the
  * UCODEC_FMT_* accepted by the active path (YUV420P / NV12).
  * on_packet is invoked 0..n times, synchronously, with Annex-B byte
- * streams. */
+ * streams.
+ *
+ * Runtime fallback (P1-3): when a VAAPI/NVENC session answers HW_FAILED/
+ * SW_FAILED and allow_sw_fallback is set, the session is rebuilt once on
+ * the codec row's software engine. If this picture was not delivered
+ * yet it is submitted to the fresh session (whose first picture is a key
+ * picture), so it is not lost; if it was already delivered it is not
+ * submitted twice - the next picture is forced to be an IDR instead.
+ * Either way the call returns UCODEC_OK and the switch is visible
+ * through get_path()/get_path_reason(). Pictures still buffered inside
+ * the failed session are lost, so the stream has a discontinuity; dts
+ * stays strictly increasing across the switch (a constant bias is
+ * applied to the resumed segment, zero for low_latency sessions).
+ * DMABUF input never falls back. */
 ucodec_status ucodec_encoder_encode_ram(
     ucodec_encoder* enc, const ucodec_frame* frame,
     ucodec_packet_cb on_packet, void* user);
@@ -207,7 +225,9 @@ ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
  * Sessions on other paths (software / nvenc sysmem-direct) return
  * UCODEC_ERR_UNSUPPORTED - the caller decides whether to re-encode from
  * RAM; nothing is downloaded implicitly. Same on_packet contract as
- * encode_ram (S7 signature: pts + dts + key). */
+ * encode_ram (S7 signature: pts + dts + key). A hardware failure here is
+ * reported as-is and never rebuilds on software (a software session
+ * cannot import the descriptor). */
 ucodec_status ucodec_encoder_encode_dmabuf(
     ucodec_encoder* enc, const ucodec_dmabuf_frame* frame,
     ucodec_packet_cb on_packet, void* user);
@@ -223,7 +243,9 @@ ucodec_status ucodec_encoder_encode_dmabuf(
  * Low-latency sessions (no B-frames) emit it immediately, keeping the
  * dts == pts identity. Requesting on a session whose engine has no knob
  * returns UCODEC_ERR_UNSUPPORTED (reason in the log); every shipped
- * engine implements it. Session APIs are single-threaded: do not call
+ * engine implements it. Requests queued when a runtime fallback switches
+ * paths are satisfied by the resumed stream's key picture (they collapse
+ * into that one IDR). Session APIs are single-threaded: do not call
  * this concurrently with encode/destroy. */
 ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
 
@@ -249,8 +271,10 @@ ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
  * engines, kept as the honest default for future slots). A queued
  * restart that fails when it is actually attempted surfaces as
  * SW_FAILED from the following encode call (the request itself cannot
- * run without that call's packet callback). Session APIs are
- * single-threaded: do not call this concurrently with encode/destroy. */
+ * run without that call's packet callback). The live target is carried
+ * into a P1-3 software rebuild, so a retarget accepted before the switch
+ * still applies. Session APIs are single-threaded: do not call this
+ * concurrently with encode/destroy. */
 ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc, int64_t bps);
 
 ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);

@@ -14,7 +14,7 @@
 | `UCODEC_ERR_INVALID_ARG` | NULL 参数、非法配置、已销毁/非法句柄 |
 | `UCODEC_ERR_NO_DEVICE` | 无可用 GPU 节点且禁止软件回退；或 DMABUF 输出且无硬件 |
 | `UCODEC_ERR_UNSUPPORTED` | 能力真实缺失（不伪造支持） |
-| `UCODEC_ERR_HW_FAILED` | 硬件路径失败且禁止回退；硬件运行期错误；DMABUF 硬件链尽 |
+| `UCODEC_ERR_HW_FAILED` | 硬件路径失败且无法恢复（禁止回退 / DMABUF 输入无软件腿 / 回退也失败）；DMABUF 硬件链尽 |
 | `UCODEC_ERR_SW_FAILED` | 软件路径运行期错误 |
 | `UCODEC_ERR_DMABUF` | DMA-BUF 导入/导出失败 |
 | `UCODEC_ERR_INTERNAL` | 内部错误（表/注册表漂移等） |
@@ -70,7 +70,7 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 | `bitrate` | bits/s，>0 |
 | `low_latency` | 1=低延迟（无 B、`dts==pts`）；0=录屏（允许 B） |
 | `prefer_hw` | 1=先试硬件；0=直接软件 |
-| `allow_sw_fallback` | 0=禁止软件腿（不禁止 hw→hw） |
+| `allow_sw_fallback` | 0=禁止软件腿（不禁止 hw→hw）；运行期硬件失败时的软件重建也受它约束（见「运行期回退（P1-3）」） |
 
 ### 回调契约
 
@@ -148,11 +148,59 @@ SOVERSION 0）；`bps` 取 1..2147483647 bits/s（每个引擎的 RC 字段都�
   `set_bitrate` 返回 `HW_FAILED`/`SW_FAILED`（NVENC/libvpx 恢复旧目标
   后返回）。
 
+### 运行期回退（P1-3）
+
+创建期之外，硬件编码会话在中途失败时也会重建到该 codec 的**软件引擎
+槽**（同一有序链的 SW 行，不是临时引擎）。触发条件全部满足才动作：
+
+- 当前 `path` 是 VAAPI/NVENC，且本次 `encode_ram` 返回 `HW_FAILED` 或
+  `SW_FAILED`（每次提交都会判断，**首次失败即触发**——编码器是推送
+  管线，一帧失败就已经丢了一帧；不像解码那样有“可容忍的坏包”形态）；
+- `allow_sw_fallback=1`；每个会话最多重建一次。
+
+**没有丢帧，也没有重复帧**：库包装了包的转发计数，按 `pts` 判断本次
+提交的**这一帧**是否已经交付。
+
+| 失败点 | 动作 | 返回值 |
+|---|---|---|
+| 引擎尚未交付该帧（`HW_FAILED` 且本帧 0 包） | 重建软件会话，**把同一帧提交给新会话**；新会话首帧天然是关键帧 | `UCODEC_OK` |
+| 引擎已交付该帧（例如 NVENC 先排空就绪帧、随后 lock 失败） | **不重提**（避免重复帧）；对新会话 `request_keyframe()`，下一帧作为续传关键帧 | `UCODEC_OK` |
+| 禁止回退 / 软件槽重建失败 | 不动现有会话，reason 追加说明（`sw fallback denied` / `sw fallback failed: ...`） | 原错误码 |
+
+`get_path()` 变为 `UCODEC_PATH_SW`，`get_path_reason()` 记录
+`hw-failed(<engine> @ pts=<P>): <detail> -> sw fallback`——这是路径切换
+的**通知通道**（`encode_ram` 返回 `OK` 表示这一帧已经交给编码器；流在
+切换处存在不连续，见下）。
+
+**不连续语义（写进契约）**：
+
+- 失败会话内部**已缓冲但尚未交付**的帧随会话一起丢失（坏掉的编码器
+  没有排空路径）；录屏形态（B 帧/前视）最多丢一个重排窗口，低延迟
+  形态通常为 0。日志与 `path_reason` 都会说明。
+- 续传段从**关键帧**开始（重提帧是新会话首帧，或下一帧被强制为 IDR），
+  解码器/封装器可在该处重新加入。
+- `dts` 在切换前后保持**严格递增**：新软件会话从自己的重排窗口推导
+  `dts`（如 x264/x265 录屏为 `pts-2`），可能落在失败会话最后交付的
+  `dts` 之下（VA 恒 `dts==pts`）；库对续传段整体加一个常量偏移补足
+  差值（日志 `dts bias +N across the path switch`），段内间距不变。
+  `low_latency=1` 恒等式仍然成立（偏移恒为 0）。
+- 切换时**排队中的关键帧请求**由续传关键帧一并满足（折叠为一个 IDR，
+  见「关键帧请求（P1-1）」）；之后的请求照常排队。
+- `flush` 不触发回退（失败会话已无帧可编，状态原样返回）；
+  **DMA-BUF 输入不触发回退**（软件会话无法导入描述符）：`encode_dmabuf`
+  的 `HW_FAILED` 原样返回，reason 追加
+  `dmabuf input has no sw fallback` 说明。
+
+测试钩子见 `docs/TESTING.md`：`UCODEC_INJECT_ENCODE_HW_FAIL`,
+`UCODEC_INJECT_ENCODE_FAIL_AFTER_OUTPUT`。两者只注入“硬件会话坏了”这一
+形状，不改变上面的语义。
+
 ### 路径与销毁
 
 `get_path()` 返回 VAAPI/NVENC/SW（解码另有 NVDEC）。`get_path_reason()`
 记录逐跳决策（`;` 分隔）。`destroy` 幂等；destroy 后调用返回
-`INVALID_ARG`。编码器**没有运行期自动回退**：硬件中途失败按 `HW_FAILED`
+`INVALID_ARG`。硬件会话中途失败时按「运行期回退（P1-3）」重建到软件
+引擎并更新 `get_path()`/`get_path_reason()`；无法恢复时按 `HW_FAILED`
 返回，调用方需重建。
 
 ## decoder
@@ -308,8 +356,10 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
   AV1 P1/P2 不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
-- 编码器无运行期自动回退；动态码率由 `ucodec_encoder_set_bitrate` 提供
-  （见上文「动态码率（P1-2）」），无 framerate/RC-mode 重配。
+- 编码器运行期回退只落到**软件腿**（重建到同一 codec 行的 SW 引擎），
+  不尝试链上的下一个硬件引擎；失败会话缓冲的帧会丢失、产生流不连续
+  （见「运行期回退（P1-3）」）。动态码率由 `ucodec_encoder_set_bitrate`
+  提供（见上文「动态码率（P1-2）」），无 framerate/RC-mode 重配。
 - 无 HDR/色彩元数据公共面。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 为 FFmpeg n6.1 语义移植，provenance/许可审计未完成。

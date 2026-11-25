@@ -28,7 +28,6 @@
 | ID | 缺口 | 当前状态 | 目标 |
 |---|---|---|---|
 | TD-10 | 10-bit 编码 | 所有编码器 8-bit；P010/YUV420P10 输入被 `INVALID_ARG`/拒绝 | x265/SVT/libvpx 先做，VA/NV 按硬件；编码→解码 PSNR/像素门禁 |
-| TD-12 | 编码器运行期回退 | 只有创建期回退；运行期 `HW_FAILED` 直接返回 | SW 重建 + 强制 IDR + 丢帧语义文档化 |
 | TD-13 | HDR / 色彩元数据 | 无公共面；编码不写 VUI 色彩信息 | 旁路 setter/query；先 SDR 三要素，再 HDR10 |
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
 | TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 22 个（核心 20 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
@@ -38,6 +37,7 @@
 | TD-22 | 多 VAAPI 节点 first-wins | `render_node` 取首个可用节点；多 GPU 机器可能选到不具目标 profile 的节点 | 能力感知选节点（或每会话指定）；多节点测试/取证 |
 | TD-23 | 公共 API 参数校验缺口 | 非法 `output` 枚举未拒绝；解码无恶意超大 SPS 尺寸上限 | 枚举白名单校验；尺寸上限 + `UNSUPPORTED`；api_boundary 扩展 |
 | TD-24 | 打包冒烟（autopkgtest） | 只有 CPack/deb 内容与 `e2e_dev_config`，无安装后运行冒烟 | `debian/tests/` smoke：装包→probe→短回环 |
+| TD-29 | VA 解码：同尺寸 SPS 内容变化 | H.264/HEVC 适配层对同尺寸 SPS 变化只更新 `active_sps_`，不重建会话/DPB。变化**引入 B 帧**时（VA 编码段后接 x264 录屏段）Intel iHD 实测 20 个 AU 只交付 11 帧且状态全 `OK`（静默丢帧；P1-3 测试因此用软件解码腿）。良性同尺寸变化（不引入重排）目前工作正常 | 变化检测后重建会话/DPB（需定义 DPB 连续性与 IDR 边界语义），并用 conformance 中同尺寸 SPS 变化向量回归“良性变化不退化” |
 | TD-28 | libde265 无视 `pic_output_flag` | `BUMPING_A_ericsson_1`：de265 1.0.16 输出全部 66 张解码图；直调 VA DPB 与 FFmpeg 原生解码器（`ffprobe -count_frames` 仲裁）均为 49（flag=1 的图片）。软件参考腿因此不能按“帧数一致”比较该向量 | 交叉验证测试已按 pts 逐图对比 + 钉 49（TESTING/本表在案）；上游修复前不把 de265 输出集合当权威；新 BUMPING 类向量需先仲裁 |
 
 ## 3. 门槛与证据规则
