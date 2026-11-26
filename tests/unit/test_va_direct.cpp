@@ -1900,6 +1900,90 @@ std::vector<uint8_t> sps_midgop_change(const std::vector<uint8_t>& in,
 
 } // namespace
 
+/* TD-30: periodic-IDR + B-frame streams (x264 keyint=5, bframes=3)
+ * restart the POC lsb every five pictures. Two independent failures
+ * were pinned on this vector (both pre-existing, arbitrated against
+ * ffmpeg 6.1: 20 pictures, per-frame luma hash):
+ *  - the VA DPB kept the previous GOP's frame_num continuity across
+ *    the IDR and fabricated gap fillers that entered short_ref_,
+ *    poisoning the new GOP's reference lists (aliased/duplicated
+ *    pixels);
+ *  - OpenH264 2.3.1's POC-lsb-keyed reorder buffer dropped the last
+ *    picture of each GOP and emitted others twice.
+ * This software-leg test runs on every tree: the fixed decoder must
+ * deliver each of the 20 pictures exactly once, in display order
+ * (packets are fed in decode order, so the delivered pts sequence is a
+ * permutation of 0..N-1), every picture unique. */
+TEST(VaDirectCrossval, PeriodicIdrSoftwareLegDecodesEveryFrame) {
+    char tmpl[] = "/tmp/ucodec-td30-XXXXXX";
+    char* dir = ::mkdtemp(tmpl);
+    ASSERT_NE(nullptr, dir);
+    ucodec_corpus::register_temp_dir(dir);
+    const std::string path = std::string(dir) + "/periodic.h264";
+    ASSERT_TRUE(ucodec_corpus::encode_x264(
+        path, 320, 240, 20,
+        "bframes=3:ref=2:keyint=5:min-keyint=5:scenecut=0"));
+    const std::vector<uint8_t> stream = read_file(path);
+    ASSERT_FALSE(stream.empty());
+
+    const auto sw = decode_with("openh264", "h264", stream.data(),
+                                static_cast<unsigned>(stream.size()));
+    ASSERT_EQ(20u, sw.size()) << "openh264 leg lost pictures";
+
+    auto hash = [](const FrameSink::Frame& f) {
+        uint64_t x = 0xcbf29ce484222325ull;
+        for (int p = 0; p < 4; ++p) {
+            if (f.planes[p].empty()) continue;
+            for (uint8_t b : f.planes[p]) {
+                x ^= b;
+                x *= 0x100000001b3ull;
+            }
+        }
+        return x;
+    };
+    std::vector<int64_t> pts;
+    std::vector<uint64_t> hashes;
+    for (const FrameSink::Frame& f : sw) {
+        pts.push_back(f.pts);
+        hashes.push_back(hash(f));
+    }
+    std::sort(pts.begin(), pts.end());
+    for (size_t i = 0; i < pts.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), pts[i])
+            << "duplicate/missing picture at display position " << i;
+    std::sort(hashes.begin(), hashes.end());
+    for (size_t i = 1; i < hashes.size(); ++i)
+        EXPECT_NE(hashes[i - 1], hashes[i])
+            << "pictures " << i - 1 << " and " << i
+            << " carry identical pixels";
+}
+
+/* The same vector through the VA VLD engine, pixel-exact against the
+ * (now sequence-boundary-safe) software leg - the in-tree reference. */
+TEST(VaDirectCrossval, PeriodicIdrBFrameStreamDecodesEveryFrame) {
+    if (!va_h264_available())
+        UC_SKIP_NO_HW("va", "no VAAPI h264 decode on this machine");
+
+    char tmpl[] = "/tmp/ucodec-td30-XXXXXX";
+    char* dir = ::mkdtemp(tmpl);
+    ASSERT_NE(nullptr, dir);
+    ucodec_corpus::register_temp_dir(dir);
+    const std::string path = std::string(dir) + "/periodic.h264";
+    ASSERT_TRUE(ucodec_corpus::encode_x264(
+        path, 320, 240, 20,
+        "bframes=3:ref=2:keyint=5:min-keyint=5:scenecut=0"));
+    const std::vector<uint8_t> stream = read_file(path);
+    ASSERT_FALSE(stream.empty());
+
+    const auto va = decode_with("va", "h264", stream.data(),
+                                static_cast<unsigned>(stream.size()));
+    const auto sw = decode_with("openh264", "h264", stream.data(),
+                                static_cast<unsigned>(stream.size()));
+    /* compare_frames is pts-matched, so a reordered delivery or a
+     * duplicated picture fails here even when the counts line up. */
+    compare_frames(va, sw, "periodic-idr");
+}
+
 /* TD-29, non-IDR leg: a same-size SPS content change that arrives
  * mid-GOP must not rebind the va session - the open GOP still
  * references pictures a rebuild would destroy (they would be dropped

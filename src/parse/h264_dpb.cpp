@@ -3,7 +3,6 @@
 #include "h264_dpb.h"
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace ucodec {
 namespace parse {
@@ -454,6 +453,24 @@ void H264Dpb::drain() {
 
 H264DpbPic* H264Dpb::start_frame(const H264Sps& sps,
                                  const H264SliceHeader& first) {
+    if (first.idr_flag) {
+        /* FFmpeg idr(): an IDR starts a new coded video sequence. Drop
+         * the reference lists - their pictures all precede the IDR in
+         * display order - and reset the frame_num/POC continuity state.
+         * The reset is what keeps the gap logic below from seeing the
+         * previous sequence's last frame_num (e.g. 3) against the IDR's
+         * 0 and fabricating fillers that alias old surfaces: those
+         * fillers enter short_ref_ and poison the new sequence's
+         * reference lists (TD-30). prev_poc_msb = 1<<16 makes the IDR
+         * POC larger than any picture of the previous sequence, the
+         * same shape FFmpeg's init_poc produces. */
+        remove_all_refs();
+        poc_.prev_frame_num = 0;
+        poc_.prev_frame_num_offset = 0;
+        poc_.prev_poc_msb = 1 << 16;
+        poc_.prev_poc_lsb = -1;
+        for (int& p : last_pocs_) p = kIntMin;
+    }
     poc_.frame_num = first.frame_num;
     poc_.poc_lsb = first.poc_lsb;
     poc_.delta_poc_bottom = first.delta_poc_bottom;

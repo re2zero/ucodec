@@ -114,10 +114,10 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
 | 8 | `format_map` | unit | 无 | plane_count/格式映射 |
 | 9-12 | `fallback_hw_ok/no_hw/hw_fail/dmabuf_no_hw` | unit | 视形态 | 三态回退/禁止回退/DMABUF 无 SW |
-| 13 | `va_h264_host` | host | 无 | SPS/PPS/DPB/切片解析 + 语料；**跨 SPS 拼接逐图交付**（IDR 重锚；前 11/20 → 20/20）、同形良性变化无损、周期 IDR 控制 |
+| 13 | `va_h264_host` | host | 无 | SPS/PPS/DPB/切片解析 + 语料；**跨 SPS 拼接逐图交付**（IDR 重锚；前 11/20 → 20/20）、同形良性变化无损、周期 IDR 控制 + **每个 IDR 后参考表无 gap filler**（IDR 状态重置，TD-30） |
 | 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
 | 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料（altref 用 2-pass 才真出隐藏 ARF 子帧） |
-| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环）；动态码率（h264/hevc 窗口跟随、无额外 IDR、VA VLD 回环）；**运行期回退**（h264/hevc LL 混合流 VA VLD 回环；h264 录屏 dts 偏移 +2，混合流逐像素对 OpenH264）；**跨 SPS 拼接**（h264 20 帧逐像素、hevc 同族）；**GOP 中 SPS 变化延迟重建**（无 IDR 锚点不丢帧、与无变化基线逐像素一致） |
+| 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环）；动态码率（h264/hevc 窗口跟随、无额外 IDR、VA VLD 回环）；**运行期回退**（h264/hevc LL 混合流 VA VLD 回环；h264 录屏 dts 偏移 +2，混合流逐像素对 OpenH264）；**跨 SPS 拼接**（h264 20 帧逐像素、hevc 同族）；**GOP 中 SPS 变化延迟重建**（无 IDR 锚点不丢帧、与无变化基线逐像素一致）；**周期 IDR+B 帧流**（keyint=5/bframes=3，SW 腿 20 帧唯一/显示序，VA 腿逐像素对 SW；TD-30，ffmpeg 6.1 仲裁） |
 | 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
 | 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
@@ -142,7 +142,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-24 会话 25 实测）**
+**当前基线（2026-11-26 会话 32 实测）**
 
 - `build-all`：32/32 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
@@ -150,12 +150,14 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   未编入时 `nvenc_*` 同样自跳过。
 - `build-nv` 串行：32/32（P600）；`RESOURCE_LOCK "gpu"` 保证 `-jN` 不并发
   压设备。无输出看门狗已落地：连续的静默 hw 会话会回退 SW 或 `HW_FAILED`，
-  不再以“OK + 0 帧”假绿。
+  不再以“OK + 0 帧”假绿。P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会
+  因 `cuvidCreateDecoder` 会话创建失败而门禁失败（重跑即过），属设备负载，
+  非产品路径缺陷。
 - Intel iHD（`LIBVA_DRIVER_NAME=iHD`，conformance 语料在
   `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR`）：
-  `uc-test-va-direct` 22/26（4 项因未 staging vp9/hevc conformance 跳过；
+  `uc-test-va-direct` 24/28（4 项因未 staging vp9/hevc conformance 跳过；
   h264 参考腿 = OpenH264）。
-- ASan：见 HANDOFF 会话 25 记录；任何修复后必须重跑并记录当前结果。
+- ASan：`build-asan` 单元 18/18；任何修复后必须重跑并记录当前结果。
 
 ## 5. 边界验证清单（必须覆盖）
 

@@ -857,8 +857,23 @@ TEST(H264Host, PeriodicIdrKeepsEveryPicture) {
 
     HostRun run;
     int64_t au_pts = 0;
-    for (const auto& au : aus)
-        host_run_chunk(run, au.data(), static_cast<int>(au.size()), au_pts++);
+    for (const auto& au : aus) {
+        host_run_chunk(run, au.data(), static_cast<int>(au.size()), au_pts);
+        /* No picture is missing in this stream, so the DPB must never
+         * hold a frame_num-gap filler. Before the IDR state reset
+         * (FFmpeg idr() semantics) every periodic IDR fabricated
+         * fillers aliasing the previous GOP's surfaces; they entered
+         * short_ref_ and poisoned the next GOP's reference lists
+         * (TD-30). */
+        for (int i = 0; i < run.dpb.short_count(); ++i) {
+            const parse::H264DpbPic* pic = run.dpb.short_at(i);
+            ASSERT_NE(nullptr, pic);
+            EXPECT_FALSE(pic->nonexisting)
+                << "au " << au_pts << ": filler frame_num "
+                << pic->frame_num << " in the reference lists";
+        }
+        ++au_pts;
+    }
     host_run_drain(run);
     EXPECT_EQ(0, run.slice_failures);
     EXPECT_EQ(20, run.frames);

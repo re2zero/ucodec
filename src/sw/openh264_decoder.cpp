@@ -6,11 +6,23 @@
  *
  * PTS: OpenH264 echoes the per-packet `uiInBsTimeStamp` in
  * `uiOutYuvTimeStamp` for the picture it belongs to, including through
- * the display-order reorder buffer (verified against 2.3.1 with an
- * x264 bframes=3 stream: output timestamps arrive 0..N-1 strictly
- * increasing while packets are fed in decode order). The adapter
- * therefore trusts the echoed timestamp - a decode-order FIFO would
- * mislabel every reordered picture.
+ * the display-order reorder buffer. With packets fed in decode order
+ * and pts = decode index, the echoed timestamps therefore form the
+ * display permutation of the stream (they are not increasing) - the
+ * adapter trusts the echo, a decode-order FIFO would mislabel every
+ * reordered picture.
+ *
+ * Periodic IDR: 2.3.1's reorder buffer keys on the raw POC lsb and has
+ * no sequence-boundary reset, so a new IDR (POC lsb 0) arriving while
+ * the previous GOP's pictures are still buffered gets mis-ordered:
+ * measured on an x264 keyint=5, bframes=3 stream, 2.3.1 never surfaced
+ * frames 4/9/14, emitted 7/12/17 twice and failed the last B picture
+ * with dsBitstreamError. An IDR is an output-order boundary by the
+ * spec (every picture before it in decode order precedes it in display
+ * order), so draining the reorder buffer at each IDR is safe; it makes
+ * the stream come out in exact display order (20/20 on that vector,
+ * pinned by VaDirectCrossval.PeriodicIdrSoftwareLegDecodesEveryFrame
+ * and ...PeriodicIdrBFrameStreamDecodesEveryFrame).
  *
  * states: DECODING_STATE is a bitmask of *recoverable* stream
  * conditions (dsFramePending, dsRefLost, dsBitstreamError,
@@ -45,6 +57,22 @@ namespace {
 bool fatal_state(DECODING_STATE st) {
     return (st & (dsOutOfMemory | dsInvalidArgument | dsInitialOptExpected)) !=
            0;
+}
+
+/* Does this Annex-B access unit carry an IDR slice (nal_unit_type 5)?
+ * Only used to close the reorder window at sequence boundaries. */
+bool has_idr_nal(const uint8_t* data, int size) {
+    for (int i = 0; i + 3 < size; ++i) {
+        if (data[i] != 0 || data[i + 1] != 0) continue;
+        int hdr = -1;
+        if (data[i + 2] == 1)
+            hdr = i + 3;
+        else if (data[i + 2] == 0 && i + 4 < size && data[i + 3] == 1)
+            hdr = i + 4; /* 4-byte start code */
+        if (hdr < 0 || hdr >= size) continue;
+        if ((data[hdr] & 0x1f) == 5) return true;
+    }
+    return false;
 }
 
 class OpenH264Decoder final : public IDecoderImpl {
@@ -89,39 +117,20 @@ public:
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         if (!cb.ram) return UCODEC_OK; /* DMABUF sessions never pick SW */
 
-        /* One AU in, at most one picture out; the decoder echoes the
-         * packet timestamp on the picture it belongs to. */
+        /* One AU in, at most one picture out of the decode call itself;
+         * the decoder echoes the packet timestamp on the picture it
+         * belongs to. */
         const int got = decode_one(data, size, cb, pts);
         if (got < 0) return UCODEC_ERR_SW_FAILED;
+        /* An IDR closes the previous display sequence: drain before the
+         * next AU can enter the (POC-lsb keyed) reorder buffer. */
+        if (has_idr_nal(data, size)) return drain_reorder(cb);
         return UCODEC_OK;
     }
 
     ucodec_status flush(const FrameCb& cb) override {
         if (!dec_ || !cb.ram) return UCODEC_OK;
-        /* Signal end-of-stream first: DecodeFrame2(NULL, 0) flips the
-         * context's bEndOfStreamFlag, which is what lets FlushFrame
-         * release the reordered tail. Without it 2.3.1 answers
-         * FlushFrame with "no picture" and the last frames never come
-         * out (observed: 30-frame reordered stream delivered 28). */
-        unsigned char* dst[3] = {nullptr, nullptr, nullptr};
-        SBufferInfo info{};
-        const DECODING_STATE st = dec_->DecodeFrame2(nullptr, 0, dst, &info);
-        if (fatal_state(st)) {
-            err_ = "openh264 flush state=0x" + hex(st);
-            ULOG_WARN("openh264-direct: %s", err_.c_str());
-            return UCODEC_ERR_SW_FAILED;
-        }
-        if (st != dsErrorFree)
-            ULOG_DEBUG("openh264-direct: flush eos state=0x%x (recoverable)",
-                       (unsigned)st);
-        if (info.iBufferStatus == 1) deliver(dst, info, cb);
-        /* FlushFrame is the API's explicit "decoded picture remaining
-         * in the reorder buffer" drain (profile != Baseline). */
-        while (true) {
-            const int got = flush_one(cb);
-            if (got <= 0) break;
-        }
-        return UCODEC_OK;
+        return drain_reorder(cb);
     }
 
     ucodec_path path() const override { return UCODEC_PATH_SW; }
@@ -129,6 +138,42 @@ public:
     const std::string& last_error() const override { return err_; }
 
 private:
+    /* Release every picture the reorder buffer holds. Called at IDR
+     * boundaries and at flush. DecodeFrame2(NULL, 0) flips the context's
+     * bEndOfStreamFlag, which is what lets FlushFrame answer with
+     * pictures at all; one pass can stop while more pictures are still
+     * buffered (2.3.1 releases a window per call), so repeat until a
+     * pass yields nothing. */
+    ucodec_status drain_reorder(const FrameCb& cb) {
+        for (int pass = 0; pass < 64; ++pass) {
+            int yielded = 0;
+            unsigned char* dst[3] = {nullptr, nullptr, nullptr};
+            SBufferInfo info{};
+            const DECODING_STATE st =
+                dec_->DecodeFrame2(nullptr, 0, dst, &info);
+            if (fatal_state(st)) {
+                err_ = "openh264 drain state=0x" + hex(st);
+                ULOG_WARN("openh264-direct: %s", err_.c_str());
+                return UCODEC_ERR_SW_FAILED;
+            }
+            if (st != dsErrorFree)
+                ULOG_DEBUG("openh264-direct: drain eos state=0x%x "
+                           "(recoverable)", (unsigned)st);
+            if (info.iBufferStatus == 1) {
+                deliver(dst, info, cb);
+                ++yielded;
+            }
+            while (true) {
+                const int got = flush_one(cb);
+                if (got < 0) return UCODEC_ERR_SW_FAILED;
+                if (got == 0) break;
+                ++yielded;
+            }
+            if (!yielded) return UCODEC_OK;
+        }
+        return UCODEC_OK;
+    }
+
     int flush_one(const FrameCb& cb) {
         unsigned char* dst0 = nullptr;
         SBufferInfo info{};

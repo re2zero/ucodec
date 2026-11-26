@@ -119,6 +119,15 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   - 输出域在关键图/MMCO5 处重锚（`next_outputed_poc_` 归零，DPB 层），
     跨参数集与周期 IDR 的 POC 重启不再被判“乱序”丢弃。HEVC 走序列号域
     （`clear_refs()` + `bump_seq_decode()`），无此问题。
+  - **IDR 跨序列状态重置**（TD-30，2026-11-26）：每个 IDR 在 `start_frame`
+    入口按 FFmpeg `idr()` 语义清空参考表并重置 frame_num/POC 连续性
+    （`prev_frame_num=0`、`prev_frame_num_offset=0`、`prev_poc_msb=1<<16`、
+    `prev_poc_lsb=-1`、`last_pocs[]=INT_MIN`）。缺此重置时，上一序列末帧
+    `frame_num`（如 3）与 IDR 的 0 之间会走 gap 逻辑伪造 filler（别名旧
+    surface），filler 进入 `short_ref_` 后污染新 GOP 的参考列表：周期
+    IDR+B 帧流实测 pts 6/7/8/9 与 12/13 画面相同、仅 11/20 与 ffmpeg
+    一致。重置后 IDR 的 POC = 65536（与 FFmpeg `h264_parse.c` 的
+    `ff_h264_init_poc` 逐行为准），输出域仍按关键图重锚。
 
 ### 5.2 NVENC / NVDEC
 
@@ -159,7 +168,7 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 | x265 | YUV420P → Annex-B | 8-bit；默认 `frameNumThreads=1`；ABR，无 VBV |
 | vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码；解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k` |
 | dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局拒绝；`EAGAIN` 按 dav1d.h 的 send→get→retry 循环处理（引用不丢、不泄漏）；一包多帧同时间戳时首帧包 PTS、后续 +1 |
-| OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（显示序），flush 先 EOS 再排空重排尾部 |
+| OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（解码序喂入时按显示序排列、不递增）；flush 先 EOS 再排空重排尾部；**每个 IDR 处同样 EOS+FlushFrame 排空**（2.3.1 重排队列按裸 POC lsb 排序且无序列边界重置，周期 IDR 的 lsb 复用会丢 GOP 尾帧/重复画面，TD-30） |
 | libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝 |
 | SVT-AV1 | YUV420P → low-overhead OBU | 8-bit；`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长）；零帧会话的 flush 快速返回（1.7 的 EOS 路径在该形状永不就绪） |
 

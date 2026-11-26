@@ -38,7 +38,6 @@
 | TD-23 | 公共 API 参数校验缺口 | 非法 `output` 枚举未拒绝；解码无恶意超大 SPS 尺寸上限 | 枚举白名单校验；尺寸上限 + `UNSUPPORTED`；api_boundary 扩展 |
 | TD-24 | 打包冒烟（autopkgtest） | 只有 CPack/deb 内容与 `e2e_dev_config`，无安装后运行冒烟 | `debian/tests/` smoke：装包→probe→短回环 |
 | TD-28 | libde265 无视 `pic_output_flag` | `BUMPING_A_ericsson_1`：de265 1.0.16 输出全部 66 张解码图；直调 VA DPB 与 FFmpeg 原生解码器（`ffprobe -count_frames` 仲裁）均为 49（flag=1 的图片）。软件参考腿因此不能按“帧数一致”比较该向量 | 交叉验证测试已按 pts 逐图对比 + 钉 49（TESTING/本表在案）；上游修复前不把 de265 输出集合当权威；新 BUMPING 类向量需先仲裁 |
-| TD-30 | 周期 IDR + B 帧流的逐帧保真 | 参数集不变、仅 IDR 周期性重启的 B 帧流（x264 `keyint=5:bframes=3:ref=2`，20 帧）：VA 腿交付的 20 帧里 pts 6/7/8/9 与 12/13 画面**完全相同**（表面串用；与 ffmpeg 逐帧哈希仅 11/20 一致、16 个唯一画面），OpenH264 腿出现跨 6 帧重复画面（pts 1/7、6/12、11/17）且显示序把下一个 IDR 排在上一 GOP 的 P 帧之前（`…4,5,1…`）。既有缺陷：回退 TD-29 的 DPB 修复后逐字节复现，与参数集变化无关；单 IDR 流两腿与 ffmpeg 20/20 一致（VA） | 定位 VA 适配层槽位生命周期（4 个在队图为何共用一张面）与 OpenH264 腿重排队列的 pts 归属；先以周期 IDR 向量钉“每帧唯一且与 ffmpeg 逐帧哈希一致”，再修；测试探针方法（哈希交集 + ffmpeg 仲裁）见 HANDOFF 会话 31 |
 
 ## 3. 门槛与证据规则
 
