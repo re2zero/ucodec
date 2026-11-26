@@ -1,6 +1,6 @@
 # ucodec API 参考（当前状态）
 
-> 状态：**当前有效（2026-11-25，0.3.2）**。
+> 状态：**当前有效（2026-11-26，0.3.2）**。
 > 公共头：`ucodec/ucodec.h`（C 兼容，`extern "C"` 可选）。所有入口返回
 > `ucodec_status`，不跨 C 边界抛异常。链接：`-lucodec`。
 > 版本变更历史见 `debian/changelog`；旧 API 记录已归档到
@@ -265,7 +265,16 @@ reason 为 `no-output-watchdog=64 -> sw fallback`；不允许（或 DMABUF）
 时该包返回 `HW_FAILED`，reason 追加 `no-output-watchdog=64 (silent hw)`。
 触发包本身已消费，调用方应从下一关键帧续传。
 
-已知边界：硬件在首包返回 `UNSUPPORTED` 时不会继续到下一引擎（待修）。
+运行期形状续链（P1-4）：引擎在首个参数集/首帧才发现“这个流形状不是我的”
+时返回 `UNSUPPORTED`（如 VA 无 Main10、cuvid 拒绝 4:2:2）。若该会话尚未
+交付任何帧，库会把此前零输出的包作为前缀重放到链上的下一个引擎，并重试
+触发包——续链成功时该次 `decode` 返回 `OK`，`get_path()` 变为新引擎，
+`get_path_reason()` 记录逐跳轨迹：`run-unsupported(<engine>): <detail>`、
+`chain-continue(<from>-><to>)`、`chain-stopped(...)`、`chain-exhausted`。
+候选资格与创建期一致（`allow_sw_fallback=0` 只封软件、DMABUF 无软件跳、
+`prefer_hw=0` 跳过硬件）。已交付帧之后再拒（流中途换形状）保持
+`UNSUPPORTED` 终态，不重启会话；链尽同样保留原会话并返回 `UNSUPPORTED`。
+前缀超过 1 MiB / 64 包时拒绝续链。
 
 ### PTS 语义
 

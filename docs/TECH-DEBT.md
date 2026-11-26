@@ -1,6 +1,6 @@
 # 技术债与已知缺口台账
 
-> 状态：**当前有效（2026-11-25，0.3.2）**。
+> 状态：**当前有效（2026-11-26，0.3.2）**。
 > 本文件只登记**当前仍未完成**的能力缺口与约束；已完成的历史批次记录
 > 已归档到 [docs/archive/](archive/)，不作为当前依据。
 > 规则：没有真机证据不实现、不声明能力位、不用占位代码填充。
@@ -33,11 +33,11 @@
 | TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 22 个（核心 20 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
 | TD-19 | fuzz / CI | 无 libFuzzer 目标、无 CI 配置 | 解析器 fuzz + 默认/ASan/编译门禁 |
 | TD-20 | NVDEC DMA-BUF 导出 | 仅 VAAPI 解码可导出；NVDEC 固定 DtoH 下载 | cuvid→cuMemCreate→EGL；P600 验证 |
-| TD-21 | 硬件首包 `UNSUPPORTED` 不续链 | 只在创建期回退；首包/首帧才发现形状不支持时直接 `UNSUPPORTED`，不会落到下一引擎（如 VA 无 Main10、de265 可解） | 运行期 `UNSUPPORTED` 继续有序链；链尽按错误语义返回；VA Main10/VP9 P2 边界测试 |
 | TD-22 | 多 VAAPI 节点 first-wins | `render_node` 取首个可用节点；多 GPU 机器可能选到不具目标 profile 的节点 | 能力感知选节点（或每会话指定）；多节点测试/取证 |
 | TD-23 | 公共 API 参数校验缺口 | 非法 `output` 枚举未拒绝；解码无恶意超大 SPS 尺寸上限 | 枚举白名单校验；尺寸上限 + `UNSUPPORTED`；api_boundary 扩展 |
 | TD-24 | 打包冒烟（autopkgtest） | 只有 CPack/deb 内容与 `e2e_dev_config`，无安装后运行冒烟 | `debian/tests/` smoke：装包→probe→短回环 |
 | TD-28 | libde265 无视 `pic_output_flag` | `BUMPING_A_ericsson_1`：de265 1.0.16 输出全部 66 张解码图；直调 VA DPB 与 FFmpeg 原生解码器（`ffprobe -count_frames` 仲裁）均为 49（flag=1 的图片）。软件参考腿因此不能按“帧数一致”比较该向量 | 交叉验证测试已按 pts 逐图对比 + 钉 49（TESTING/本表在案）；上游修复前不把 de265 输出集合当权威；新 BUMPING 类向量需先仲裁 |
+| TD-31 | 软件解码交付面只覆盖 I420 | `vpx-vp9`/`dav1d` 的 `deliver` 遇到 4:2:2/4:4:4 帧只丢帧并置 `err_`，decode 仍返回 OK（vpx 不传播；dav1d 注释为 “frame dropped, session stays usable”）。P1-4 续链会把 VP9 Profile1 / AV1 4:4:4 落到这类引擎上：0 帧但会话“健康” | 先做“形状×引擎”交付面取证；再选择扩展公共格式（I422/I444）或把这些形状升级为运行期 `UNSUPPORTED` 终态 |
 
 ## 3. 门槛与证据规则
 

@@ -221,6 +221,49 @@ TEST(DmabufOutput, InjectedErrorsNeverSwitchToSw) {
     ucodec_decoder_destroy(d);
 }
 
+/* P1-4 (TD-21): a dmabuf session has no software hop, so a runtime
+ * shape refusal must not continue into one - the verdict surfaces with
+ * the trail and the hw session stays in place (a hardware successor, if
+ * one exists in the build, is still allowed). */
+TEST(DmabufOutput, RuntimeUnsupportedNeverHopsToSoftware) {
+    if (!vaapi_available()) UC_SKIP_NO_HW("va", "no VAAPI on this machine");
+    ::setenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED", "1", 1);
+
+    ucodec_dec_config c = dmabuf_cfg("h264");
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    DmaInfo info;
+    ucodec_decoder_set_dmabuf_cb(d, DmaInfo::cb, &info);
+    const ucodec_path initial = ucodec_decoder_get_path(d);
+    ASSERT_EQ(UCODEC_PATH_VAAPI, initial);
+
+    const ucodec_status first =
+        ucodec_decoder_decode(d, testvec::h264_annexb,
+                              testvec::h264_annexb_len, 0);
+    ::unsetenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    const ucodec_path after = ucodec_decoder_get_path(d);
+    const std::string why = ucodec_decoder_get_path_reason(d);
+    EXPECT_NE(UCODEC_PATH_SW, after) << "dmabuf sessions never rebuild on sw";
+    if (after == initial) {
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, first);
+        EXPECT_NE(std::string::npos, why.find("run-unsupported(")) << why;
+        EXPECT_NE(std::string::npos,
+                  why.find("dmabuf output has no software hop"))
+            << why;
+    } else {
+        /* a second hardware engine exists in this build: hw->hw is legal */
+        EXPECT_EQ(UCODEC_PATH_NVDEC, after);
+        EXPECT_EQ(UCODEC_OK, first);
+    }
+    /* The refusal was not consumed: the untouched VA session decodes the
+     * stream once the injection is over. */
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_decoder_decode(d, testvec::h264_annexb,
+                                    testvec::h264_annexb_len, 1));
+    EXPECT_GE(info.frames, 1);
+    ucodec_decoder_destroy(d);
+}
+
 /* Encoder-side dmabuf input (S4) contract, public surface: the VA engine
  * validates the descriptor before any driver call; non-VA sessions refuse
  * with UNSUPPORTED; neither path poisons the session for frame-upload

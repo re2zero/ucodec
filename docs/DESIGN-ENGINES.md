@@ -1,6 +1,6 @@
 # 直调引擎契约（当前状态）
 
-> 状态：**当前有效（2026-11-25，0.3.2）**。
+> 状态：**当前有效（2026-11-26，0.3.2）**。
 > 全部链位均为直调引擎；不存在 libavcodec/libavformat/libavutil 适配器。
 > 历史批次（E0-E6、旧对照引擎、旧版本行为）已归档到
 > [docs/archive/](archive/)，**非当前行为依据**。
@@ -66,9 +66,24 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 继续下一跳；软件槽最多尝试一次。链尽按 `allow_sw_fallback` 与 probe 是否
 见过硬件返回 `HW_FAILED`/`NO_DEVICE`/`SW_FAILED`。
 
-**已知边界**：当前只在创建期回退。硬件在首个包/首帧才发现“流形状不支持”
-时返回 `UNSUPPORTED`，不会继续到下一引擎（例如 VA 无 Main10 而 de265
-可解）。这是待修的工作包，见 [TECH-DEBT](TECH-DEBT.md) TD-21。
+**运行期续链（P1-4，TD-21 关闭）**：引擎可能到首个参数集/首帧才发现
+“这个流形状不是我的”（VA 无 Main10/Main12/4:4:4 profile、cuvid 拒绝
+4:2:2/12-bit、软件引擎的各自契约），创建期看不到。解码状态机在解码调用
+返回 `UNSUPPORTED` 时继续该 codec 行的有序链，条件是：
+
+- **尚无帧交付**（`frames_total==0`）：此前返回 OK 但零输出的包按引擎
+  实际看到的字节（LP 会话为转换后的 Annex-B）缓存为前缀，替换会话先
+  重放前缀、再重试触发包；被拒形状没有解码任何画面，不构成重复消费。
+  有帧之后再拒（流中途换形状）保持 `UNSUPPORTED` 终态（reason 记
+  `chain-continue denied: frames already delivered`），重启会丢调用方
+  已见的画面。
+- 候选资格与创建期同一套策略：`allow_sw_fallback=0` 只封软件槽，
+  hw→hw 仍可；DMABUF 输出无软件跳；`prefer_hw=0` 跳过硬件。
+- 前缀上限 1 MiB / 64 包，超限则拒绝续链（不静默截断）。
+- 逐跳 reason：`run-unsupported(<engine>): <detail>`、
+  `chain-continue(<from>-><to>)`、`chain-stopped(...)`、
+  `chain-exhausted(<engine>)`。链尽时保留原会话与 `UNSUPPORTED`
+  终态，后续包仍由该引擎诚实回答。
 
 ## 5. 各引擎形状契约（当前）
 

@@ -173,6 +173,130 @@ std::vector<uint8_t> build_hvcc(const std::vector<uint8_t>& annexb) {
     return out;
 }
 
+/* ---- P1-4 (TD-21): runtime chain continuation helpers --------------- */
+
+/* Arms an injection env for the test body and clears it on every exit
+ * path (an ASSERT return would otherwise leak it into later tests). */
+struct ScopedEnvUnset {
+    explicit ScopedEnvUnset(const char* name) : name_(name) {
+        ::unsetenv(name_);
+    }
+    ~ScopedEnvUnset() { ::unsetenv(name_); }
+    const char* name_;
+};
+
+ucodec_status decode_au(ucodec_decoder* d, const std::vector<uint8_t>& au,
+                        int64_t pts) {
+    return ucodec_decoder_decode(d, au.data(),
+                                 static_cast<int>(au.size()), pts);
+}
+
+void feed_aus(ucodec_decoder* d, const std::vector<std::vector<uint8_t>>& aus,
+              size_t from) {
+    for (size_t i = from; i < aus.size(); ++i)
+        ASSERT_EQ(UCODEC_OK, decode_au(d, aus[i], static_cast<int64_t>(i)))
+            << "au " << i;
+}
+
+/* Sample-exact comparison: a chain continuation must not change the
+ * pictures, their order, or their timestamps. */
+void expect_same_frames(const ucodec_test::FrameSink& got,
+                        const ucodec_test::FrameSink& ref,
+                        const char* what) {
+    ASSERT_EQ(ref.frames.size(), got.frames.size()) << what;
+    for (size_t i = 0; i < ref.frames.size(); ++i) {
+        const auto& a = got.frames[i];
+        const auto& b = ref.frames[i];
+        EXPECT_EQ(b.pts, a.pts) << what << ": frame " << i << " pts";
+        EXPECT_EQ(b.format, a.format) << what << ": frame " << i << " format";
+        EXPECT_EQ(b.width, a.width) << what << ": frame " << i << " width";
+        EXPECT_EQ(b.height, a.height) << what << ": frame " << i << " height";
+        for (int p = 0; p < 4; ++p) {
+            ASSERT_EQ(b.planes[p].size(), a.planes[p].size())
+                << what << ": frame " << i << " plane " << p;
+            if (a.planes[p].empty()) continue;
+            EXPECT_EQ(0, std::memcmp(a.planes[p].data(), b.planes[p].data(),
+                                     a.planes[p].size()))
+                << what << ": frame " << i << " plane " << p
+                << " must be pixel-identical";
+        }
+    }
+}
+
+/* Minimal avcC out of the first AU's SPS/PPS (the ISO 14496-15 walk the
+ * length-prefixed relay consumes). */
+std::vector<uint8_t> build_avcc_h264(const std::vector<uint8_t>& first_au) {
+    const uint8_t* sps = nullptr;
+    const uint8_t* pps = nullptr;
+    int sps_size = 0, pps_size = 0;
+    for (const auto& view : ucodec_test::split_annexb(first_au.data(),
+                                                      first_au.size())) {
+        const NalPayload nal = nal_payload(view);
+        if (nal.size < 1) continue;
+        const int type = nal.data[0] & 0x1f;
+        if (type == 7 && !sps) {
+            sps = nal.data;
+            sps_size = nal.size;
+        } else if (type == 8 && !pps) {
+            pps = nal.data;
+            pps_size = nal.size;
+        }
+    }
+    if (!sps || !pps || sps_size < 4) return {};
+    std::vector<uint8_t> c;
+    c.push_back(1);             /* configurationVersion */
+    c.push_back(sps[1]);        /* profile_idc */
+    c.push_back(sps[2]);        /* constraint flags */
+    c.push_back(sps[3]);        /* level_idc */
+    c.push_back(0xfc | 3);      /* lengthSizeMinusOne = 3 */
+    c.push_back(0xe0 | 1);      /* numOfSequenceParameterSets = 1 */
+    c.push_back(static_cast<uint8_t>(sps_size >> 8));
+    c.push_back(static_cast<uint8_t>(sps_size & 0xff));
+    c.insert(c.end(), sps, sps + sps_size);
+    c.push_back(1);             /* numOfPictureParameterSets */
+    c.push_back(static_cast<uint8_t>(pps_size >> 8));
+    c.push_back(static_cast<uint8_t>(pps_size & 0xff));
+    c.insert(c.end(), pps, pps + pps_size);
+    return c;
+}
+
+/* One MP4 sample from an Annex-B AU: 4-byte big-endian length prefixes,
+ * parameter sets removed (they live in the avcC extradata). */
+std::vector<uint8_t> au_to_mp4_sample(const std::vector<uint8_t>& au) {
+    std::vector<uint8_t> sample;
+    for (const auto& view : ucodec_test::split_annexb(au.data(), au.size())) {
+        const NalPayload nal = nal_payload(view);
+        if (nal.size < 1) continue;
+        const int type = nal.data[0] & 0x1f;
+        if (type == 7 || type == 8) continue;
+        const uint32_t n = static_cast<uint32_t>(nal.size);
+        sample.push_back(static_cast<uint8_t>(n >> 24));
+        sample.push_back(static_cast<uint8_t>(n >> 16));
+        sample.push_back(static_cast<uint8_t>(n >> 8));
+        sample.push_back(static_cast<uint8_t>(n));
+        sample.insert(sample.end(), nal.data, nal.data + nal.size);
+    }
+    return sample;
+}
+
+/* The first AU split into its leading parameter-set packet and the
+ * picture packet: the shape-refusal test needs the parameter sets to
+ * arrive in an earlier, accepted packet so the replay prefix is
+ * load-bearing for the replacement engine. */
+void split_headers_and_picture(const std::vector<uint8_t>& au,
+                               std::vector<uint8_t>* headers,
+                               std::vector<uint8_t>* picture) {
+    bool in_picture = false;
+    for (const auto& view : ucodec_test::split_annexb(au.data(), au.size())) {
+        const NalPayload nal = nal_payload(view);
+        if (nal.size < 1) continue;
+        const int type = nal.data[0] & 0x1f;
+        if (type >= 1 && type <= 5) in_picture = true;
+        std::vector<uint8_t>* dst = in_picture ? picture : headers;
+        dst->insert(dst->end(), view.data, view.data + view.size);
+    }
+}
+
 struct Shape {
     int bit_depth;
     int csp;
@@ -796,6 +920,331 @@ TEST_F(InjectSilent, SilentHwSessionWithoutFallbackFailsLoudly) {
                                    "no-output-watchdog=64"));
     /* No SW rebuild happened: the session stayed on the hw path. */
     EXPECT_NE(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
+    ucodec_decoder_destroy(d);
+}
+
+/* ---- P1-4 (TD-21): runtime UNSUPPORTED continues the chain -------- */
+
+/* The injection makes the session's first engine answer UNSUPPORTED on
+ * its first packet without consuming it - the shape-refusal shape of a
+ * driver that cannot serve this stream. The chain machine must continue
+ * and the next engine must decode that same packet; output must match
+ * the pure-software reference frame-for-frame. */
+class InjectFirstUnsupported : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ::setenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED", "1", 1);
+    }
+    void TearDown() override {
+        ::unsetenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    }
+};
+
+TEST_F(InjectFirstUnsupported, HwSessionContinuesChain) {
+    std::vector<uint8_t> blob(testvec::h264_annexb,
+                              testvec::h264_annexb + testvec::h264_annexb_len);
+    const auto aus = split_access_units_h264(blob);
+    ASSERT_FALSE(aus.empty());
+
+    ucodec_dec_config c{};
+    c.codec = "h264";
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 32;
+    c.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    const ucodec_path initial = ucodec_decoder_get_path(d);
+
+    const ucodec_status first = decode_au(d, aus[0], 0);
+    /* armed once per session; the reference session below must not see it */
+    ::unsetenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    if (initial == UCODEC_PATH_SW) {
+        /* No hardware engine came up: the software slot is the chain
+         * tail, so the refusal is honest and the session must not wedge. */
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, first);
+        const std::string why = ucodec_decoder_get_path_reason(d);
+        EXPECT_NE(std::string::npos, why.find("run-unsupported(")) << why;
+        EXPECT_NE(std::string::npos, why.find("chain-exhausted(")) << why;
+        ASSERT_EQ(UCODEC_OK, decode_au(d, aus[0], 0))
+            << "the refusal was not consumed: the same packet decodes next";
+    } else {
+        EXPECT_EQ(UCODEC_OK, first)
+            << "the next engine must decode the triggering packet";
+        EXPECT_NE(initial, ucodec_decoder_get_path(d))
+            << "the session must have continued the chain";
+        const std::string why = ucodec_decoder_get_path_reason(d);
+        EXPECT_NE(std::string::npos, why.find("run-unsupported(")) << why;
+        EXPECT_NE(std::string::npos, why.find("chain-continue(")) << why;
+    }
+    feed_aus(d, aus, 1);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+
+    /* Reference: same stream, same packetization, forced software. */
+    ucodec_decoder* r = make_dec("h264");
+    ASSERT_NE(nullptr, r);
+    ucodec_test::FrameSink ref;
+    ucodec_decoder_set_ram_cb(r, FrameSink::cb, &ref);
+    feed_aus(r, aus, 0);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(r));
+    ucodec_decoder_destroy(r);
+
+    ASSERT_EQ(5u, ref.frames.size()) << "vector contains exactly 5 frames";
+    expect_same_frames(fs, ref, "chain continuation");
+}
+
+/* Parameter sets in an earlier packet: the refusal happens on the
+ * picture packet, so the replacement only decodes it if the accepted
+ * prefix (SPS/PPS) is replayed into the fresh session. */
+TEST(InjectUnsupportedHop, PrefixReplayCarriesParameterSets) {
+    std::vector<uint8_t> blob(testvec::h264_annexb,
+                              testvec::h264_annexb + testvec::h264_annexb_len);
+    const auto aus = split_access_units_h264(blob);
+    ASSERT_FALSE(aus.empty());
+    std::vector<uint8_t> headers, picture;
+    split_headers_and_picture(aus[0], &headers, &picture);
+    ASSERT_FALSE(headers.empty()) << "first AU must carry SPS/PPS";
+    ASSERT_FALSE(picture.empty());
+
+    ucodec_dec_config c{};
+    c.codec = "h264";
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 32;
+    c.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    const ucodec_path initial = ucodec_decoder_get_path(d);
+    if (initial == UCODEC_PATH_SW) {
+        ucodec_decoder_destroy(d);
+        UC_SKIP_NO_HW("1", "no hardware decode session for the hop leg");
+    }
+
+    /* Packet 1 (parameter sets only) is accepted and recorded as the
+     * replay prefix; the injection arms for the picture packet. */
+    ASSERT_EQ(UCODEC_OK, decode_au(d, headers, 0));
+    ::setenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED", "1", 1);
+    ASSERT_EQ(UCODEC_OK, decode_au(d, picture, 0))
+        << "the replacement must decode the picture after the replay";
+    ::unsetenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    EXPECT_NE(initial, ucodec_decoder_get_path(d));
+    feed_aus(d, aus, 1);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+
+    /* Reference: the same packetization on software. */
+    ucodec_decoder* r = make_dec("h264");
+    ASSERT_NE(nullptr, r);
+    ucodec_test::FrameSink ref;
+    ucodec_decoder_set_ram_cb(r, FrameSink::cb, &ref);
+    ASSERT_EQ(UCODEC_OK, decode_au(r, headers, 0));
+    ASSERT_EQ(UCODEC_OK, decode_au(r, picture, 0));
+    feed_aus(r, aus, 1);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(r));
+    ucodec_decoder_destroy(r);
+
+    ASSERT_EQ(5u, ref.frames.size());
+    expect_same_frames(fs, ref, "prefix replay");
+}
+
+/* Length-prefixed (MP4 sample + avcC) sessions convert before every
+ * engine sees the packet; the hop must retry the converted elementary
+ * packet, not the raw sample. */
+TEST(InjectUnsupportedHop, LengthPrefixedHopRetriesConvertedSample) {
+    const std::string path = ::testing::TempDir() + "ucodec-p14-lp.264";
+    std::vector<int64_t> au_pts;
+    if (!ucodec_corpus::encode_x264(path, 320, 240, 5, "bframes=0:keyint=30",
+                                    &au_pts)) {
+        GTEST_SKIP() << "x264 encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const auto aus = split_access_units_h264(stream);
+    ASSERT_EQ(5u, aus.size());
+    const std::vector<uint8_t> avcc = build_avcc_h264(aus[0]);
+    ASSERT_FALSE(avcc.empty());
+    std::vector<std::vector<uint8_t>> samples;
+    for (const auto& au : aus) {
+        samples.push_back(au_to_mp4_sample(au));
+        ASSERT_FALSE(samples.back().empty());
+    }
+
+    ucodec_dec_config c{};
+    c.codec = "h264";
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 32;
+    c.output = UCODEC_OUTPUT_RAM;
+    c.packet_format = UCODEC_PKTS_LENGTH_PREFIXED;
+    c.extradata = avcc.data();
+    c.extradata_size = static_cast<int>(avcc.size());
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    const ucodec_path initial = ucodec_decoder_get_path(d);
+
+    ::setenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED", "1", 1);
+    const ucodec_status first =
+        ucodec_decoder_decode(d, samples[0].data(),
+                              static_cast<int>(samples[0].size()), 0);
+    ::unsetenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    if (initial == UCODEC_PATH_SW) {
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, first);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, samples[0].data(),
+                                        static_cast<int>(samples[0].size()), 0));
+    } else {
+        EXPECT_EQ(UCODEC_OK, first);
+        EXPECT_NE(initial, ucodec_decoder_get_path(d));
+        EXPECT_NE(nullptr, std::strstr(ucodec_decoder_get_path_reason(d),
+                                       "chain-continue("));
+    }
+    for (size_t i = 1; i < samples.size(); ++i)
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, samples[i].data(),
+                                        static_cast<int>(samples[i].size()),
+                                        static_cast<int64_t>(i)))
+            << "sample " << i;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+
+    /* Reference: the same length-prefixed stream, forced software. */
+    ucodec_dec_config rc{};
+    rc.codec = "h264";
+    rc.prefer_hw = 0;
+    rc.allow_sw_fallback = 1;
+    rc.output = UCODEC_OUTPUT_RAM;
+    rc.packet_format = UCODEC_PKTS_LENGTH_PREFIXED;
+    rc.extradata = avcc.data();
+    rc.extradata_size = static_cast<int>(avcc.size());
+    ucodec_decoder* r = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&rc, &r));
+    ucodec_test::FrameSink ref;
+    ucodec_decoder_set_ram_cb(r, FrameSink::cb, &ref);
+    for (size_t i = 0; i < samples.size(); ++i)
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(r, samples[i].data(),
+                                        static_cast<int>(samples[i].size()),
+                                        static_cast<int64_t>(i)))
+            << "ref sample " << i;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(r));
+    ucodec_decoder_destroy(r);
+
+    ASSERT_EQ(5u, ref.frames.size());
+    expect_same_frames(fs, ref, "length-prefixed hop");
+}
+
+/* allow_sw_fallback=0: the chain may still continue to another hardware
+ * engine, but never to software; a chain that ends there must answer
+ * UNSUPPORTED and leave the session in place. */
+TEST(InjectUnsupportedPolicy, DeniedSoftwareFallbackNeverSwitches) {
+    ScopedEnvUnset guard("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    std::vector<uint8_t> blob(testvec::h264_annexb,
+                              testvec::h264_annexb + testvec::h264_annexb_len);
+    const auto aus = split_access_units_h264(blob);
+    ASSERT_FALSE(aus.empty());
+
+    ucodec_dec_config c{};
+    c.codec = "h264";
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 0;
+    c.max_consecutive_errors = 32;
+    c.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    if (ucodec_decoder_create(&c, &d) != UCODEC_OK) {
+        if (ucodec_test::hw_required("1"))
+            GTEST_FAIL() << "UCODEC_REQUIRE_HW set but no hw session";
+        GTEST_SKIP() << "no hardware decode session on this machine";
+        return;
+    }
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    const ucodec_path initial = ucodec_decoder_get_path(d);
+    ASSERT_NE(UCODEC_PATH_SW, initial);
+
+    ::setenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED", "1", 1);
+    const ucodec_status first = decode_au(d, aus[0], 0);
+    const ucodec_path after = ucodec_decoder_get_path(d);
+    const std::string why = ucodec_decoder_get_path_reason(d);
+    if (after != initial) {
+        /* A second hardware engine took over: hw->hw is allowed. */
+        EXPECT_EQ(UCODEC_OK, first);
+        EXPECT_NE(UCODEC_PATH_SW, after);
+        EXPECT_NE(std::string::npos, why.find("chain-continue(")) << why;
+    } else {
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, first);
+        EXPECT_EQ(initial, after);
+        EXPECT_NE(std::string::npos, why.find("run-unsupported(")) << why;
+        EXPECT_NE(std::string::npos, why.find("software fallback denied"))
+            << why;
+        EXPECT_EQ(UCODEC_OK, decode_au(d, aus[0], 0))
+            << "the refusal was not consumed: the engine still decodes";
+    }
+    ucodec_decoder_destroy(d);
+}
+
+/* A forced-software session starts on the chain tail: a refusal has no
+ * successor, so it surfaces and the session must stay usable. */
+TEST(InjectUnsupportedPolicy, SoftwareTailRefusesWithoutNextEngine) {
+    ScopedEnvUnset guard("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    std::vector<uint8_t> blob(testvec::h264_annexb,
+                              testvec::h264_annexb + testvec::h264_annexb_len);
+    const auto aus = split_access_units_h264(blob);
+    ASSERT_FALSE(aus.empty());
+
+    ucodec_decoder* d = make_dec("h264");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
+
+    ::setenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED", "1", 1);
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, decode_au(d, aus[0], 0));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_decoder_get_path(d));
+    const std::string why = ucodec_decoder_get_path_reason(d);
+    EXPECT_NE(std::string::npos, why.find("run-unsupported(")) << why;
+    EXPECT_NE(std::string::npos, why.find("chain-exhausted(")) << why;
+
+    ASSERT_EQ(UCODEC_OK, decode_au(d, aus[0], 0));
+    feed_aus(d, aus, 1);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    EXPECT_EQ(5u, fs.frames.size());
+    ucodec_decoder_destroy(d);
+}
+
+/* Mid-stream refusal: once a frame reached the caller the session can no
+ * longer rebuild losslessly, so the verdict is permanent (no hop, no
+ * path change) - and the engine is not wedged by it either. */
+TEST(InjectUnsupportedPolicy, RefusalAfterFirstFrameNeverRebuilds) {
+    ScopedEnvUnset guard("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+    std::vector<uint8_t> blob(testvec::h264_annexb,
+                              testvec::h264_annexb + testvec::h264_annexb_len);
+    const auto aus = split_access_units_h264(blob);
+    ASSERT_FALSE(aus.empty());
+
+    ucodec_decoder* d = make_dec("h264");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    feed_aus(d, aus, 0);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ASSERT_EQ(5u, fs.frames.size());
+    const ucodec_path before = ucodec_decoder_get_path(d);
+
+    ::setenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED", "1", 1);
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, decode_au(d, aus[0], 0));
+    EXPECT_EQ(before, ucodec_decoder_get_path(d)) << "no rebuild mid-stream";
+    const std::string why = ucodec_decoder_get_path_reason(d);
+    EXPECT_NE(std::string::npos, why.find("frames already delivered"))
+        << why;
+    EXPECT_EQ(UCODEC_OK, decode_au(d, aus[1], 1))
+        << "the session must keep decoding after the verdict";
     ucodec_decoder_destroy(d);
 }
 

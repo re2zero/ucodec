@@ -42,11 +42,28 @@ struct ucodec_decoder {
     int frames_in_call = 0;
     int silent_calls = 0;
     int injected_silent_ = 0; /* UCODEC_INJECT_SILENT_DECODE test hook */
+    int64_t frames_total = 0; /* session lifetime: gates the P1-4 hop */
     /* B2 length-prefixed relay (E3): the codec row's direct MP4 ->
      * Annex-B converter (h264/hevc rows; pass-through rows and the
      * default mode carry no converter). */
     ucodec::parse::Mp4ToAnnexb lpc;
     bool lpc_active = false;
+    /* P1-4 (TD-21) runtime chain continuation. Engines can discover
+     * "this stream shape is not mine" only when the first parameter
+     * sets arrive; before any frame has been delivered the session can
+     * continue down the codec row's chain. The packets that produced no
+     * output so far are kept verbatim (already in the engine's
+     * elementary form) so a replacement session can replay the prefix
+     * and then retry the packet that tripped the refusal. */
+    struct PrefixPacket {
+        std::vector<uint8_t> bytes;
+        int64_t pts = 0;
+    };
+    std::vector<PrefixPacket> prefix;
+    size_t prefix_bytes = 0;
+    bool prefix_full = false; /* cap hit: replay cannot be guaranteed */
+    int engine_pos = -1;      /* active slot in the row's dec_engines */
+    bool injected_first_unsupported_ = false;
 };
 
 namespace ucodec {
@@ -56,6 +73,7 @@ namespace ucodec {
 static void decoder_ram_trampoline(const ucodec_frame* f, void* user) {
     auto* dec = static_cast<ucodec_decoder*>(user);
     ++dec->frames_in_call;
+    ++dec->frames_total;
     if (dec->cb.ram) dec->cb.ram(f, dec->cb.user);
 }
 
@@ -63,6 +81,7 @@ static void decoder_dmabuf_trampoline(const ucodec_dmabuf_frame* f,
                                       void* user) {
     auto* dec = static_cast<ucodec_decoder*>(user);
     ++dec->frames_in_call;
+    ++dec->frames_total;
     if (dec->cb.dmabuf) dec->cb.dmabuf(f, dec->cb.user);
 }
 
@@ -223,6 +242,7 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
                 ULOG_WARN("decoder: impl reports engine '%s', chain slot '%s'",
                           dec->impl->engine_id(), ed->id);
             dec->path = ed->path;
+            dec->engine_pos = static_cast<int>(e - desc->dec_engines);
             if (ed->kind == ucodec::EngineKind::Software) {
                 if (dec->path_reason.empty()) dec->path_reason = "sw";
                 else dec->path_reason += " -> sw";
@@ -294,6 +314,207 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
 
 namespace ucodec {
 
+/* ---- P1-4 (TD-21): runtime chain continuation ---------------------- */
+
+/* The replay prefix is bounded: parameter sets plus whatever precedes
+ * the first picture are tiny; a "stream prefix" in the megabytes is not
+ * a shape-refusal trigger and replay is refused instead of accumulated. */
+constexpr size_t kPrefixCapBytes = 1u << 20; /* 1 MiB */
+constexpr size_t kPrefixCapPackets = 64;
+
+static void append_reason_once(std::string* reason, const std::string& piece) {
+    if (reason->find(piece) == std::string::npos) *reason += "; " + piece;
+}
+
+static int chain_index_of(const CodecDesc& desc, const char* engine_id) {
+    if (!engine_id || !desc.dec_engines) return -1;
+    for (int i = 0; desc.dec_engines[i]; ++i)
+        if (std::strcmp(desc.dec_engines[i], engine_id) == 0) return i;
+    return -1;
+}
+
+/* Keep a packet that answered OK without producing a frame: a later
+ * engine needs it to see the same stream prefix (parameter sets, sequence
+ * headers) when the current engine refuses the shape. */
+static void record_prefix(ucodec_decoder* dec, const uint8_t* data, int size,
+                          int64_t pts) {
+    if (size <= 0) return;
+    if (dec->prefix.size() >= kPrefixCapPackets ||
+        dec->prefix_bytes + static_cast<size_t>(size) > kPrefixCapBytes) {
+        dec->prefix_full = true;
+        dec->prefix.clear();
+        dec->prefix_bytes = 0;
+        ULOG_INFO("decoder: stream prefix exceeds the replay cap; chain "
+                  "continuation disabled for this stream");
+        return;
+    }
+    ucodec_decoder::PrefixPacket p;
+    p.bytes.assign(data, data + size);
+    p.pts = pts;
+    dec->prefix.push_back(std::move(p));
+    dec->prefix_bytes += static_cast<size_t>(size);
+}
+
+/* Install a replacement session that accepted the prefix and the
+ * triggering packet. Fresh engine => fresh error/health counters. */
+static ucodec_status commit_chain_candidate(ucodec_decoder* dec,
+                                            std::unique_ptr<IDecoderImpl> cand,
+                                            int pos, const EngineDesc& ed,
+                                            const std::string& from,
+                                            const std::string& trail,
+                                            ucodec_status status) {
+    dec->impl = std::move(cand);
+    dec->engine_pos = pos;
+    dec->path = ed.path;
+    dec->path_reason += trail;
+    dec->path_reason +=
+        "; chain-continue(" + from + "->" + std::string(ed.id) + ")";
+    if (ed.kind == EngineKind::Software) {
+        dec->path_reason += " -> sw";
+        dec->switched_to_sw = true;
+    }
+    dec->consecutive_errors = 0;
+    dec->err_window = 0;
+    dec->window_calls = 0;
+    dec->silent_calls = 0;
+    ULOG_WARN("decoder: %s", dec->path_reason.c_str());
+    return status;
+}
+
+/* Engines discover a shape refusal only when the first parameter sets /
+ * first picture arrive (VA: no Main10/Main12/4:4:4 profile; cuvid: 4:2:2/
+ * 12-bit; software engines: their own contracts). The create-time chain
+ * cannot see it. This machine continues the chain at decode time, but
+ * only before any frame reached the caller: everything fed so far
+ * produced no output, so replaying the prefix into the replacement keeps
+ * the session lossless. Candidate eligibility mirrors the create loop
+ * (allow_sw_fallback gates the software slot; dmabuf output has no
+ * software hop; !prefer_hw skips hardware). The packet that tripped the
+ * refusal is retried on the replacement - an engine that refuses a shape
+ * has not decoded that picture, so nothing is consumed twice. When no
+ * candidate answers, the original session stays in place and the caller
+ * keeps the honest UNSUPPORTED. */
+static ucodec_status continue_chain_on_unsupported(ucodec_decoder* dec,
+                                                   const uint8_t* data,
+                                                   int size, int64_t pts,
+                                                   const std::string& why) {
+    const std::string from = dec->impl ? dec->impl->engine_id() : "?";
+    append_reason_once(&dec->path_reason,
+                       "run-unsupported(" + from + "): " +
+                           (why.empty() ? "no detail" : why));
+
+    if (dec->frames_total > 0) {
+        /* Mid-stream refusal: pictures are already at the caller and the
+         * rebuilt session could not resume from a keyframe without a
+         * caller contract change. Keep the permanent verdict. */
+        append_reason_once(&dec->path_reason,
+                           "chain-continue denied(" + from +
+                               "): frames already delivered");
+        return UCODEC_ERR_UNSUPPORTED;
+    }
+    const CodecDesc* drow = find_codec(dec->cfg.codec);
+    const ProbeDetail& probe = probe_cached();
+    const ucodec_codec_caps* caps = find_caps(probe.pub, dec->cfg.codec);
+    if (!drow || !drow->dec_engines || dec->engine_pos < 0 || !caps) {
+        append_reason_once(&dec->path_reason,
+                           "chain-continue unavailable(" + from +
+                               "): table drift");
+        return UCODEC_ERR_UNSUPPORTED;
+    }
+    if (dec->prefix_full) {
+        append_reason_once(&dec->path_reason,
+                           "chain-continue denied(" + from +
+                               "): stream prefix exceeds the replay cap");
+        return UCODEC_ERR_UNSUPPORTED;
+    }
+    if (dec->switched_to_sw) {
+        append_reason_once(&dec->path_reason, "chain-exhausted(" + from + ")");
+        return UCODEC_ERR_UNSUPPORTED;
+    }
+
+    const int64_t frames_before = dec->frames_total;
+    std::string trail;
+    for (int i = dec->engine_pos + 1; drow->dec_engines[i]; ++i) {
+        const char* id = drow->dec_engines[i];
+        const EngineDesc* ed = find_engine(id);
+        if (!ed || !ed->create_decoder) continue; /* table drift */
+        if (ed->kind == EngineKind::Software) {
+            if (dec->cfg.prefer_hw && !dec->cfg.allow_sw_fallback) {
+                trail += "; chain-stopped(" + from + "->" + id +
+                         "): software fallback denied";
+                break;
+            }
+            if (dec->cfg.output == UCODEC_OUTPUT_DMABUF) {
+                trail += "; chain-stopped(" + from + "->" + id +
+                         "): dmabuf output has no software hop";
+                break;
+            }
+        } else if (!dec->cfg.prefer_hw) {
+            continue; /* forced-sw: hardware engines are not candidates */
+        }
+        if (ed->dec_gate) {
+            const EngineVerdict v = ed->dec_gate(probe, *caps, dec->cfg.codec);
+            if (v.verdict == EngineGate::Skip) continue;
+            if (v.verdict == EngineGate::NotSupported) {
+                trail += std::string("; chain-skip(") + id + "): " + v.reason;
+                continue;
+            }
+        }
+
+        std::string create_reason;
+        ucodec_status create_status = UCODEC_ERR_SW_FAILED;
+        auto cand = ed->create_decoder(ed->id, dec->cfg, probe,
+                                       &create_reason, &create_status);
+        if (!cand) {
+            trail += "; chain-continue(" + from + "->" + id +
+                     "): create failed: " + create_reason;
+            continue;
+        }
+        /* The replacement must see the same prefix the old engine saw. */
+        ucodec_status rst = UCODEC_OK;
+        for (const auto& p : dec->prefix) {
+            rst = cand->decode(p.bytes.data(),
+                               static_cast<int>(p.bytes.size()), p.pts,
+                               dec->impl_cb);
+            if (rst != UCODEC_OK) break;
+        }
+        if (rst != UCODEC_OK) {
+            const std::string detail = cand->last_error();
+            trail += "; chain-continue(" + from + "->" + id +
+                     "): prefix replay failed: " +
+                     (detail.empty() ? "no detail" : detail);
+            if (dec->frames_total > frames_before) {
+                /* Frames already reached the caller from this candidate:
+                 * keeping it is the only duplicate-free end state. */
+                trail += "; committed after partial output";
+                return commit_chain_candidate(dec, std::move(cand), i, *ed,
+                                              from, trail, rst);
+            }
+            continue;
+        }
+        const ucodec_status retry = cand->decode(
+            data, size, pts, dec->impl_cb);
+        if (retry == UCODEC_ERR_UNSUPPORTED) {
+            const std::string detail = cand->last_error();
+            trail += "; chain-continue(" + from + "->" + id + "): " +
+                     (detail.empty() ? "shape refused" : detail);
+            if (dec->frames_total > frames_before) {
+                trail += "; committed after partial output";
+                return commit_chain_candidate(dec, std::move(cand), i, *ed,
+                                              from, trail, retry);
+            }
+            continue;
+        }
+        return commit_chain_candidate(dec, std::move(cand), i, *ed, from,
+                                      trail, retry);
+    }
+    dec->path_reason += trail;
+    append_reason_once(&dec->path_reason, "chain-exhausted(" + from + ")");
+    ULOG_WARN("decoder: no engine after %s can serve this stream: %s",
+              from.c_str(), dec->path_reason.c_str());
+    return UCODEC_ERR_UNSUPPORTED;
+}
+
 /* Returns true if the session was rebuilt on software. `forced_reason`
  * (the P0-2 watchdog) bypasses the error counters: the caller already
  * decided the hw path is unhealthy. */
@@ -341,10 +562,26 @@ static bool maybe_fallback_after_errors(ucodec_decoder* dec,
                                        dec->cfg.max_consecutive_errors) +
                                    " -> sw fallback");
     dec->switched_to_sw = true;
+    const int sw_pos = drow ? chain_index_of(*drow, swd->id) : -1;
+    if (sw_pos >= 0) dec->engine_pos = sw_pos;
     dec->consecutive_errors = 0;
     dec->err_window = 0;
     dec->window_calls = 0;
     dec->silent_calls = 0;
+    /* P1-4: an early rebuild (no frame delivered yet) must not strand
+     * the fresh session without the prefix that shaped the stream -
+     * replaying it is lossless because it produced no output. */
+    if (dec->frames_total == 0) {
+        for (const auto& p : dec->prefix) {
+            if (dec->impl->decode(p.bytes.data(),
+                                  static_cast<int>(p.bytes.size()), p.pts,
+                                  dec->impl_cb) != UCODEC_OK) {
+                ULOG_WARN("decoder: sw fallback prefix replay failed: %s",
+                          dec->impl->last_error().c_str());
+                break;
+            }
+        }
+    }
     ULOG_WARN("decoder: %s", dec->path_reason.c_str());
     return true;
 }
@@ -386,28 +623,18 @@ static ucodec_status silent_decode_watchdog(ucodec_decoder* dec) {
  * converter (1:1, the bsf's shape); flush resets the h264 state
  * machine so the next stream starts fresh. One decode_common call is
  * one outcome for the error-density window. */
-static ucodec_status relay_through_lpc(ucodec_decoder* dec,
-                                       const uint8_t* data, int size,
-                                       int64_t pts, bool flush_only) {
-    if (flush_only) {
-        dec->lpc.reset();
-        return dec->impl->flush(dec->impl_cb);
-    }
-    std::vector<uint8_t> converted;
-    if (!dec->lpc.convert(data, size, &converted)) {
+static bool convert_lpc_packet(ucodec_decoder* dec, const uint8_t* data,
+                               int size, std::vector<uint8_t>* converted) {
+    if (!dec->lpc.convert(data, size, converted)) {
         /* Conversion refused: the declared framing cannot apply to
          * this data - a deferred config error, not decode health, so
          * it bypasses the error machine (no fallback escalation from
          * bad input). The converter accepted the extradata at create
          * and only fails per-packet (caught live: a garbage avcC has
          * no parameter sets to inject). */
-        return UCODEC_ERR_INVALID_ARG;
+        return false;
     }
-    const ucodec_status st =
-        dec->impl->decode(converted.data(),
-                          static_cast<int>(converted.size()), pts,
-                          dec->impl_cb);
-    return st; /* surfaces to the error machine */
+    return true;
 }
 
 static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
@@ -450,11 +677,52 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
         return silent_decode_watchdog(dec);
     }
 
-    ucodec_status st =
-        dec->lpc_active ? relay_through_lpc(dec, data, size, pts, flush_only)
-                        : (flush_only ? dec->impl->flush(dec->impl_cb)
-                                      : dec->impl->decode(data, size, pts,
-                                                          dec->impl_cb));
+    /* P1-4 test hook (docs/TESTING.md): the session's first engine
+     * refuses its first packet as a stream-shape refusal. The packet is
+     * not consumed - the chain machine must continue and the next engine
+     * must decode this same packet. */
+    bool injected_unsupported = false;
+    if (!flush_only) {
+        const char* env = ::getenv("UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED");
+        if (env && std::atoi(env) > 0 && !dec->injected_first_unsupported_) {
+            dec->injected_first_unsupported_ = true;
+            injected_unsupported = true;
+        }
+    }
+
+    /* B2/E3 relay first: the bytes every impl will see (the P1-4 prefix
+     * store and the hop retry must use the same elementary form). */
+    std::vector<uint8_t> converted;
+    const uint8_t* fed = data;
+    int fed_size = size;
+    if (flush_only) {
+        if (dec->lpc_active) dec->lpc.reset();
+    } else if (dec->lpc_active) {
+        if (!convert_lpc_packet(dec, data, size, &converted))
+            return UCODEC_ERR_INVALID_ARG;
+        fed = converted.data();
+        fed_size = static_cast<int>(converted.size());
+    }
+
+    bool hop_ran = false;
+    ucodec_status st;
+    if (flush_only) {
+        st = dec->impl->flush(dec->impl_cb);
+    } else if (injected_unsupported) {
+        hop_ran = true;
+        st = continue_chain_on_unsupported(
+            dec, fed, fed_size, pts,
+            "UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED (first-engine shape "
+            "refusal)");
+    } else {
+        st = dec->impl->decode(fed, fed_size, pts, dec->impl_cb);
+        if (st == UCODEC_ERR_UNSUPPORTED) {
+            /* P1-4: the engine discovered the shape is not its own. */
+            hop_ran = true;
+            st = continue_chain_on_unsupported(dec, fed, fed_size, pts,
+                                               dec->impl->last_error());
+        }
+    }
     if (st == UCODEC_OK) {
         dec->consecutive_errors = 0;
         if (!flush_only) record_outcome(true);
@@ -475,14 +743,32 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
         maybe_fallback_after_errors(dec);
         /* The current packet was consumed by the failed impl; after a
          * fallback the caller should re-send from the next keyframe. */
-    } else if (st == UCODEC_ERR_UNSUPPORTED) {
+    } else if (st == UCODEC_ERR_UNSUPPORTED && !hop_ran) {
         /* Permanent stream-shape refusal: surface the engine detail on
          * the path-reason channel so a caller holding a created session
          * learns why no frame can ever come. Not a health event - the
-         * fallback counters stay untouched. */
+         * fallback counters stay untouched. (When the chain machine ran,
+         * it already recorded every hop verdict.) */
         const std::string& why = dec->impl->last_error();
         if (!why.empty() && dec->path_reason.find(why) == std::string::npos)
             dec->path_reason += "; " + why;
+    }
+
+    /* P1-4 prefix bookkeeping: keep what the active engine saw while no
+     * frame has been delivered (a later engine needs the same stream
+     * prefix); once a frame reaches the caller the hop is over. A flush
+     * drains the session - the next packet starts a fresh segment. */
+    if (flush_only) {
+        dec->prefix.clear();
+        dec->prefix_bytes = 0;
+        dec->prefix_full = false;
+    } else if (dec->frames_total > 0) {
+        if (!dec->prefix.empty()) {
+            dec->prefix.clear();
+            dec->prefix_bytes = 0;
+        }
+    } else if (st == UCODEC_OK) {
+        record_prefix(dec, fed, fed_size, pts);
     }
     return st;
 }

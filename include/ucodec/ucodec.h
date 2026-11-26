@@ -320,6 +320,10 @@ ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
 /* Feed one Annex-B packet (one access unit). Truncated/corrupt input is
  * tolerated: errors are counted, at the threshold the decoder either
  * falls back (allow_sw_fallback) or starts returning UCODEC_ERR_HW/SW_FAILED.
+ * A stream-shape UCODEC_ERR_UNSUPPORTED before any frame was delivered
+ * continues the codec's engine chain: the same packet is retried on the
+ * next eligible engine and get_path()/get_path_reason() reflect the
+ * switch (P1-4; mid-stream refusals stay permanent).
  * Frames are delivered via the RAM or DMABUF callback set below. */
 ucodec_status ucodec_decoder_decode(ucodec_decoder* dec, const uint8_t* data,
                                     int size, int64_t pts);

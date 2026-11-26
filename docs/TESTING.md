@@ -1,6 +1,6 @@
 # ucodec 测试与边界验证（当前门禁）
 
-> 状态：**当前有效（2026-11-25，0.3.2）**。
+> 状态：**当前有效（2026-11-26，0.3.2）**。
 > 本文件只记录当前测试矩阵、边界清单与通过标准；历史测试计数/旧硬件
 > 矩阵已归档到 [docs/archive/](archive/)，**不作为当前门禁依据**。
 > 目标：每次会话用同一套可复现命令判断“是否真的通过”，避免多轮会话后
@@ -108,9 +108,9 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
 | 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe`/`set_bitrate` = `UNSUPPORTED`；`set_bitrate` 越界（0/负/2^31/INT64_MAX）与销毁后句柄 → `INVALID_ARG` |
 | 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
-| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k` |
+| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k`；**运行期 `UNSUPPORTED` 续链**（注入：hw→下一引擎重试同包并逐像素对纯软件参考、参数集前缀重放、LP 会话重试转换后字节；SW 尾/禁止 SW/首帧后拒绝三条不续链边界） |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提）；无硬件 SKIP |
-| 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变） |
+| 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变）；**运行期形状拒绝不跳软件**（注入：路径不变、reason 含 `dmabuf output has no software hop`、触发包未被消费） |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
 | 8 | `format_map` | unit | 无 | plane_count/格式映射 |
 | 9-12 | `fallback_hw_ok/no_hw/hw_fail/dmabuf_no_hw` | unit | 视形态 | 三态回退/禁止回退/DMABUF 无 SW |
@@ -142,7 +142,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-26 会话 32 实测）**
+**当前基线（2026-11-26 会话 33 实测）**
 
 - `build-all`：32/32 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
@@ -152,12 +152,15 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   压设备。无输出看门狗已落地：连续的静默 hw 会话会回退 SW 或 `HW_FAILED`，
   不再以“OK + 0 帧”假绿。P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会
   因 `cuvidCreateDecoder` 会话创建失败而门禁失败（重跑即过），属设备负载，
-  非产品路径缺陷。
-- Intel iHD（`LIBVA_DRIVER_NAME=iHD`，conformance 语料在
-  `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR`）：
-  `uc-test-va-direct` 24/28（4 项因未 staging vp9/hevc conformance 跳过；
-  h264 参考腿 = OpenH264）。
-- ASan：`build-asan` 单元 18/18；任何修复后必须重跑并记录当前结果。
+  非产品路径缺陷。P1-4 真机腿在 P600 跑 `cuvid -> openh264` 续链（逐像素
+  对纯软件参考）。
+- Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`）：
+  全量 ctest **32/32 无 SKIP**；`uc-test-va-direct` 24/28（4 项因未 staging
+  vp9/hevc conformance 跳过；h264 参考腿 = OpenH264）。P1-4 真机腿在
+  `renderD129` 跑 `va -> openh264` 续链，含 dmabuf 输出拒绝软件跳。
+- ASan：`build-asan` 首跑 31/32（`soak_encode_av1` 失败），该项单跑 35 s
+  通过，其余 31 项通过——SVT 内存/时序形态，非产品路径；失败项复跑方为
+  定案。
 
 ## 5. 边界验证清单（必须覆盖）
 
@@ -212,7 +215,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 禁止 SW 回退 | ✅ | 只封 SW，不封 hw→hw |
 | DMABUF 输出无 SW 跳 | ✅ | HW_FAILED/NO_DEVICE |
 | 连续错误/错误密度回退 | ✅ | 切换 reason/路径可见 |
-| 硬件首包 `UNSUPPORTED` | ⚠️ | 链继续到下一引擎（TD-21） |
+| 硬件首包 `UNSUPPORTED` | ✅ | 首帧前续链：前缀重放 + 同包重试下一引擎，成功时 `decode` 返回 OK、逐像素对纯软件参考；SW 尾/禁止 SW/DMABUF/首帧后四条边界保持 `UNSUPPORTED` 且不改变路径（P1-4） |
 | “OK + 连续 0 帧”静默会话 | ✅ | 看门狗（64 包）回退/报错；reason 含 `no-output-watchdog=64` |
 | 编码器运行期硬件失败 | ✅ | 软件重建一次：未交付帧重提（新会话首帧 key）、已交付帧不重提（下一帧强制 IDR）、`dts` 跨会话严格递增（常量偏移）、DMABUF 输入不回退；禁止回退/重建失败原样报错。SW-only 机断言不误触发 |
 | 错误注入不误伤坏输入 | ✅ | 转换期 `INVALID_ARG` 不进健康计数 |
@@ -236,7 +239,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 多 VAAPI 节点 first-wins | ⚠️ | 能力感知/每会话节点（TD-22） |
 | r600 双 layer / iHD 单 layer | ✅ | 展平正确 |
 | P010 R16+GR1616 / 单层 P010 | ✅ | 两种导出都识别 |
-| 驱动缺 profile（Main10/P2/AV1） | ⚠️ | 链继续（TD-21） |
+| 驱动缺 profile（Main10/P2/AV1） | ✅ | 首帧前按链继续到下一引擎（P1-4；注入腿在 P600/Intel 真机覆盖） |
 | NVDEC 并发 latch | ✅ | 串行门禁 + 无输出看门狗（回退或 `HW_FAILED`） |
 | 跨设备 EGL（显示 GPU≠解码 GPU） | ⚠️ | 诚实 SKIP/明确失败 |
 
@@ -287,7 +290,10 @@ HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。
    （`va`/`nv`/`egl` 或其列表），硬件腿 SKIP 视为失败。
 3. **环境覆盖**：`UCODEC_RENDER_NODE`、`LIBVA_DRIVER_NAME=iHD`、
    `UCODEC_FORCE_NO_HW`、`UCODEC_FORCE_HW_FAIL`、`UCODEC_INJECT_*`
-   （解码：`UCODEC_INJECT_DECODE_ERRORS` / `UCODEC_INJECT_SILENT_DECODE`；
+   （解码：`UCODEC_INJECT_DECODE_ERRORS` / `UCODEC_INJECT_SILENT_DECODE` /
+   `UCODEC_INJECT_FIRST_ENGINE_UNSUPPORTED`（arm 之后本会话首个解码调用按
+   “引擎在首包发现流形状不支持”处理，包不被消费；用于钉住运行期续链与
+   各条不续链边界）；
    编码：`UCODEC_INJECT_ENCODE_HW_FAIL=N`（arm 之后的前 N 次提交按“硬件会话坏了”
    返回 `HW_FAILED`，impl 不被调用）、
    `UCODEC_INJECT_ENCODE_FAIL_AFTER_OUTPUT=N`（arm 之后前 N 次**已交付本帧**的
