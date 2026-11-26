@@ -82,6 +82,13 @@ bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
         *reason = "bitrate must be > 0";
         return false;
     }
+    /* Session bit depth (P1-5): 0 and 8 are the historic 8-bit session,
+     * 10 selects the 10-bit input face. 12-bit and other depths are
+     * outside the contract (no engine serves them). */
+    if (c->bit_depth != 0 && c->bit_depth != 8 && c->bit_depth != 10) {
+        *reason = "bit_depth must be 0 (8-bit), 8 or 10";
+        return false;
+    }
     out->codec = codec;
     out->width = c->width;
     out->height = c->height;
@@ -90,6 +97,7 @@ bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
     out->low_latency = c->low_latency != 0;
     out->prefer_hw = c->prefer_hw != 0;
     out->allow_sw_fallback = c->allow_sw_fallback != 0;
+    out->bit_depth = c->bit_depth == 10 ? 10 : 8;
     return true;
 }
 
@@ -156,8 +164,12 @@ bool maybe_fallback_to_sw(ucodec_encoder* enc, const std::string& why) {
     if (swd && swd->create_encoder) {
         /* cfg.bitrate carries the live target: a P1-2 retarget that the
          * failed session had not applied yet is honored by the rebuilt
-         * session (the target applies from the next submission). */
-        sw = swd->create_encoder(swd->id, enc->cfg, probe_cached(), &reason);
+         * session (the target applies from the next submission). The
+         * depth (P1-5) rides along so the rebuilt session keeps the
+         * input face the caller configured. */
+        ucodec_status create_status = UCODEC_ERR_SW_FAILED;
+        sw = swd->create_encoder(swd->id, enc->cfg, probe_cached(), &reason,
+                                 &create_status);
     } else {
         reason = "no software encoder in the codec chain";
     }
@@ -228,6 +240,7 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
      * software leg). Reason strings keep their recorded shapes - unit
      * tests and harnesses parse path_reason. */
     std::string sw_create_reason; /* software-slot failure detail */
+    ucodec_status sw_create_status = UCODEC_ERR_SW_FAILED;
     for (const char* const* e = desc->enc_engines; e && *e; ++e) {
         const ucodec::EngineDesc* ed = ucodec::find_engine(*e);
         if (!ed || !ed->create_encoder) {
@@ -255,7 +268,9 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
         }
 
         std::string create_reason;
-        enc->impl = ed->create_encoder(ed->id, cfg, probe, &create_reason);
+        ucodec_status create_status = UCODEC_ERR_SW_FAILED;
+        enc->impl = ed->create_encoder(ed->id, cfg, probe, &create_reason,
+                                       &create_status);
         if (enc->impl) {
             if (std::strcmp(enc->impl->engine_id(), ed->id) != 0)
                 ULOG_WARN("encoder: impl reports engine '%s', chain slot '%s'",
@@ -281,6 +296,7 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
          * (exactly one sw attempt per create - the chain owns it). */
         if (ed->kind == ucodec::EngineKind::Software) {
             sw_create_reason = create_reason;
+            sw_create_status = create_status;
             break;
         }
         reason = std::string(ed->enc_fail_prefix) + ": " + create_reason;
@@ -303,11 +319,16 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
 
     if (!enc->impl) {
         /* The software slot failed its single attempt (forced-sw, or the
-         * chain tail after hardware hops). */
+         * chain tail after hardware hops). A permanent shape refusal
+         * (codec/bit depth no engine serves) keeps its own status: the
+         * caller must be able to tell "this shape can never be encoded"
+         * from "the path broke". */
         reason = "software encoder unavailable: " + sw_create_reason;
         ULOG_ERROR("encoder: %s", reason.c_str());
         delete enc;
-        return UCODEC_ERR_SW_FAILED;
+        return sw_create_status == UCODEC_ERR_UNSUPPORTED
+                   ? UCODEC_ERR_UNSUPPORTED
+                   : UCODEC_ERR_SW_FAILED;
     }
 
     ucodec::handle_registry_add(enc);

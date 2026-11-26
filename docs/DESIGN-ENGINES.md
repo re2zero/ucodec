@@ -31,10 +31,10 @@ src/parse/                  NAL/参数集/DPB/MP4->Annex-B 等共享码流服务
 | `nvenc` | VendorHw | NVENC | H.264/HEVC/AV1 8-bit | — |
 | `cuvid` | VendorHw | NVDEC | — | H.264/HEVC/VP9 8/10-bit；AV1 8-bit（10-bit 未实证） |
 | `x264` | Software | SW | H.264 8-bit | — |
-| `x265` | Software | SW | HEVC 8-bit | — |
+| `x265` | Software | SW | HEVC 8/10-bit | — |
 | `vpx-vp9` | Software | SW | VP9 8-bit | VP9 8/10-bit |
 | `dav1d` | Software | SW | — | AV1 8/10-bit |
-| `svt-av1` | Software | SW | AV1 8-bit | — |
+| `svt-av1` | Software | SW | AV1 8/10-bit | — |
 | `openh264` | Software | SW | — | H.264 8-bit |
 | `de265` | Software | SW | — | HEVC 8/10-bit |
 
@@ -106,7 +106,8 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 - 动态码率（P1-2）：misc 速率控制/HRD 缓冲逐帧重建，下一帧即按新目标
   编码；不重启会话、不产生额外 IDR。H.264 打包 SPS 的 level 随下一个
   IDR 更新（结构化 sequence buffer 每帧携带新 level）。
-- 不提供 10-bit、4:2:2/4:4:4、VP9/AV1 编码。
+- 不提供 10-bit（P1-5d）、4:2:2/4:4:4、VP9/AV1 编码。10-bit 请求在本
+  引擎直接 `UNSUPPORTED`（会话创建期，链继续到 x265/SVT）。
 - 运行期回退（P1-3）：本引擎运行期错误返回 `HW_FAILED`，公共层重建到
   软件腿。VA 恒 `dts==pts`，续传段若落到 x264/x265 录屏（首包
   `pts-2`，实测）会触发公共层常量偏移（Intel 实测
@@ -188,12 +189,21 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 | 引擎 | 输入/输出 | 备注 |
 |---|---|---|
 | x264 | YUV420P/NV12 → Annex-B | ABR，无 VBV；bf=0/3 由会话决定 |
-| x265 | YUV420P → Annex-B | 8-bit；默认 `frameNumThreads=1`；ABR，无 VBV |
-| vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码；解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k`；交付面 I420 8/10-bit，I422/I444 → `UNSUPPORTED`（粘性，TD-31） |
+| x265 | YUV420P / YUV420P10 / P010 → Annex-B | 8/10-bit（P1-5a）：10-bit 由 `x265_api_get(10)` 选 multilib API、`internalBitDepth=10`，输入为 planar 16-bit（10 bit 在低位）；P010（高位、UV 交织）在引擎内 `>>6` + 解交织；无 10-bit API 的库 → `UNSUPPORTED`。默认 `frameNumThreads=1`；ABR，无 VBV |
+| vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码（VP9 Profile2 编码 P1-5c 未落地，10-bit 请求 `UNSUPPORTED`）；解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k`；交付面 I420 8/10-bit，I422/I444 → `UNSUPPORTED`（粘性，TD-31） |
 | dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局/位深 → `UNSUPPORTED` 终态（粘性，TD-31）；`EAGAIN` 按 dav1d.h 的 send→get→retry 循环处理（引用不丢、不泄漏）；一包多帧同时间戳时首帧包 PTS、后续 +1 |
 | OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；SPS 形状门：High10/High422/High444/CAVLC444 及非 8-bit 4:2:0 的 high-family SPS 在首个 SPS 即 `UNSUPPORTED`（粘性，TD-31）；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（解码序喂入时按显示序排列、不递增）；flush 先 EOS 再排空重排尾部；**每个 IDR 处同样 EOS+FlushFrame 排空**（2.3.1 重排队列按裸 POC lsb 排序且无序列边界重置，周期 IDR 的 lsb 复用会丢 GOP 尾帧/重复画面，TD-30） |
 | libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝 |
-| SVT-AV1 | YUV420P → low-overhead OBU | 8-bit；`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长）；零帧会话的 flush 快速返回（1.7 的 EOS 路径在该形状永不就绪） |
+| SVT-AV1 | YUV420P / YUV420P10 / P010 → low-overhead OBU | 8/10-bit（P1-5b）：`encoder_bit_depth=10`、输入 `EB_TEN_BIT`（planar 16-bit 低位）；P010 在引擎内转换。**`EbSvtIOFormat` 的 stride 单位是采样数**（1.7 的 `copy_input_buffer` 按 uint16_t 行偏移；FFmpeg libsvtav1 对 10-bit 除 2），按字节传会隔行取样。`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长）；零帧会话的 flush 快速返回（1.7 的 EOS 路径在该形状永不就绪） |
+
+10-bit 编码（P1-5a/b）的公共契约：`ucodec_enc_config.bit_depth`（0/8=8-bit，
+10=10-bit）在 **create 期**决定链上第一跳；引擎工厂带 `status` 出参，
+`UNSUPPORTED` 表示该形状在本机永不可服务（create 直接返回
+`UCODEC_ERR_UNSUPPORTED`，不是 `SW_FAILED`）。位深绑定会话：10-bit
+会话只接受 `UCODEC_FMT_YUV420P10`（直通）与 `UCODEC_FMT_P010`（引擎内
+转 planar 低位），8-bit 帧 `INVALID_ARG`；8-bit 会话反向亦然。VA/NVENC/
+x264/libvpx 目前对 10-bit 请求 `UNSUPPORTED`，因此 `prefer_hw=1` 的
+10-bit 会话稳定落到 x265/SVT 软件腿，`path_reason` 保留逐跳原因。
 
 关键帧请求（P1-1）落点：x264 `X264_TYPE_IDR`、x265 `X265_TYPE_IDR`、
 libvpx `VPX_EFLAG_FORCE_KF`（不是 `VP8_EFLAG_*`）、SVT-AV1 **会话重启**

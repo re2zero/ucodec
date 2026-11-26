@@ -112,9 +112,9 @@ bool trial_encode_direct(const char* codec, const char* node, int size) {
     std::string why;
     std::unique_ptr<IEncoderImpl> enc =
         std::strcmp(codec, "h264") == 0
-            ? create_vah264_encoder(cfg, node, &why)
+            ? create_vah264_encoder(cfg, node, &why, nullptr)
         : std::strcmp(codec, "hevc") == 0
-            ? create_vahevc_encoder(cfg, node, &why)
+            ? create_vahevc_encoder(cfg, node, &why, nullptr)
             : nullptr;
     if (!enc) {
         ULOG_INFO("probe: direct %s encoder create failed: %s", codec,

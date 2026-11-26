@@ -27,7 +27,7 @@
 
 | ID | 缺口 | 当前状态 | 目标 |
 |---|---|---|---|
-| TD-10 | 10-bit 编码 | 所有编码器 8-bit；P010/YUV420P10 输入被 `INVALID_ARG`/拒绝 | x265/SVT/libvpx 先做，VA/NV 按硬件；编码→解码 PSNR/像素门禁 |
+| TD-10 | 10-bit 编码 | 软件腿 x265（HEVC）与 SVT-AV1（AV1）已支持 `bit_depth=10`（P1-5a/b，YUV420P10/P010 输入）；libvpx VP9 Profile2（P1-5c）、VAAPI HEVC Main10（P1-5d）、NVENC（P1-5e）仍只 8-bit，10-bit 请求诚实 `UNSUPPORTED` | 其余引擎按计划/硬件解锁；编码→解码 PSNR/像素门禁 |
 | TD-13 | HDR / 色彩元数据 | 无公共面；编码不写 VUI 色彩信息 | 旁路 setter/query；先 SDR 三要素，再 HDR10 |
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
 | TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 22 个（核心 20 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |

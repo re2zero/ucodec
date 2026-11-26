@@ -116,6 +116,122 @@ inline void fill_textured(YuvFrame* f, int index) {
     f->sync(index);
 }
 
+/* -------- synthetic YUV420P10 frame (10 bits in the low bits) -------- */
+/* Planar, one 16-bit little-endian sample per value - the software
+ * decoder output face (ucodec.h). P1-5 encoder input. */
+struct Yuv10Frame {
+    std::vector<uint8_t> y, u, v; /* 16-bit LE samples as bytes */
+    int width = 0, height = 0;
+    ucodec_frame frame{};
+
+    static void put(uint8_t* p, size_t i, uint16_t s) {
+        p[2 * i] = static_cast<uint8_t>(s & 0xff);
+        p[2 * i + 1] = static_cast<uint8_t>(s >> 8);
+    }
+    static uint16_t get(const uint8_t* p, size_t i) {
+        return static_cast<uint16_t>(p[2 * i] |
+                                     (static_cast<uint16_t>(p[2 * i + 1])
+                                      << 8));
+    }
+    void alloc(int w, int h) {
+        width = w;
+        height = h;
+        y.resize(static_cast<size_t>(w) * h * 2);
+        u.resize(static_cast<size_t>(w / 2) * (h / 2) * 2);
+        v.resize(u.size());
+        fill(0);
+    }
+    /* Deterministic mid-range texture (64..959, inside the 10-bit
+     * range) so lossy encodes have residuals and PSNR stays meaningful. */
+    void fill(int index) {
+        for (int row = 0; row < height; ++row)
+            for (int x = 0; x < width; ++x)
+                put(y.data(), static_cast<size_t>(row) * width + x,
+                    static_cast<uint16_t>(
+                        64 + (x * 13 + row * 7 + index * 3) % 896));
+        const int cw = width / 2;
+        for (int row = 0; row < height / 2; ++row)
+            for (int x = 0; x < cw; ++x) {
+                put(u.data(), static_cast<size_t>(row) * cw + x,
+                    static_cast<uint16_t>(
+                        64 + (x * 5 + row * 11 + index * 7) % 896));
+                put(v.data(), static_cast<size_t>(row) * cw + x,
+                    static_cast<uint16_t>(
+                        64 + (x * 9 + row * 3 + index * 5) % 896));
+            }
+        sync(index);
+    }
+    void sync(int64_t pts) {
+        std::memset(&frame, 0, sizeof(frame));
+        frame.data[0] = y.data();
+        frame.data[1] = u.data();
+        frame.data[2] = v.data();
+        frame.linesize[0] = width * 2;
+        frame.linesize[1] = (width / 2) * 2;
+        frame.linesize[2] = (width / 2) * 2;
+        frame.format = UCODEC_FMT_YUV420P10;
+        frame.width = width;
+        frame.height = height;
+        frame.pts = pts;
+    }
+};
+
+/* -------- P010 face of a Yuv10Frame (10 bits in the high bits) -------- */
+/* 2 planes, interleaved UV - the VAAPI decoder delivery layout. The
+ * encoder input face mirrors it; engines convert to planar low bits. */
+struct P010Frame {
+    std::vector<uint8_t> y, uv;
+    int width = 0, height = 0;
+    ucodec_frame frame{};
+
+    void from(const Yuv10Frame& src) {
+        width = src.width;
+        height = src.height;
+        y.resize(static_cast<size_t>(width) * height * 2);
+        uv.resize(static_cast<size_t>(width) * (height / 2) * 2);
+        const int cw = width / 2;
+        for (int row = 0; row < height; ++row)
+            for (int x = 0; x < width; ++x) {
+                const uint16_t s = static_cast<uint16_t>(
+                    Yuv10Frame::get(src.y.data(),
+                                    static_cast<size_t>(row) * width + x)
+                    << 6);
+                std::memcpy(y.data() +
+                                (static_cast<size_t>(row) * width + x) * 2,
+                            &s, 2);
+            }
+        for (int row = 0; row < height / 2; ++row)
+            for (int x = 0; x < cw; ++x) {
+                const uint16_t su = static_cast<uint16_t>(
+                    Yuv10Frame::get(src.u.data(),
+                                    static_cast<size_t>(row) * cw + x)
+                    << 6);
+                const uint16_t sv = static_cast<uint16_t>(
+                    Yuv10Frame::get(src.v.data(),
+                                    static_cast<size_t>(row) * cw + x)
+                    << 6);
+                uint8_t* dst =
+                    uv.data() + (static_cast<size_t>(row) * cw + x) * 4;
+                std::memcpy(dst, &su, 2);
+                std::memcpy(dst + 2, &sv, 2);
+            }
+        sync(src.frame.pts);
+    }
+    void sync(int64_t pts) {
+        std::memset(&frame, 0, sizeof(frame));
+        frame.data[0] = y.data();
+        frame.data[1] = uv.data();
+        frame.data[2] = nullptr;
+        frame.linesize[0] = width * 2;
+        frame.linesize[1] = width * 2; /* interleaved UV row */
+        frame.linesize[2] = 0;
+        frame.format = UCODEC_FMT_P010;
+        frame.width = width;
+        frame.height = height;
+        frame.pts = pts;
+    }
+};
+
 /* -------- Annex-B access-unit splitter -------- */
 struct AnnexbView {
     const uint8_t* data = nullptr;

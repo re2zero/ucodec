@@ -9,9 +9,17 @@
  * param default_preset from the codec row (ultrafast+zerolatency /
  * medium), ABR rc with kbps bitrate, vbvMaxBitrate 0 (rc_max_rate unset),
  * bRepeatHeaders = 1 (no GLOBAL_HEADER), keyint/bframes from the
- * session, I420 8-bit, frameNumThreads = UCODEC_ENC_THREADS or auto.
+ * session, I420 8/10-bit, frameNumThreads = UCODEC_ENC_THREADS or auto.
  * x265 NAL payloads are Annex-B and are delivered verbatim; pts rides
  * the picture's userData round-trip.
+ *
+ * P1-5a 10-bit (cfg.bit_depth == 10): the multilib API object comes from
+ * x265_api_get(10) (Debian builds 8/10/12-bit into one library), the
+ * internal depth is 10 and input samples are 16-bit little-endian with
+ * the 10 significant bits in the LOW bits. UCODEC_FMT_YUV420P10 passes
+ * through (planar 16-bit); UCODEC_FMT_P010 is converted (>> 6, UV
+ * de-interleaved) into a planar staging buffer. A linked libx265 without
+ * a 10-bit API refuses the depth with UCODEC_ERR_UNSUPPORTED.
  *
  * P1-2 bitrate retarget: x265_encoder_reconfig accepts an ABR bitrate
  * change but in a no-VBV ABR session RateControl::reconfigureRC() never
@@ -45,8 +53,19 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "x265 engine serves hevc only");
         }
-        api_ = x265_api_get(0); /* 0 = default bit depth (8) */
+        const int depth = cfg_.bit_depth;
+        if (depth != 8 && depth != 10) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "x265 engine serves 8/10-bit hevc only");
+        }
+        /* Multilib x265: the API object selects the compiled internal
+         * bit depth (Debian libx265 builds 8/10/12-bit into one
+         * library). A build without 10-bit refuses the depth honestly. */
+        api_ = x265_api_get(depth);
         if (!api_) {
+            if (depth == 10)
+                return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                            "linked libx265 has no 10-bit API");
             return fail(reason, UCODEC_ERR_SW_FAILED, "x265_api_get failed");
         }
         params_ = api_->param_alloc();
@@ -97,6 +116,7 @@ public:
             api_->param_parse(params_, "bframes", buf);
         }
         params_->internalCsp = X265_CSP_I420;
+        params_->internalBitDepth = depth; /* 8 or 10 (multilib) */
         /* Wrapper VUI/GOP shape (libx265.c, unconditional fields):
          * video-signal-type present always, full range off for
          * YUV420P, open GOP (no CLOSED_GOP flag), PSNR off. The VUI
@@ -123,6 +143,8 @@ public:
     }
 
     bool accepts_format(int fmt) const override {
+        if (cfg_.bit_depth == 10)
+            return fmt == UCODEC_FMT_YUV420P10 || fmt == UCODEC_FMT_P010;
         return fmt == UCODEC_FMT_YUV420P; /* x265 8-bit I420 input */
     }
 
@@ -140,6 +162,24 @@ public:
         if (cfg_.width < 64 || cfg_.height < 64) {
             err_ = "x265 requires width/height >= 64 (wrapper refusals)";
             return UCODEC_ERR_INVALID_ARG;
+        }
+        uint8_t* planes[3] = {frame->data[0], frame->data[1], frame->data[2]};
+        int strides[3] = {frame->linesize[0], frame->linesize[1],
+                          frame->linesize[2]};
+        if (cfg_.bit_depth == 10) {
+            if (!frame->data[1] ||
+                (frame->format == UCODEC_FMT_YUV420P10 && !frame->data[2])) {
+                err_ = "10-bit x265 input needs all planes";
+                return UCODEC_ERR_INVALID_ARG;
+            }
+            /* Chroma is half-size in both 10-bit faces; odd dimensions
+             * have no defined 4:2:0 10-bit layout here. */
+            if ((cfg_.width & 1) || (cfg_.height & 1)) {
+                err_ = "10-bit x265 requires even width/height";
+                return UCODEC_ERR_INVALID_ARG;
+            }
+            if (frame->format == UCODEC_FMT_P010)
+                stage_p010(frame, planes, strides);
         }
         /* A failed bitrate restart leaves the session closed; retry the
          * open here so the session either recovers or reports honestly. */
@@ -176,13 +216,13 @@ public:
 
         x265_picture pic_in{};
         api_->picture_init(params_, &pic_in);
-        pic_in.planes[0] = frame->data[0];
-        pic_in.planes[1] = frame->data[1];
-        pic_in.planes[2] = frame->data[2];
-        pic_in.stride[0] = frame->linesize[0];
-        pic_in.stride[1] = frame->linesize[1];
-        pic_in.stride[2] = frame->linesize[2];
-        pic_in.bitDepth = 8;
+        pic_in.planes[0] = planes[0];
+        pic_in.planes[1] = planes[1];
+        pic_in.planes[2] = planes[2];
+        pic_in.stride[0] = strides[0];
+        pic_in.stride[1] = strides[1];
+        pic_in.stride[2] = strides[2];
+        pic_in.bitDepth = cfg_.bit_depth;
         pic_in.pts = frame->pts; /* wrapper: x265pic.pts = pic->pts */
         pic_in.userData = reinterpret_cast<void*>(
             static_cast<intptr_t>(frame->pts));
@@ -257,6 +297,54 @@ private:
     }
 
 private:
+    /* P010 (10 bits in the HIGH bits, UV interleaved) -> planar 16-bit
+     * samples with the 10 significant bits in the LOW bits, which is
+     * what x265's 10-bit input expects (same layout as
+     * UCODEC_FMT_YUV420P10, so that face passes through uncopied). */
+    void stage_p010(const ucodec_frame* frame, uint8_t* planes[3],
+                    int strides[3]) {
+        const int w = cfg_.width;
+        const int h = cfg_.height;
+        const size_t y_bytes = static_cast<size_t>(w) * h * 2;
+        const size_t c_bytes = static_cast<size_t>(w / 2) * (h / 2) * 2;
+        p010_.resize(y_bytes + 2 * c_bytes);
+        uint8_t* y = p010_.data();
+        uint8_t* u = y + y_bytes;
+        uint8_t* v = u + c_bytes;
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* src =
+                frame->data[0] + static_cast<size_t>(row) * frame->linesize[0];
+            uint8_t* dst = y + static_cast<size_t>(row) * w * 2;
+            for (int x = 0; x < w; ++x) {
+                uint16_t s = 0;
+                std::memcpy(&s, src + 2 * x, sizeof(s));
+                s = static_cast<uint16_t>(s >> 6);
+                std::memcpy(dst + 2 * x, &s, sizeof(s));
+            }
+        }
+        for (int row = 0; row < h / 2; ++row) {
+            const uint8_t* src =
+                frame->data[1] + static_cast<size_t>(row) * frame->linesize[1];
+            uint8_t* du = u + static_cast<size_t>(row) * (w / 2) * 2;
+            uint8_t* dv = v + static_cast<size_t>(row) * (w / 2) * 2;
+            for (int x = 0; x < w / 2; ++x) {
+                uint16_t su = 0, sv = 0;
+                std::memcpy(&su, src + 4 * x, sizeof(su));
+                std::memcpy(&sv, src + 4 * x + 2, sizeof(sv));
+                su = static_cast<uint16_t>(su >> 6);
+                sv = static_cast<uint16_t>(sv >> 6);
+                std::memcpy(du + 2 * x, &su, sizeof(su));
+                std::memcpy(dv + 2 * x, &sv, sizeof(sv));
+            }
+        }
+        planes[0] = y;
+        planes[1] = u;
+        planes[2] = v;
+        strides[0] = w * 2;
+        strides[1] = (w / 2) * 2;
+        strides[2] = (w / 2) * 2;
+    }
+
     /* Wrapper's key detection (libx265.c is_keyframe): the output NAL
      * types, not the picture slice type. */
     static bool nal_is_keyframe(uint32_t type) {
@@ -321,15 +409,21 @@ private:
     int64_t pending_bitrate_ = 0;    /* P1-2 restart queued for next submit */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::vector<uint8_t> out_;
+    std::vector<uint8_t> p010_; /* P010 -> planar 16-bit staging */
     std::string err_;
 };
 
 } // namespace
 
 std::unique_ptr<IEncoderImpl> create_x265_encoder(const EncConfig& cfg,
-                                                  std::string* reason) {
+                                                  std::string* reason,
+                                                  ucodec_status* status) {
     auto enc = std::make_unique<X265Encoder>(cfg);
-    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    const ucodec_status st = enc->init(reason);
+    if (st != UCODEC_OK) {
+        if (status) *status = st;
+        return nullptr;
+    }
     return enc;
 }
 

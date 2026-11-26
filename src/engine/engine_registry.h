@@ -47,11 +47,12 @@ using EngineGateFn = EngineVerdict (*)(const ProbeDetail& probe,
  * engines take what they need from the probe (va: render_node). */
 using EncoderFactory = std::unique_ptr<IEncoderImpl> (*)(
     const char* engine_id, const EncConfig& cfg, const ProbeDetail& probe,
-    std::string* reason);
+    std::string* reason, ucodec_status* status);
 /* `status` carries the refusal kind when the factory returns nullptr:
- * UCODEC_ERR_UNSUPPORTED means the stream shape can never be served
- * (the create chain answers UNSUPPORTED instead of SW_FAILED); every
- * other value keeps the historic session-create-failure shape. */
+ * UCODEC_ERR_UNSUPPORTED means the requested shape (codec/bit depth) can
+ * never be served (the create chain answers UNSUPPORTED instead of
+ * SW_FAILED); every other value keeps the historic session-create-
+ * failure shape. */
 using DecoderFactory = std::unique_ptr<IDecoderImpl> (*)(
     const char* engine_id, const DecConfig& cfg, const ProbeDetail& probe,
     std::string* reason, ucodec_status* status);

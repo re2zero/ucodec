@@ -166,7 +166,9 @@ inline std::vector<Packet> encode_with(const char* engine_id,
     const ucodec::EngineDesc* ed = ucodec::find_engine(engine_id);
     if (!ed || !ed->create_encoder) return {};
     std::string reason;
-    auto enc = ed->create_encoder(ed->id, cfg, ucodec::probe_cached(), &reason);
+    ucodec_status status = UCODEC_ERR_SW_FAILED;
+    auto enc = ed->create_encoder(ed->id, cfg, ucodec::probe_cached(), &reason,
+                                  &status);
     if (!enc) return {};
     YuvFrame yuv;
     yuv.alloc(cfg.width, cfg.height);

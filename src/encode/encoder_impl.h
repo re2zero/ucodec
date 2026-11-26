@@ -23,6 +23,11 @@ struct EncConfig {
     bool low_latency = false;
     bool prefer_hw = true;
     bool allow_sw_fallback = true;
+    /* Session bit depth (P1-5): 8 or 10. Engines that cannot serve the
+     * requested depth refuse at create with UCODEC_ERR_UNSUPPORTED; the
+     * create chain keeps the status of the software slot so the caller
+     * sees "nothing can serve this shape" instead of a path failure. */
+    int bit_depth = 8;
 };
 
 class IEncoderImpl {
@@ -74,24 +79,35 @@ public:
     virtual const std::string& last_error() const = 0;
 };
 
-/* Factories return nullptr with `reason` filled on failure. Every
- * chain slot is a direct engine; no libavcodec adapter exists. */
+/* Factories return nullptr with `reason` filled on failure and `status`
+ * carrying the refusal kind: UCODEC_ERR_UNSUPPORTED means the requested
+ * shape (codec/bit depth) can never be served - the create chain answers
+ * UNSUPPORTED instead of SW_FAILED; every other value keeps the historic
+ * session-create-failure shape. Every chain slot is a direct engine; no
+ * libavcodec adapter exists. */
 std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig& cfg,
-                                                   std::string* reason);
+                                                   std::string* reason,
+                                                   ucodec_status* status);
 std::unique_ptr<IEncoderImpl> create_vah264_encoder(const EncConfig& cfg,
                                                     const char* render_node,
-                                                    std::string* reason);
+                                                    std::string* reason,
+                                                    ucodec_status* status);
 std::unique_ptr<IEncoderImpl> create_vahevc_encoder(const EncConfig& cfg,
                                                     const char* render_node,
-                                                    std::string* reason);
+                                                    std::string* reason,
+                                                    ucodec_status* status);
 std::unique_ptr<IEncoderImpl> create_x264_encoder(const EncConfig& cfg,
-                                                  std::string* reason);
+                                                  std::string* reason,
+                                                  ucodec_status* status);
 std::unique_ptr<IEncoderImpl> create_x265_encoder(const EncConfig& cfg,
-                                                  std::string* reason);
+                                                  std::string* reason,
+                                                  ucodec_status* status);
 std::unique_ptr<IEncoderImpl> create_vpxvp9_encoder(const EncConfig& cfg,
-                                                    std::string* reason);
+                                                    std::string* reason,
+                                                    ucodec_status* status);
 std::unique_ptr<IEncoderImpl> create_svtav1_encoder(const EncConfig& cfg,
-                                                    std::string* reason);
+                                                    std::string* reason,
+                                                    ucodec_status* status);
 
 } // namespace ucodec
 

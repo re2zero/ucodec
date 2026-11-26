@@ -54,6 +54,13 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
+        if (cfg_.bit_depth != 8) {
+            /* P1-5e (P016/P010 input + Main10/10-bit profile settings) is
+             * not landed. Refuse the depth instead of encoding 8-bit. */
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "nvenc encoder encodes 8-bit only "
+                        "(P1-5e not implemented)");
+        }
         const GUID* guid = encode_guid_for(cfg_.codec);
         if (!guid) {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
@@ -551,9 +558,14 @@ private:
 } // namespace
 
 std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig& cfg,
-                                                   std::string* reason) {
+                                                   std::string* reason,
+                                                   ucodec_status* status) {
     auto enc = std::make_unique<NvencDirect>(cfg);
-    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    const ucodec_status st = enc->init(reason);
+    if (st != UCODEC_OK) {
+        if (status) *status = st;
+        return nullptr;
+    }
     return enc;
 }
 

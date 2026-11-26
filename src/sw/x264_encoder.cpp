@@ -45,6 +45,13 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "x264 engine serves h264 only");
         }
+        if (cfg_.bit_depth != 8) {
+            /* P1-5: H.264 10-bit is outside the public contract (10-bit
+             * encode is HEVC/AV1 only); refuse the depth instead of
+             * encoding the frame as 8-bit. */
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "x264 engine encodes 8-bit h264 only");
+        }
         x264_param_default(&params_);
         /* Row options: {preset, value, tune, value, nullptr} - the same
          * strings the wrapper feeds through av_opt. */
@@ -272,9 +279,14 @@ private:
 } // namespace
 
 std::unique_ptr<IEncoderImpl> create_x264_encoder(const EncConfig& cfg,
-                                                  std::string* reason) {
+                                                  std::string* reason,
+                                                  ucodec_status* status) {
     auto enc = std::make_unique<X264Encoder>(cfg);
-    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    const ucodec_status st = enc->init(reason);
+    if (st != UCODEC_OK) {
+        if (status) *status = st;
+        return nullptr;
+    }
     return enc;
 }
 

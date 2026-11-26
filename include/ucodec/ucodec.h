@@ -177,6 +177,18 @@ typedef struct {
                                With 1, a hardware encode failure at run
                                time rebuilds the session on the software
                                engine (see ucodec_encoder_encode_ram). */
+    /* Encoder session bit depth (P1-5, additive): 0 or 8 = 8-bit,
+     * 10 = 10-bit; other values are INVALID_ARG. The depth is part of
+     * the session contract - a 10-bit session takes
+     * UCODEC_FMT_YUV420P10 / UCODEC_FMT_P010 RAM frames and refuses
+     * 8-bit frames (nothing is upconverted silently), an 8-bit session
+     * takes UCODEC_FMT_YUV420P (h264 also NV12). Engines that cannot
+     * serve the requested depth say so: x265 (10-bit library builds)
+     * and SVT-AV1 serve 10-bit; VAAPI, NVENC, x264 and libvpx refuse
+     * with UCODEC_ERR_UNSUPPORTED (P1-5d/e and P1-5c are not landed).
+     * create returns UCODEC_ERR_UNSUPPORTED when no engine that could
+     * serve the requested depth exists on this machine. */
+    int bit_depth;
 } ucodec_enc_config;
 
 ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
@@ -193,10 +205,14 @@ ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
 typedef void (*ucodec_packet_cb)(const uint8_t* data, int size, int64_t pts,
                                  int64_t dts, int key, void* user);
 
-/* Encode one frame from RAM. `frame->format` must be one of the
- * UCODEC_FMT_* accepted by the active path (YUV420P / NV12).
- * on_packet is invoked 0..n times, synchronously, with Annex-B byte
- * streams.
+/* Encode one frame from RAM. `frame->format` must match the session's
+ * bit depth (ucodec_enc_config.bit_depth): an 8-bit session takes the
+ * UCODEC_FMT_* accepted by the active path (YUV420P / NV12), a 10-bit
+ * session takes UCODEC_FMT_YUV420P10 (planar, 10 bits low) or
+ * UCODEC_FMT_P010 (2-plane, 10 bits high). Cross-depth frames are
+ * rejected with UCODEC_ERR_INVALID_ARG - no silent truncation or
+ * upconversion. on_packet is invoked 0..n times, synchronously, with
+ * Annex-B byte streams (VP9/AV1 deliver their elementary packet form).
  *
  * Runtime fallback (P1-3): when a VAAPI/NVENC session answers HW_FAILED/
  * SW_FAILED and allow_sw_fallback is set, the session is rebuilt once on

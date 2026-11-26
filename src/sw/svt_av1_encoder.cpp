@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct SVT-AV1 engine: the av1 software encoder bound to libSvtAv1Enc.
  * Fills the "svt-av1" chain slot (the software tail of the av1 encode
- * chain). Input is 8-bit YUV420P; output is the low-overhead OBU stream
- * the encoder produces, delivered verbatim.
+ * chain). Input is 8-bit YUV420P or, for a 10-bit session (P1-5b),
+ * planar 16-bit samples (UCODEC_FMT_YUV420P10) / P010 converted to that
+ * layout; output is the low-overhead OBU stream the encoder produces,
+ * delivered verbatim.
  *
  * Input lifetime: svt_av1_enc_send_picture() copies the application
  * planes into the library's own picture buffers before it returns
@@ -46,12 +48,18 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "svt-av1 engine serves av1 only");
         }
+        if (cfg_.bit_depth != 8 && cfg_.bit_depth != 10) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "svt-av1 engine serves 8/10-bit av1 only");
+        }
         return open_session(reason);
     }
 
     ~SvtAv1Encoder() override { close_session(); }
 
     bool accepts_format(int fmt) const override {
+        if (cfg_.bit_depth == 10)
+            return fmt == UCODEC_FMT_YUV420P10 || fmt == UCODEC_FMT_P010;
         return fmt == UCODEC_FMT_YUV420P;
     }
 
@@ -61,9 +69,12 @@ public:
         if (frame->width != cfg_.width || frame->height != cfg_.height)
             return fail(nullptr, UCODEC_ERR_INVALID_ARG,
                         "frame size does not match encoder config");
+        const bool ten_bit = cfg_.bit_depth == 10;
         if (!accepts_format(frame->format))
             return fail(nullptr, UCODEC_ERR_INVALID_ARG,
-                        "svt-av1 engine accepts YUV420P only");
+                        ten_bit ? "10-bit svt-av1 session accepts "
+                                  "YUV420P10/P010 only"
+                                : "svt-av1 engine accepts YUV420P only");
 
         const int w = frame->width;
         const int h = frame->height;
@@ -71,6 +82,12 @@ public:
             return fail(nullptr, UCODEC_ERR_INVALID_ARG,
                         "svt-av1 needs even dimensions");
 
+        if (ten_bit && (!frame->data[1] ||
+                        (frame->format == UCODEC_FMT_YUV420P10 &&
+                         !frame->data[2]))) {
+            return fail(nullptr, UCODEC_ERR_INVALID_ARG,
+                        "10-bit svt-av1 input needs all planes");
+        }
         /* A failed bitrate reopen leaves the session closed; retry the
          * open here so the session either recovers or reports honestly. */
         if (!enc_) {
@@ -116,26 +133,65 @@ public:
         }
 
         auto pending = std::make_unique<Pending>();
-        const size_t y_size = static_cast<size_t>(w) * h;
-        const size_t c_size = static_cast<size_t>(w / 2) * (h / 2);
+        /* Sample width follows the session depth: 8-bit planes are one
+         * byte per sample, 10-bit planes are 16-bit little-endian with
+         * the 10 significant bits in the low bits. SVT's EbSvtIOFormat
+         * strides are in SAMPLES, not bytes (its copy_input_buffer walks
+         * uint16_t rows by stride; FFmpeg's libsvtav1 divides linesize
+         * for 10-bit) - the same numbers as the 8-bit byte strides. */
+        const int bps = ten_bit ? 2 : 1;
+        const size_t y_size = static_cast<size_t>(w) * h * bps;
+        const size_t c_size = static_cast<size_t>(w / 2) * (h / 2) * bps;
         pending->buffer.resize(y_size + 2 * c_size);
         uint8_t* y = pending->buffer.data();
         uint8_t* u = y + y_size;
         uint8_t* v = u + c_size;
-        for (int row = 0; row < h; ++row)
-            std::memcpy(y + static_cast<size_t>(row) * w,
-                        frame->data[0] + static_cast<size_t>(row) *
-                                             frame->linesize[0],
-                        static_cast<size_t>(w));
-        for (int row = 0; row < h / 2; ++row) {
-            std::memcpy(u + static_cast<size_t>(row) * (w / 2),
-                        frame->data[1] + static_cast<size_t>(row) *
-                                             frame->linesize[1],
-                        static_cast<size_t>(w / 2));
-            std::memcpy(v + static_cast<size_t>(row) * (w / 2),
-                        frame->data[2] + static_cast<size_t>(row) *
-                                             frame->linesize[2],
-                        static_cast<size_t>(w / 2));
+        const size_t y_row = static_cast<size_t>(w) * bps;      /* bytes */
+        const size_t c_row = static_cast<size_t>(w / 2) * bps;  /* bytes */
+        if (ten_bit && frame->format == UCODEC_FMT_P010) {
+            /* P010 (10 bits high, UV interleaved) -> planar low bits. */
+            for (int row = 0; row < h; ++row) {
+                const uint8_t* src = frame->data[0] +
+                    static_cast<size_t>(row) * frame->linesize[0];
+                uint8_t* dst = y + static_cast<size_t>(row) * y_row;
+                for (int x = 0; x < w; ++x) {
+                    uint16_t s = 0;
+                    std::memcpy(&s, src + 2 * x, sizeof(s));
+                    s = static_cast<uint16_t>(s >> 6);
+                    std::memcpy(dst + 2 * x, &s, sizeof(s));
+                }
+            }
+            for (int row = 0; row < h / 2; ++row) {
+                const uint8_t* src = frame->data[1] +
+                    static_cast<size_t>(row) * frame->linesize[1];
+                uint8_t* du = u + static_cast<size_t>(row) * c_row;
+                uint8_t* dv = v + static_cast<size_t>(row) * c_row;
+                for (int x = 0; x < w / 2; ++x) {
+                    uint16_t su = 0, sv = 0;
+                    std::memcpy(&su, src + 4 * x, sizeof(su));
+                    std::memcpy(&sv, src + 4 * x + 2, sizeof(sv));
+                    su = static_cast<uint16_t>(su >> 6);
+                    sv = static_cast<uint16_t>(sv >> 6);
+                    std::memcpy(du + 2 * x, &su, sizeof(su));
+                    std::memcpy(dv + 2 * x, &sv, sizeof(sv));
+                }
+            }
+        } else {
+            for (int row = 0; row < h; ++row)
+                std::memcpy(y + static_cast<size_t>(row) * y_row,
+                            frame->data[0] +
+                                static_cast<size_t>(row) * frame->linesize[0],
+                            y_row);
+            for (int row = 0; row < h / 2; ++row) {
+                std::memcpy(u + static_cast<size_t>(row) * c_row,
+                            frame->data[1] +
+                                static_cast<size_t>(row) * frame->linesize[1],
+                            c_row);
+                std::memcpy(v + static_cast<size_t>(row) * c_row,
+                            frame->data[2] +
+                                static_cast<size_t>(row) * frame->linesize[2],
+                            c_row);
+            }
         }
         pending->input.luma = y;
         pending->input.cb = u;
@@ -146,7 +202,7 @@ public:
         pending->input.width = static_cast<uint32_t>(w);
         pending->input.height = static_cast<uint32_t>(h);
         pending->input.color_fmt = EB_YUV420;
-        pending->input.bit_depth = EB_EIGHT_BIT;
+        pending->input.bit_depth = ten_bit ? EB_TEN_BIT : EB_EIGHT_BIT;
 
         pending->header.size = sizeof(EbBufferHeaderType);
         pending->header.p_buffer =
@@ -237,7 +293,10 @@ private:
         config.source_height = static_cast<uint32_t>(cfg_.height);
         config.frame_rate_numerator = static_cast<uint32_t>(cfg_.fps);
         config.frame_rate_denominator = 1;
-        config.encoder_bit_depth = 8;
+        /* P1-5b: 10-bit sessions raise both the encoder depth and the
+         * input sample depth; the input face is planar 16-bit with the
+         * 10 significant bits in the low bits (EB_TEN_BIT). */
+        config.encoder_bit_depth = static_cast<uint32_t>(cfg_.bit_depth);
         config.encoder_color_format = EB_YUV420;
         config.rate_control_mode = cfg_.low_latency
                                        ? SVT_AV1_RC_MODE_CBR
@@ -351,9 +410,14 @@ private:
 } // namespace
 
 std::unique_ptr<IEncoderImpl> create_svtav1_encoder(const EncConfig& cfg,
-                                                    std::string* reason) {
+                                                    std::string* reason,
+                                                    ucodec_status* status) {
     auto enc = std::make_unique<SvtAv1Encoder>(cfg);
-    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    const ucodec_status st = enc->init(reason);
+    if (st != UCODEC_OK) {
+        if (status) *status = st;
+        return nullptr;
+    }
     return enc;
 }
 

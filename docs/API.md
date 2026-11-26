@@ -71,6 +71,7 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 | `low_latency` | 1=低延迟（无 B、`dts==pts`）；0=录屏（允许 B） |
 | `prefer_hw` | 1=先试硬件；0=直接软件 |
 | `allow_sw_fallback` | 0=禁止软件腿（不禁止 hw→hw）；运行期硬件失败时的软件重建也受它约束（见「运行期回退（P1-3）」） |
+| `bit_depth` | 0/8=8-bit（历史默认）；10=10-bit 会话（P1-5，加性字段）；其他值 `INVALID_ARG` |
 
 ### 回调契约
 
@@ -85,10 +86,22 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 ### 帧输入
 
 - `frame->width/height` 必须等于配置值。
-- 软件编码：h264 接受 YUV420P/NV12；hevc/vp9/av1 仅 YUV420P。
-- VAAPI/NVENC：接受 YUV420P/NV12，内部交织为 NV12；要求偶数尺寸。
-- 8-bit 编码器收到 P010/YUV420P10 → `INVALID_ARG`（不静默截断）。
-- 当前所有编码器均为 8-bit；10-bit 编码尚未提供。
+- 位深是**会话契约**，由 `bit_depth` 选择；跨位深提交一律
+  `INVALID_ARG`（不静默截断、不静默升位）：
+  - 8-bit 会话：h264 接受 YUV420P/NV12；hevc/vp9/av1 仅 YUV420P。
+    VAAPI/NVENC：接受 YUV420P/NV12，内部交织为 NV12；要求偶数尺寸。
+  - 10-bit 会话（P1-5）：接受 `UCODEC_FMT_YUV420P10`（planar、10 bit
+    在低位）与 `UCODEC_FMT_P010`（2 plane、10 bit 在高位、UV 交织）；
+    要求偶数宽高。
+- 引擎位深能力（`create` 时按链选择；`UCODEC_ERR_UNSUPPORTED` 表示该
+  形状在本机不可服务，不是路径失败）：
+  - **x265**：HEVC 8/10-bit（multilib `x265_api_get(10)`；链接的库没有
+    10-bit API 时 10-bit 请求诚实 `UNSUPPORTED`）。
+  - **SVT-AV1**：AV1 8/10-bit（`encoder_bit_depth=10`、`EB_TEN_BIT`）。
+  - VAAPI（h264/hevc）、NVENC、x264、libvpx：目前只服务 8-bit，10-bit
+    请求逐引擎诚实 `UNSUPPORTED`（P1-5c/d/e 未落地）；h264 与 vp9 的
+    10-bit 创建因此整体返回 `UNSUPPORTED`。
+- 8-bit 会话拒绝 P010/YUV420P10；10-bit 会话拒绝 YUV420P/NV12。
 
 ### DMA-BUF 输入
 
@@ -326,8 +339,8 @@ YUV422P/YUV420P10=3、BGRA=1、未知=0。
 |---|---|---|
 | `UCODEC_FMT_YUV420P` | 软解/VA RAM | 软编/硬编 |
 | `UCODEC_FMT_NV12` | VA/NV RAM | x264/VA/NV 编码 |
-| `UCODEC_FMT_P010` | VA/NV 10-bit | 当前无编码器接受 |
-| `UCODEC_FMT_YUV420P10` | 软解 10-bit | 当前无编码器接受 |
+| `UCODEC_FMT_P010` | VA/NV 10-bit | x265/SVT-AV1 10-bit 会话（转换） |
+| `UCODEC_FMT_YUV420P10` | 软解 10-bit | x265/SVT-AV1 10-bit 会话（直通） |
 | `UCODEC_FMT_BGRA/YUV422P/NV16` | 无 | 无（保留枚举，待清理/实现） |
 
 `ucodec_dmabuf_frame`：per-plane `fd[4]`、`plane_count`、`offset/stride`、
@@ -370,8 +383,10 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
 
 ## 已知限制（当前）
 
-- 10-bit 编码、H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、VP9 P1/P3、
-  AV1 P1/P2 不在能力面。
+- 10-bit 编码目前只有软件腿（x265 HEVC / SVT-AV1）；H.264 10-bit、
+  libvpx VP9 Profile2 编码（P1-5c）、VAAPI/NVENC 10-bit 编码
+  （P1-5d/e）、12-bit、4:2:2/4:4:4、场编码、VP9 P1/P3、AV1 P1/P2
+  不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
 - 编码器运行期回退只落到**软件腿**（重建到同一 codec 行的 SW 引擎），

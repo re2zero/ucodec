@@ -272,6 +272,14 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "direct va encoder serves hevc only");
         }
+        if (cfg_.bit_depth != 8) {
+            /* P1-5d (HEVC Main10: Main10 profile/config, P010 surfaces,
+             * bit-depth fields in VPS/SPS/PPS) is not landed. Refuse the
+             * depth instead of encoding 8-bit. */
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "direct va encoder encodes 8-bit hevc Main only "
+                        "(P1-5d not implemented)");
+        }
         if (cfg_.width <= 0 || cfg_.height <= 0 || cfg_.fps <= 0 ||
             cfg_.bitrate <= 0) {
             return fail(reason, UCODEC_ERR_INVALID_ARG,
@@ -876,9 +884,14 @@ private:
 
 std::unique_ptr<IEncoderImpl> create_vahevc_encoder(const EncConfig& cfg,
                                                     const char* render_node,
-                                                    std::string* reason) {
+                                                    std::string* reason,
+                                                    ucodec_status* status) {
     auto enc = std::make_unique<VaHevcEncoder>(cfg, render_node);
-    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    const ucodec_status st = enc->init(reason);
+    if (st != UCODEC_OK) {
+        if (status) *status = st;
+        return nullptr;
+    }
     return enc;
 }
 

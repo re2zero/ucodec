@@ -45,11 +45,12 @@ x264/x265，组合二进制实质为 GPL-2+。计划中的 `UCODEC_ENABLE_GPL=OF
 | Codec | 编码 | 解码 |
 |---|---|---|
 | H.264 | VAAPI 8-bit、NVENC 8-bit、x264 8-bit | VAAPI 8-bit 渐进、NVDEC 8/10-bit、OpenH264 8-bit |
-| HEVC | VAAPI Main 8-bit、NVENC 8-bit、x265 8-bit | VAAPI Main/Main10 8/10-bit、NVDEC 8/10-bit、libde265 8/10-bit |
+| HEVC | VAAPI Main 8-bit、NVENC 8-bit、x265 8/10-bit | VAAPI Main/Main10 8/10-bit、NVDEC 8/10-bit、libde265 8/10-bit |
 | VP9 | libvpx 8-bit（NVENC 无 VP9 编码） | VAAPI P0 8-bit / P2 10-bit、NVDEC 8/10-bit、libvpx 8/10-bit |
-| AV1 | NVENC 8-bit、SVT-AV1 8-bit | NVDEC 8-bit、dav1d 8/10-bit |
+| AV1 | NVENC 8-bit、SVT-AV1 8/10-bit | NVDEC 8-bit、dav1d 8/10-bit |
 
-当前不支持：10-bit 编码、H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、
+当前不支持：硬件 10-bit 编码（VAAPI/NVENC）、H.264 10-bit、VP9 Profile2
+编码、12-bit、4:2:2/4:4:4、场编码、
 VP9 P1/P3、AV1 P1/P2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。硬件门槛缺口
 见 [docs/TECH-DEBT.md](docs/TECH-DEBT.md)；软件/API 缺口见
 [docs/API.md](docs/API.md#已知限制当前)。
@@ -126,7 +127,9 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 
 ## 已知限制（当前）
 
-- 无 10-bit 编码；H.264 10-bit、12-bit、4:2:2/4:4:4、场编码不在当前契约。
+- 10-bit 编码仅软件腿（x265 HEVC / SVT-AV1）；硬件 10-bit 编码、H.264
+  10-bit、VP9 Profile2 编码不在当前契约；H.264 10-bit、12-bit、4:2:2/4:4:4、
+  场编码解码不在当前契约。
 - VA-API VP9/AV1 编码与 VA-API AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
 - 解码 PTS 按显示位交付；多帧包规则（VP9 超帧/show_existing、dav1d 多 TU、

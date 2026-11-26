@@ -69,14 +69,18 @@ EngineVerdict gate_cuvid_dec(const ProbeDetail& p,
 std::unique_ptr<IEncoderImpl> va_enc_create(const char* id,
                                             const EncConfig& cfg,
                                             const ProbeDetail& probe,
-                                            std::string* reason) {
+                                            std::string* reason,
+                                            ucodec_status* status) {
     (void)id; /* the impl is the va engine: fixed identity */
     if (cfg.codec == "h264")
-        return create_vah264_encoder(cfg, probe.pub.render_node, reason);
+        return create_vah264_encoder(cfg, probe.pub.render_node, reason,
+                                     status);
     if (cfg.codec == "hevc")
-        return create_vahevc_encoder(cfg, probe.pub.render_node, reason);
+        return create_vahevc_encoder(cfg, probe.pub.render_node, reason,
+                                     status);
     if (reason)
         *reason = "no direct va encoder for " + cfg.codec;
+    if (status) *status = UCODEC_ERR_UNSUPPORTED;
     return nullptr;
 }
 
@@ -101,9 +105,10 @@ std::unique_ptr<IDecoderImpl> va_dec_create(const char* id,
 std::unique_ptr<IEncoderImpl> nvenc_enc_create(const char* id,
                                                const EncConfig& cfg,
                                                const ProbeDetail&,
-                                               std::string* reason) {
+                                               std::string* reason,
+                                               ucodec_status* status) {
     (void)id; /* the direct engine is the nvenc slot: fixed identity */
-    return create_nvenc_encoder(cfg, reason);
+    return create_nvenc_encoder(cfg, reason, status);
 }
 
 std::unique_ptr<IDecoderImpl> cuvid_dec_create(const char* id,
@@ -121,25 +126,28 @@ std::unique_ptr<IDecoderImpl> cuvid_dec_create(const char* id,
 std::unique_ptr<IEncoderImpl> x264_enc_create(const char* id,
                                               const EncConfig& cfg,
                                               const ProbeDetail&,
-                                              std::string* reason) {
+                                              std::string* reason,
+                                              ucodec_status* status) {
     (void)id;
-    return create_x264_encoder(cfg, reason);
+    return create_x264_encoder(cfg, reason, status);
 }
 
 std::unique_ptr<IEncoderImpl> x265_enc_create(const char* id,
                                               const EncConfig& cfg,
                                               const ProbeDetail&,
-                                              std::string* reason) {
+                                              std::string* reason,
+                                              ucodec_status* status) {
     (void)id;
-    return create_x265_encoder(cfg, reason);
+    return create_x265_encoder(cfg, reason, status);
 }
 
 std::unique_ptr<IEncoderImpl> vpx_enc_create(const char* id,
                                              const EncConfig& cfg,
                                              const ProbeDetail&,
-                                             std::string* reason) {
+                                             std::string* reason,
+                                             ucodec_status* status) {
     (void)id;
-    return create_vpxvp9_encoder(cfg, reason);
+    return create_vpxvp9_encoder(cfg, reason, status);
 }
 
 std::unique_ptr<IDecoderImpl> vpx_dec_create(const char* id,
@@ -184,9 +192,10 @@ std::unique_ptr<IDecoderImpl> de265_dec_create(const char* id,
 std::unique_ptr<IEncoderImpl> svtav1_enc_create(const char* id,
                                                 const EncConfig& cfg,
                                                 const ProbeDetail&,
-                                                std::string* reason) {
+                                                std::string* reason,
+                                                ucodec_status* status) {
     (void)id;
-    return create_svtav1_encoder(cfg, reason);
+    return create_svtav1_encoder(cfg, reason, status);
 }
 
 /* ---- registry ------------------------------------------------------ */

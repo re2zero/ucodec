@@ -6,6 +6,7 @@
 #include "test_util.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1040,5 +1041,313 @@ TEST(EncoderRam, InjectHwFailOnSwSessionReportsAndContinues) {
 
     const auto frames = decode_sw_stream("h264", sink.packets);
     ASSERT_EQ(8u, frames.size());
+    ucodec_encoder_destroy(e);
+}
+
+/* ---------------- P1-5: 10-bit encode ---------------- */
+
+namespace {
+
+/* 10-bit PSNR against the synthetic source (peak 1023). */
+double psnr10(const uint8_t* a, int stride_a, const uint8_t* b, int stride_b,
+              int w, int h) {
+    auto sample = [](const uint8_t* p) {
+        return static_cast<uint16_t>(p[0] |
+                                     (static_cast<uint16_t>(p[1]) << 8));
+    };
+    double mse = 0.0;
+    for (int row = 0; row < h; ++row) {
+        const uint8_t* pa = a + static_cast<size_t>(row) * stride_a;
+        const uint8_t* pb = b + static_cast<size_t>(row) * stride_b;
+        for (int x = 0; x < w; ++x) {
+            const double d = static_cast<double>(sample(pa + 2 * x)) -
+                             static_cast<double>(sample(pb + 2 * x));
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>(w) * h;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10((1023.0 * 1023.0) / mse);
+}
+
+/* 10-bit session on the named codec's software engine (forced-sw; the
+ * caller skips when the build has no 10-bit API). */
+ucodec_encoder* make_depth10_enc(const char* codec, int w, int h,
+                                 int64_t bitrate, int prefer_hw = 0) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = w;
+    c.height = h;
+    c.fps = 30;
+    c.bitrate = bitrate;
+    c.low_latency = 1;
+    c.prefer_hw = prefer_hw;
+    c.allow_sw_fallback = 1;
+    c.bit_depth = 10;
+    ucodec_encoder* e = nullptr;
+    if (ucodec_encoder_create(&c, &e) != UCODEC_OK) return nullptr;
+    return e;
+}
+
+/* Encode `frames` 10-bit frames (YUV420P10, or the P010 face when
+ * use_p010), decode the stream through the codec's software decoder and
+ * verify count, pts coverage, delivered depth and pixel fidelity
+ * against the synthetic source. */
+void ten_bit_roundtrip(const char* codec, int frames, bool use_p010) {
+    ucodec_encoder* e = make_depth10_enc(codec, 320, 240, 2000000);
+    if (!e) GTEST_SKIP() << codec << " 10-bit encoder not in this build";
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e)) << codec;
+
+    ucodec_test::Yuv10Frame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::P010Frame p010;
+    ucodec_test::PacketSink sink;
+    for (int i = 0; i < frames; ++i) {
+        yuv.fill(i);
+        const ucodec_frame* f = &yuv.frame;
+        if (use_p010) {
+            p010.from(yuv);
+            f = &p010.frame;
+        }
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, f,
+                                            ucodec_test::PacketSink::cb,
+                                            &sink))
+            << codec << " frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_flush(e, ucodec_test::PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    ASSERT_FALSE(sink.packets.empty()) << codec;
+    EXPECT_EQ(1, sink.packets.front().key) << codec;
+
+    const auto decoded = decode_sw_stream(codec, sink.packets);
+    ASSERT_EQ(static_cast<size_t>(frames), decoded.size()) << codec;
+    std::vector<int> seen(static_cast<size_t>(frames), 0);
+    for (const auto& f : decoded) {
+        /* The decoded face proves the depth: a Main10 HEVC / 10-bit AV1
+         * stream cannot come back as YUV420P10 from an 8-bit encode. */
+        EXPECT_EQ(UCODEC_FMT_YUV420P10, f.format) << codec;
+        ASSERT_GE(f.pts, 0) << codec;
+        ASSERT_LT(f.pts, frames) << codec;
+        yuv.fill(static_cast<int>(f.pts));
+        const int cw = 320 / 2, ch = 240 / 2;
+        EXPECT_GT(psnr10(f.planes[0].data(), f.linesize[0], yuv.y.data(),
+                         320 * 2, 320, 240),
+                  32.0)
+            << codec << " Y pts " << f.pts;
+        EXPECT_GT(psnr10(f.planes[1].data(), f.linesize[1], yuv.u.data(),
+                         cw * 2, cw, ch),
+                  32.0)
+            << codec << " U pts " << f.pts;
+        EXPECT_GT(psnr10(f.planes[2].data(), f.linesize[2], yuv.v.data(),
+                         cw * 2, cw, ch),
+                  32.0)
+            << codec << " V pts " << f.pts;
+        seen[static_cast<size_t>(f.pts)] = 1;
+    }
+    for (int i = 0; i < frames; ++i)
+        EXPECT_TRUE(seen[static_cast<size_t>(i)])
+            << codec << " missing pts " << i;
+}
+
+} // namespace
+
+TEST(EncoderRam, HevcTenBitRoundTrip) {
+    ten_bit_roundtrip("hevc", 10, /*use_p010=*/false);
+}
+
+TEST(EncoderRam, Av1TenBitRoundTrip) {
+    ten_bit_roundtrip("av1", 6, /*use_p010=*/false);
+}
+
+TEST(EncoderRam, HevcTenBitP010Input) {
+    ten_bit_roundtrip("hevc", 6, /*use_p010=*/true);
+}
+
+TEST(EncoderRam, Av1TenBitP010Input) {
+    ten_bit_roundtrip("av1", 6, /*use_p010=*/true);
+}
+
+/* The depth is a session contract: a 10-bit session refuses 8-bit
+ * frames instead of upconverting them, and the refusal does not poison
+ * the session. */
+TEST(EncoderRam, HevcTenBitSessionRefusesEightBitFrames) {
+    ucodec_encoder* e = make_depth10_enc("hevc", 320, 240, 2000000);
+    if (!e) GTEST_SKIP() << "10-bit hevc encoder not in this build";
+    ucodec_test::YuvFrame y8;
+    y8.alloc(320, 240);
+    y8.fill(0);
+    ucodec_test::PacketSink sink;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &y8.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    EXPECT_TRUE(sink.packets.empty());
+
+    ucodec_test::Yuv10Frame y10;
+    y10.alloc(320, 240);
+    y10.fill(0);
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(e, &y10.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    EXPECT_FALSE(sink.packets.empty());
+
+    ucodec_test::P010Frame p010;
+    p010.from(y10);
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(e, &p010.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, Av1TenBitSessionRefusesEightBitFrames) {
+    ucodec_encoder* e = make_depth10_enc("av1", 320, 240, 2000000);
+    if (!e) GTEST_SKIP() << "10-bit av1 encoder not in this build";
+    ucodec_test::YuvFrame y8;
+    y8.alloc(320, 240);
+    y8.fill(0);
+    ucodec_test::PacketSink sink;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &y8.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    EXPECT_TRUE(sink.packets.empty());
+
+    ucodec_test::Yuv10Frame y10;
+    y10.alloc(320, 240);
+    y10.fill(0);
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(e, &y10.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    /* SVT-AV1 keeps its PPCS pipeline: the accepted picture surfaces on
+     * flush (x265's zerolatency path emits it immediately). */
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_flush(e, ucodec_test::PacketSink::cb, &sink));
+    EXPECT_FALSE(sink.packets.empty());
+    ucodec_encoder_destroy(e);
+}
+
+/* The historic 8-bit session still refuses 10-bit faces (the E5d
+ * decode-only boundary; no silent truncation). */
+TEST(EncoderRam, EightBitSessionRefusesTenBitFrames) {
+    ucodec_encoder* e = make_enc("hevc", 320, 240, 800000);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::Yuv10Frame y10;
+    y10.alloc(320, 240);
+    y10.fill(0);
+    ucodec_test::P010Frame p010;
+    p010.from(y10);
+    ucodec_test::PacketSink sink;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &y10.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_encode_ram(e, &p010.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    EXPECT_TRUE(sink.packets.empty());
+    ucodec_encoder_destroy(e);
+}
+
+/* h264 10-bit is outside the contract (no engine serves it), and
+ * VP9 Profile2 encode is P1-5c (not landed): create answers UNSUPPORTED,
+ * not a path failure. */
+TEST(EncoderRam, TenBitUnsupportedCodecsRefuseAtCreate) {
+    for (const char* codec : {"h264", "vp9"}) {
+        ucodec_enc_config c{};
+        c.codec = codec;
+        c.width = 320;
+        c.height = 240;
+        c.fps = 30;
+        c.bitrate = 800000;
+        c.low_latency = 1;
+        c.prefer_hw = 0;
+        c.allow_sw_fallback = 1;
+        c.bit_depth = 10;
+        ucodec_encoder* e = nullptr;
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+                  ucodec_encoder_create(&c, &e))
+            << codec;
+        EXPECT_EQ(nullptr, e) << codec;
+    }
+}
+
+TEST(EncoderRam, InvalidBitDepthRejected) {
+    for (int depth : {1, 9, 12}) {
+        ucodec_enc_config c{};
+        c.codec = "hevc";
+        c.width = 320;
+        c.height = 240;
+        c.fps = 30;
+        c.bitrate = 800000;
+        c.low_latency = 1;
+        c.prefer_hw = 0;
+        c.allow_sw_fallback = 1;
+        c.bit_depth = depth;
+        ucodec_encoder* e = nullptr;
+        EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e))
+            << depth;
+        EXPECT_EQ(nullptr, e) << depth;
+    }
+}
+
+/* P1-1 stays intact at 10-bit: the requested picture is the IDR and the
+ * stream still decodes every frame. */
+TEST(EncoderRam, HevcTenBitKeyframeRequest) {
+    ucodec_encoder* e = make_depth10_enc("hevc", 320, 240, 2000000);
+    if (!e) GTEST_SKIP() << "10-bit hevc encoder not in this build";
+    constexpr int kWarmup = 5;
+    constexpr int kAfter = 5;
+    ucodec_test::Yuv10Frame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    for (int i = 0; i < kWarmup; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame,
+                                            ucodec_test::PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_request_keyframe(e));
+    for (int i = kWarmup; i < kWarmup + kAfter; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame,
+                                            ucodec_test::PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_flush(e, ucodec_test::PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    int keys = 0;
+    for (const auto& p : sink.packets) {
+        if (p.pts < kWarmup) continue;
+        keys += p.key;
+        if (p.key) {
+            EXPECT_EQ(kWarmup, p.pts);
+        }
+    }
+    EXPECT_EQ(1, keys);
+    const auto frames = decode_sw_stream("hevc", sink.packets);
+    ASSERT_EQ(static_cast<size_t>(kWarmup + kAfter), frames.size());
+    for (const auto& f : frames) EXPECT_EQ(UCODEC_FMT_YUV420P10, f.format);
+}
+
+/* prefer_hw=1 must still land on the software tail: no hardware engine
+ * serves 10-bit yet, and the chain keeps the software slot's refusal
+ * kind (UNSUPPORTED only when that slot is unavailable too). */
+TEST(EncoderRam, TenBitCreateUsesSoftwareChain) {
+    ucodec_encoder* e = make_depth10_enc("hevc", 320, 240, 2000000,
+                                         /*prefer_hw=*/1);
+    if (!e) GTEST_SKIP() << "10-bit hevc encoder not in this build";
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    ucodec_test::Yuv10Frame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    yuv.fill(0);
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(e, &yuv.frame,
+                                        ucodec_test::PacketSink::cb, &sink));
+    EXPECT_FALSE(sink.packets.empty());
     ucodec_encoder_destroy(e);
 }

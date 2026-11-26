@@ -251,6 +251,12 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "direct va encoder serves h264 only");
         }
+        if (cfg_.bit_depth != 8) {
+            /* P1-5: H.264 10-bit is outside the public contract; the
+             * VA surface/csc pipeline here is NV12-only. */
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "direct va encoder encodes 8-bit h264 only");
+        }
 
         fd_ = open(node_.empty() ? "/dev/dri/renderD128" : node_.c_str(),
                    O_RDWR | O_CLOEXEC);
@@ -966,9 +972,14 @@ private:
 
 std::unique_ptr<IEncoderImpl> create_vah264_encoder(const EncConfig& cfg,
                                                     const char* render_node,
-                                                    std::string* reason) {
+                                                    std::string* reason,
+                                                    ucodec_status* status) {
     auto enc = std::make_unique<VaH264Encoder>(cfg, render_node);
-    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    const ucodec_status st = enc->init(reason);
+    if (st != UCODEC_OK) {
+        if (status) *status = st;
+        return nullptr;
+    }
     return enc;
 }
 

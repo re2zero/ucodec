@@ -49,7 +49,8 @@ bool trial_nvenc_encode(const CodecDesc& d) {
     cfg.fps = 25;
     cfg.bitrate = 500000;
     cfg.low_latency = true;
-    std::unique_ptr<IEncoderImpl> enc = create_nvenc_encoder(cfg, nullptr);
+    std::unique_ptr<IEncoderImpl> enc =
+        create_nvenc_encoder(cfg, nullptr, nullptr);
     if (!enc) return false;
 
     const int size = d.nvenc_trial_size;

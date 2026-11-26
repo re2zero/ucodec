@@ -70,6 +70,13 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "vpx engine serves vp9 only");
         }
+        if (cfg_.bit_depth != 8) {
+            /* P1-5c (VP9 Profile2 encode via VPX_IMG_FMT_I42016) is not
+             * landed: refuse the depth instead of encoding 8-bit. */
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "vpx engine encodes 8-bit vp9 only (P1-5c not "
+                        "implemented)");
+        }
         vpx_codec_err_t err = vpx_codec_enc_config_default(
             vpx_codec_vp9_cx(), &enccfg_, 0);
         if (err != VPX_CODEC_OK) {
@@ -378,9 +385,14 @@ private:
 } // namespace
 
 std::unique_ptr<IEncoderImpl> create_vpxvp9_encoder(const EncConfig& cfg,
-                                                    std::string* reason) {
+                                                    std::string* reason,
+                                                    ucodec_status* status) {
     auto enc = std::make_unique<VpxVp9Encoder>(cfg);
-    if (enc->init(reason) != UCODEC_OK) return nullptr;
+    const ucodec_status st = enc->init(reason);
+    if (st != UCODEC_OK) {
+        if (status) *status = st;
+        return nullptr;
+    }
     return enc;
 }
 

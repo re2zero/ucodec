@@ -68,6 +68,12 @@ TEST(ApiBoundary, EncoderCreateBadConfig) {
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
     c = good_enc(); c.width = 99999;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    /* P1-5: the bit depth selects the input face; values outside
+     * 0/8/10 have no session shape. */
+    c = good_enc(); c.bit_depth = 12;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc(); c.bit_depth = -8;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
 }
 
 TEST(ApiBoundary, DecoderCreateNullAndBad) {
@@ -334,9 +340,10 @@ TEST(ApiBoundary, EncoderEncodeBadArgs) {
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_encode_ram(e, &f, PacketSink::cb, nullptr));
 
-    /* E5d 10-bit input is decode-only: every encoder row advertises its
-     * accepted RAM formats, and the 8-bit encoders (x264/x265/vpx/svt)
-     * must reject P010 / YUV420P10 at the boundary, not truncate. */
+    /* Depth is a session contract: this 8-bit session rejects the 10-bit
+     * faces (P010 / YUV420P10) at the boundary instead of truncating.
+     * The accepting side (bit_depth=10 sessions) lives in
+     * test_encoder_ram.cpp's TenBit cases. */
     std::vector<uint8_t> ten_bit(320 * 240 * 3);
     f = yuv.frame;
     f.data[0] = ten_bit.data();

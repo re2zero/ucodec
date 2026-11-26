@@ -12,8 +12,10 @@
 namespace ucodec {
 
 std::unique_ptr<IEncoderImpl> create_nvenc_encoder(const EncConfig&,
-                                                   std::string* reason) {
+                                                   std::string* reason,
+                                                   ucodec_status* status) {
     if (reason) *reason = "nvenc not built (UCODEC_ENABLE_NVENC=OFF)";
+    if (status) *status = UCODEC_ERR_UNSUPPORTED;
     return nullptr;
 }
 
