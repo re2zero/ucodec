@@ -381,8 +381,22 @@ void H264Dpb::select_output_frame(const H264Sps& sps) {
             out = delayed_[i];
             out_idx = i;
         }
-    if (has_b_frames_ == 0 &&
-        (delayed_[0]->key || delayed_[0]->mmco_reset_flag))
+    /* A key picture (IDR) or an MMCO5 reset anchors a new display
+     * sequence: POC restarts at 0 for it, so the previous sequence's
+     * last output POC says nothing about it. The historic gate only
+     * looked at delayed_[0] and only when no B-frames were in play,
+     * which misses the cross-parameter-set join: a fresh segment's IDR
+     * is often the *only* queued picture (the old segment's delay was
+     * drained), so without this re-anchor the IDR itself is classified
+     * out of order and dropped - and so is every following picture
+     * until its POC climbs past the old value. Measured 2026-11-26 on a
+     * va-encoder segment joined with an x264 recording segment: 11 of
+     * 20 pictures delivered (TD-29, closed 2026-11-26); FFmpeg
+     * decodes 20. */
+    if ((cur->key || cur->mmco_reset_flag) && has_b_frames_ == 0)
+        next_outputed_poc_ = kIntMin;
+    else if ((cur->key || cur->mmco_reset_flag) &&
+             cur->poc < next_outputed_poc_)
         next_outputed_poc_ = kIntMin;
 
     const bool ooo = out->poc < next_outputed_poc_;

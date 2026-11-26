@@ -107,9 +107,18 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   libvpx conformance `vp90-2-10-show-existing-frame`：槽内 PTS 规则实测
   `0 1 1 3 3 3 6 6 7 9 10 9 10`（重复 + 尾部回退），显示位规则 0..12。
 - SPS/几何变化：H.264/HEVC/VP9 重建池（VP9 几何变化可能先报包错再重建）。
-  同尺寸 SPS **内容**变化只更新 `active_sps_`、不重建 DPB；若变化引入
-  B 帧（VA 段后接 x264 录屏段），iHD 实测 20 个 AU 只交付 11 帧且状态
-  全 `OK`（静默，TD-29 在案）。测该形状用软件解码腿。
+  H.264 同尺寸 SPS **内容**变化的会话语义（TD-29，2026-11-26 定案）：驱动
+  上下文缓存创建时的 SPS（POC/frame_num 标度、DPB 深度、profile），只换
+  `active_sps_` 会让后续 P/B 帧按旧上下文解码（iHD 实测：VA 段后接 x264
+  录屏段，第 11 帧起像素偏差、最差 21）。规则：
+  - **IDR 锚定**的内容变化：先把旧序列队列 drain + 投递（跨段未 flush 的
+    重排尾巴不丢），再拆面重建会话；新 IDR 在干净上下文起步。
+  - 非 IDR 锚定：保留会话与参考（立即重建会丢掉开 GOP 仍要用的参考图），
+    延迟到下一个 IDR 重建；期间按旧上下文解码并日志留痕。契约：参数集
+    内容变化在下一个 IDR 边界生效。
+  - 输出域在关键图/MMCO5 处重锚（`next_outputed_poc_` 归零，DPB 层），
+    跨参数集与周期 IDR 的 POC 重启不再被判“乱序”丢弃。HEVC 走序列号域
+    （`clear_refs()` + `bump_seq_decode()`），无此问题。
 
 ### 5.2 NVENC / NVDEC
 

@@ -753,6 +753,122 @@ TEST(H264Host, X264CorpusHostGate) {
     }
 }
 
+/* ---- 2b. same-size SPS joins (TD-29, closed 2026-11-26) ----------- */
+
+/* Replays a concatenation of two x264 segments with different SPS
+ * content at the same resolution through the host DPB (the adapter's
+ * flow) and returns the delivered pts sequence. */
+static std::vector<int64_t> replay_join(const std::string& dir,
+                                        const std::string& name_a,
+                                        const char* params_a,
+                                        const std::string& name_b,
+                                        const char* params_b, int frames,
+                                        int* started, int* failures) {
+    const std::string pa = dir + "/" + name_a + ".h264";
+    const std::string pb = dir + "/" + name_b + ".h264";
+    EXPECT_TRUE(ucodec_corpus::encode_x264(pa, 320, 240, frames, params_a))
+        << name_a;
+    EXPECT_TRUE(ucodec_corpus::encode_x264(pb, 320, 240, frames, params_b))
+        << name_b;
+    std::vector<uint8_t> stream = read_file(pa);
+    const std::vector<uint8_t> second = read_file(pb);
+    stream.insert(stream.end(), second.begin(), second.end());
+    EXPECT_FALSE(second.empty());
+
+    std::vector<std::vector<uint8_t>> aus;
+    EXPECT_TRUE(split_aus(stream, &aus));
+    HostRun run;
+    int64_t au_pts = 0;
+    for (const auto& au : aus)
+        host_run_chunk(run, au.data(), static_cast<int>(au.size()),
+                       au_pts++);
+    host_run_drain(run);
+    *started = run.frames;
+    *failures = run.slice_failures;
+    return run.out_pts;
+}
+
+/* The recording shape joined behind a no-B shape restarts POC at the
+ * segment boundary. The IDR of the fresh segment is usually the only
+ * queued picture (the old segment's reorder window was drained), so the
+ * pre-TD-29 output policy classified it - and every picture behind it -
+ * as out of order and dropped them silently (measured: 11 of 20
+ * delivered; FFmpeg decodes 20). A key picture re-anchors the display
+ * sequence. */
+TEST(H264Host, CrossSpsJoinDeliversEveryPicture) {
+    char tmp[] = "/tmp/uc-e5-crosssps-XXXXXX";
+    ASSERT_NE(::mkdtemp(tmp), nullptr);
+    const std::string dir = tmp;
+    ucodec_corpus::register_temp_dir(dir);
+
+    int started = 0, failures = 0;
+    const std::vector<int64_t> pts =
+        replay_join(dir, "a_nob", "bframes=0:keyint=300", "b_rec",
+                    "bframes=3:ref=4:keyint=300", 10, &started, &failures);
+    EXPECT_EQ(0, failures);
+    EXPECT_EQ(20, started);
+    ASSERT_EQ(20u, pts.size());
+    std::vector<int64_t> sorted = pts;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < sorted.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), sorted[i]) << "pts at " << i;
+}
+
+/* Benign same-size content change (both segments reordered, only the
+ * reference count/VUI differ): must stay loss-free as well - this is
+ * the "good change" half of TD-29. */
+TEST(H264Host, CrossSpsJoinSameShapeStaysLossless) {
+    char tmp[] = "/tmp/uc-e5-crosssps2-XXXXXX";
+    ASSERT_NE(::mkdtemp(tmp), nullptr);
+    const std::string dir = tmp;
+    ucodec_corpus::register_temp_dir(dir);
+
+    int started = 0, failures = 0;
+    const std::vector<int64_t> pts =
+        replay_join(dir, "a_rec2", "bframes=3:ref=2:keyint=300", "b_rec4",
+                    "bframes=3:ref=4:keyint=300", 10, &started, &failures);
+    EXPECT_EQ(0, failures);
+    EXPECT_EQ(20, started);
+    ASSERT_EQ(20u, pts.size());
+    std::vector<int64_t> sorted = pts;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < sorted.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), sorted[i]) << "pts at " << i;
+}
+
+/* Control for the re-anchor: a periodic-IDR stream inside one
+ * parameter-set domain must stay loss-free (every IDR restarts POC at
+ * 0, so the display-sequence rule is exercised repeatedly without a
+ * cross-SPS join). */
+TEST(H264Host, PeriodicIdrKeepsEveryPicture) {
+    char tmp[] = "/tmp/uc-e5-periodicidr-XXXXXX";
+    ASSERT_NE(::mkdtemp(tmp), nullptr);
+    const std::string dir = tmp;
+    ucodec_corpus::register_temp_dir(dir);
+
+    const std::string path = dir + "/periodic.h264";
+    ASSERT_TRUE(ucodec_corpus::encode_x264(
+        path, 320, 240, 20,
+        "bframes=3:ref=2:keyint=5:min-keyint=5:scenecut=0"));
+    const std::vector<uint8_t> stream = read_file(path);
+    ASSERT_FALSE(stream.empty());
+    std::vector<std::vector<uint8_t>> aus;
+    ASSERT_TRUE(split_aus(stream, &aus));
+
+    HostRun run;
+    int64_t au_pts = 0;
+    for (const auto& au : aus)
+        host_run_chunk(run, au.data(), static_cast<int>(au.size()), au_pts++);
+    host_run_drain(run);
+    EXPECT_EQ(0, run.slice_failures);
+    EXPECT_EQ(20, run.frames);
+    ASSERT_EQ(20u, run.out_pts.size());
+    std::vector<int64_t> sorted = run.out_pts;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < sorted.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), sorted[i]) << "pts at " << i;
+}
+
 /* ---- 3. conformance vector set (staged, honest skip) -------------- */
 
 TEST(H264Host, ConformanceVectors) {

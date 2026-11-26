@@ -1624,42 +1624,6 @@ std::vector<int64_t> va_vld_pts(const char* codec,
     return out;
 }
 
-/* The same stream through the software decoder. Used where the va VLD
- * leg has a known mid-stream limitation: a same-size SPS content change
- * that introduces B-frames (a va encoder segment followed by a software
- * recording segment) makes the va DPB deliver only one picture of the
- * new segment (TECH-DEBT TD-29). The encoder-side fallback contract is
- * asserted on the packets themselves; this leg proves the mixed stream
- * is a complete, decodable stream. */
-std::vector<int64_t> sw_decode_pts(const char* codec,
-                                   const std::vector<uint8_t>& stream) {
-    ucodec_dec_config dc{};
-    dc.codec = codec;
-    dc.prefer_hw = 0;
-    dc.allow_sw_fallback = 1;
-    ucodec_decoder* dec = nullptr;
-    std::vector<int64_t> out;
-    if (ucodec_decoder_create(&dc, &dec) != UCODEC_OK) return out;
-    FrameSink frames;
-    ucodec_decoder_set_ram_cb(
-        dec,
-        [](const ucodec_frame* f, void* user) { FrameSink::cb(f, user); },
-        &frames);
-    int64_t pts = 0;
-    const auto aus =
-        std::strcmp(codec, "hevc") == 0
-            ? split_annexb_aus_hevc(stream.data(), stream.size())
-            : split_annexb_aus(stream.data(), stream.size());
-    for (const std::vector<uint8_t>& au : aus) {
-        ucodec_decoder_decode(dec, au.data(), (int)au.size(), pts);
-        ++pts;
-    }
-    ucodec_decoder_flush(dec);
-    ucodec_decoder_destroy(dec);
-    for (const auto& f : frames.frames) out.push_back(f.pts);
-    return out;
-}
-
 void va_runtime_fallback_case(const char* codec) {
     const bool hevc = std::strcmp(codec, "hevc") == 0;
     if (hevc ? !va_hevc_available() : !va_h264_available())
@@ -1737,6 +1701,74 @@ TEST(VaDirectCrossvalHevc, RuntimeFallbackHevc) {
     va_runtime_fallback_case("hevc");
 }
 
+/* Same-size SPS join, HEVC leg (TD-29 class): a va-encoded segment
+ * followed by an x265 recording segment. The HEVC adapter clears the
+ * reference state and bumps the DPB sequence on an SPS content change,
+ * so the joined stream must decode completely and match the software
+ * reference picture by picture. */
+TEST(VaDirectCrossvalHevc, CrossSpsJoinDecodes) {
+    if (!va_hevc_available())
+        UC_SKIP_NO_HW("va", "no VAAPI hevc decode on this machine");
+
+    constexpr int kFrames = 10;
+    constexpr int kWidth = 320, kHeight = 240;
+    VaFallbackSink sink;
+
+    /* Segment A: va hevc encoder, recording shape. */
+    ucodec_enc_config ec{};
+    ec.codec = "hevc";
+    ec.width = kWidth;
+    ec.height = kHeight;
+    ec.fps = 30;
+    ec.bitrate = 4000000;
+    ec.low_latency = 0;
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&ec, &enc));
+    if (ucodec_encoder_get_path(enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(enc);
+        ucodec_encoder_destroy(enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+    YuvFrame src;
+    src.alloc(kWidth, kHeight);
+    for (int i = 0; i < kFrames; ++i) {
+        src.fill(i);
+        src.frame.pts = i;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaFallbackSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, VaFallbackSink::cb, &sink));
+    ucodec_encoder_destroy(enc);
+
+    /* Segment B: x265 recording shape, same size, fresh POC domain. */
+    ec.prefer_hw = 0;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&ec, &enc));
+    for (int i = 0; i < kFrames; ++i) {
+        src.fill(kFrames + i);
+        src.frame.pts = kFrames + i;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 enc, &src.frame, VaFallbackSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, VaFallbackSink::cb, &sink));
+    ucodec_encoder_destroy(enc);
+
+    const auto va_frames = decode_with(
+        "va", "hevc", sink.stream.data(),
+        static_cast<unsigned>(sink.stream.size()));
+    const auto sw_frames = decode_with(
+        "de265", "hevc", sink.stream.data(),
+        static_cast<unsigned>(sink.stream.size()));
+    compare_frames(va_frames, sw_frames, "cross-sps-join-hevc");
+    ASSERT_EQ(static_cast<size_t>(2 * kFrames), va_frames.size());
+    std::vector<int64_t> dec_pts;
+    for (const auto& f : va_frames) dec_pts.push_back(f.pts);
+    std::sort(dec_pts.begin(), dec_pts.end());
+    for (size_t i = 0; i < dec_pts.size(); ++i)
+        EXPECT_EQ(static_cast<int64_t>(i), dec_pts[i]) << "pts set " << i;
+}
+
 /* Recording shape: the va session delivers dts == pts while the rebuilt
  * x264 recording session derives dts from its own reorder window (below
  * the va values). The public layer shifts the resumed segment by one
@@ -1800,13 +1832,115 @@ TEST(VaDirectCrossval, RuntimeFallbackRecordingH264) {
     EXPECT_EQ(1, keys_per_pts[0]);
     EXPECT_EQ(1, keys_per_pts[kSwitch]);
 
-    /* Software leg: a same-size SPS content change that introduces
-     * B-frames is a known va VLD limitation (TD-29), so the "the mixed
-     * stream is complete and decodable" assertion runs on the software
-     * decoder. */
-    auto dec_pts = sw_decode_pts("h264", sink.stream);
-    ASSERT_EQ(static_cast<size_t>(kFrames), dec_pts.size());
+    /* The mixed stream is a same-size SPS join (TD-29): the va VLD leg
+     * must deliver every picture - and the pictures must be exact, not
+     * just counted, so the va output is compared with the software
+     * reference frame by frame. */
+    const auto va_frames = decode_with(
+        "va", "h264", sink.stream.data(),
+        static_cast<unsigned>(sink.stream.size()));
+    const auto sw_frames = decode_with(
+        "openh264", "h264", sink.stream.data(),
+        static_cast<unsigned>(sink.stream.size()));
+    compare_frames(va_frames, sw_frames, "cross-sps-join-h264");
+    ASSERT_EQ(static_cast<size_t>(kFrames), va_frames.size());
+    /* pts is the feeding AU index (decode position): display order is a
+     * permutation of 0..N-1, identical to the reference's (the frame
+     * compare above already pins order and pixels). */
+    std::vector<int64_t> dec_pts;
+    for (const auto& f : va_frames) dec_pts.push_back(f.pts);
     std::sort(dec_pts.begin(), dec_pts.end());
     for (size_t i = 0; i < dec_pts.size(); ++i)
-        EXPECT_EQ(static_cast<int64_t>(i), dec_pts[i]) << "decode pts " << i;
+        EXPECT_EQ(static_cast<int64_t>(i), dec_pts[i]) << "pts set " << i;
+}
+
+namespace {
+
+/* Same-size SPS content change with no IDR anchor: the first SPS opens
+ * the session, every later SPS copy (and one inserted ahead of the
+ * `vcl_index`-th VCL NAL, a P picture) carries a flipped level_idc -
+ * storage-only for the pixels, but enough to make the parameter-set
+ * store differ from the active SPS. */
+std::vector<uint8_t> sps_midgop_change(const std::vector<uint8_t>& in,
+                                       int vcl_index) {
+    std::vector<ucodec::parse::RawNal> nals;
+    if (!ucodec::parse::split_annexb(in.data(), static_cast<int>(in.size()),
+                                     &nals))
+        return {};
+    const ucodec::parse::RawNal* sps = nullptr;
+    for (const ucodec::parse::RawNal& n : nals) {
+        if (n.type == 7) {
+            sps = &n;
+            break;
+        }
+    }
+    if (!sps || sps->size < 4) return {};
+    /* data[0] = NAL header, [1] profile_idc, [2] constraint flags,
+     * [3] level_idc: the first three bytes of an x264 SPS never hide
+     * an emulation-prevention triplet, so the flip stays valid RBSP. */
+    std::vector<uint8_t> patched(sps->data, sps->data + sps->size);
+    patched[3] = static_cast<uint8_t>(patched[3] ^ 1);
+    std::vector<uint8_t> out;
+    out.reserve(in.size() + patched.size() + 4);
+    const uint8_t sc[4] = {0, 0, 0, 1};
+    int vcl = 0;
+    for (const ucodec::parse::RawNal& n : nals) {
+        if ((n.type == 1 || n.type == 5) && vcl++ == vcl_index) {
+            out.insert(out.end(), sc, sc + 4);
+            out.insert(out.end(), patched.begin(), patched.end());
+        }
+        out.insert(out.end(), sc, sc + 4);
+        if (n.type == 7 && vcl > 0)
+            out.insert(out.end(), patched.begin(), patched.end());
+        else
+            out.insert(out.end(), n.data, n.data + n.size);
+    }
+    return out;
+}
+
+} // namespace
+
+/* TD-29, non-IDR leg: a same-size SPS content change that arrives
+ * mid-GOP must not rebind the va session - the open GOP still
+ * references pictures a rebuild would destroy (they would be dropped
+ * as unrecovered until the next IDR). The adapter defers the rebuild
+ * to the next IDR; the stream stays complete and pixel-exact in the
+ * meantime (the level flip is storage-only for the pixels). */
+TEST(VaDirectCrossval, MidGopSpsChangeDefersRebuild) {
+    if (!va_h264_available())
+        UC_SKIP_NO_HW("va", "no VAAPI VLD on this machine");
+
+    constexpr int kFrames = 20;
+    char tmpl[] = "/tmp/ucodec-td29-XXXXXX";
+    char* dir = ::mkdtemp(tmpl);
+    ASSERT_NE(nullptr, dir) << "mkdtemp failed";
+    ucodec_corpus::register_temp_dir(dir);
+    const std::string path = std::string(dir) + "/midgop.h264";
+    ASSERT_TRUE(ucodec_corpus::encode_x264(
+        path, 320, 240, kFrames,
+        "keyint=5:min-keyint=5:scenecut=0:bframes=0"));
+    const std::vector<uint8_t> orig = read_file(path);
+    ASSERT_FALSE(orig.empty());
+    const std::vector<uint8_t> patched = sps_midgop_change(orig, 1);
+    ASSERT_FALSE(patched.empty());
+
+    /* Reference: the va leg and the software decoder must agree on the
+     * unpatched stream (no B frames here, so the sw leg has no
+     * reorder ambiguity). Then the storage-only SPS change must leave
+     * the va pictures untouched - the software decoder re-initializes
+     * on an SPS change and drops the pictures whose references it just
+     * discarded, so it cannot serve as the reference for the patched
+     * run. */
+    const auto va_orig = decode_with(
+        "va", "h264", orig.data(), static_cast<unsigned>(orig.size()));
+    const auto sw_orig = decode_with(
+        "openh264", "h264", orig.data(), static_cast<unsigned>(orig.size()));
+    ASSERT_EQ(static_cast<size_t>(kFrames), va_orig.size());
+    compare_frames(va_orig, sw_orig, "midgop-sps-change-baseline");
+
+    const auto va_patched = decode_with(
+        "va", "h264", patched.data(),
+        static_cast<unsigned>(patched.size()));
+    ASSERT_EQ(static_cast<size_t>(kFrames), va_patched.size());
+    compare_frames(va_patched, va_orig, "midgop-sps-change");
 }

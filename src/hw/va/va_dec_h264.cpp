@@ -158,7 +158,7 @@ public:
                     finish_pending(*cur_sps_);
                     deliver_ready(cb);
                 }
-                ucodec_status st = start_picture(*sps, sh, pts);
+                ucodec_status st = start_picture(*sps, sh, pts, cb);
                 if (st != UCODEC_OK) {
                     deliver_ready(cb);
                     return st;
@@ -327,10 +327,17 @@ private:
     }
 
     /* SPS change inside a live session: drain, rebuild the pool (a
-     * resolution switch rides the same path as a fresh session). */
-    ucodec_status rebuild_for_sps(const parse::H264Sps& sps) {
+     * resolution switch rides the same path as a fresh session).
+     * DPB continuity: the old sequence's queue is delivered through the
+     * callback before its surfaces die - the reorder tail of a segment
+     * that ended without a flush (a cross-SPS join) would otherwise be
+     * lost silently. The caller guarantees the rebuild sits on an IDR
+     * boundary, so nothing still queued is needed as a reference. */
+    ucodec_status rebuild_for_sps(const parse::H264Sps& sps,
+                                  const FrameCb& cb) {
         if (cur_pic_) finish_pending(*cur_sps_);
         dpb_.drain();
+        deliver_ready(cb);
         dpb_.destroy();
         cur_pic_ = nullptr;
         cur_sps_ = nullptr;
@@ -391,7 +398,8 @@ private:
     }
 
     ucodec_status start_picture(const parse::H264Sps& sps,
-                                const H264SliceHeader& sh, int64_t pts) {
+                                const H264SliceHeader& sh, int64_t pts,
+                                const FrameCb& cb) {
         const bool session_needed = nsurfaces_ == 0;
         const bool sps_changed =
             !session_needed && std::memcmp(&active_sps_, &sps,
@@ -400,16 +408,48 @@ private:
             const ucodec_status st = build_session(sps);
             if (st != UCODEC_OK) return st;
             active_sps_ = sps;
+            sps_rebuild_pending_ = false;
         } else if (sps_changed) {
-            if (sps.coded_width() != active_sps_.coded_width() ||
-                sps.coded_height() != active_sps_.coded_height()) {
+            const bool size_changed =
+                sps.coded_width() != active_sps_.coded_width() ||
+                sps.coded_height() != active_sps_.coded_height();
+            if (size_changed) {
+                /* Pool geometry is part of the context: rebuild now. */
                 ULOG_WARN("va-direct-dec: SPS size change, pool rebuilt");
-                const ucodec_status st = rebuild_for_sps(sps);
+                const ucodec_status st = rebuild_for_sps(sps, cb);
                 if (st != UCODEC_OK) return st;
+                sps_rebuild_pending_ = false;
+            } else if (sh.idr_flag) {
+                /* The driver context caches the SPS it was created from
+                 * (POC/frame_num scaling, DPB depth, profile). Measured
+                 * on iHD 2026-11-26: a session created from a va-encoder
+                 * SPS decoded an x264 segment's P/B frames with wrong
+                 * pixels until the context was rebuilt (TD-29). An IDR is
+                 * the only safe anchor: its references are cleared by
+                 * definition, so draining the DPB loses no picture the
+                 * stream still needs. */
+                ULOG_WARN("va-direct-dec: SPS content change (same size, "
+                          "IDR anchored), session rebuilt");
+                const ucodec_status st = rebuild_for_sps(sps, cb);
+                if (st != UCODEC_OK) return st;
+                sps_rebuild_pending_ = false;
             } else {
-                ULOG_WARN("va-direct-dec: SPS content change (same size)");
+                /* Mid-GOP parameter set change: rebinding the context
+                 * now would drop reference pictures the open GOP still
+                 * needs. Keep decoding on the old context and rebuild at
+                 * the next IDR (documented contract: a content change
+                 * takes effect at the next IDR boundary). */
+                ULOG_WARN("va-direct-dec: SPS content change (same size) "
+                          "without an IDR anchor; rebuild deferred to the "
+                          "next IDR");
+                sps_rebuild_pending_ = true;
             }
             active_sps_ = sps;
+        } else if (sps_rebuild_pending_ && sh.idr_flag) {
+            ULOG_WARN("va-direct-dec: deferred SPS rebuild at IDR");
+            const ucodec_status st = rebuild_for_sps(sps, cb);
+            if (st != UCODEC_OK) return st;
+            sps_rebuild_pending_ = false;
         }
 
         decode_ok_ = true;
@@ -827,6 +867,9 @@ private:
     parse::H264ParamSets ps_;
     parse::H264Dpb dpb_;
     parse::H264Sps active_sps_{};
+    /* Same-size SPS content change seen without an IDR anchor: the
+     * context rebuild waits for the next IDR (start_picture). */
+    bool sps_rebuild_pending_ = false;
     const parse::H264Sps* cur_sps_ = nullptr;
     H264DpbPic* cur_pic_ = nullptr;
     H264SliceHeader cur_sh_{};
