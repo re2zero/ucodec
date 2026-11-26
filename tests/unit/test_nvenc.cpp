@@ -1032,3 +1032,189 @@ TEST(Nvenc, HevcTenBitRoundtrip) {
     for (int i = 0; i < kFrames; ++i)
         EXPECT_TRUE(seen[static_cast<size_t>(i)]) << "missing pts " << i;
 }
+
+/* ---- P1-6: colour description through the direct NVENC engine ---- */
+
+namespace {
+
+ucodec_color_info nv_sdr_color() {
+    ucodec_color_info c{};
+    c.primaries = 1; /* BT.709 */
+    c.transfer = 1;
+    c.matrix = 1;
+    c.range = 1; /* full range: NVENC VUI carries the bit */
+    return c;
+}
+
+ucodec_color_info nv_hdr_color() {
+    ucodec_color_info c = nv_sdr_color();
+    c.primaries = 9;
+    c.transfer = 16;
+    c.matrix = 9;
+    c.mastering_display_present = 1;
+    c.display_primaries_x[0] = 13250;
+    c.display_primaries_y[0] = 34500;
+    c.display_primaries_x[1] = 7500;
+    c.display_primaries_y[1] = 3000;
+    c.display_primaries_x[2] = 34000;
+    c.display_primaries_y[2] = 16000;
+    c.white_point_x = 15635;
+    c.white_point_y = 16450;
+    c.max_luminance = 10000000;
+    c.min_luminance = 50;
+    c.content_light_level_present = 1;
+    c.max_content_light_level = 1000;
+    c.max_pic_average_light_level = 400;
+    return c;
+}
+
+/* Decode the packets on the software engine and read the description
+ * back through the public tracker (the NVENC-written SPS VUI). */
+ucodec_status nv_decode_color(const char* codec,
+                              const std::vector<Packet>& packets,
+                              size_t from, ucodec_color_info* out) {
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    ucodec_decoder* dec = nullptr;
+    if (ucodec_decoder_create(&dc, &dec) != UCODEC_OK || !dec)
+        return UCODEC_ERR_INTERNAL;
+    FrameSink sink;
+    ucodec_decoder_set_ram_cb(dec, FrameSink::cb, &sink);
+    ucodec_status st = UCODEC_OK;
+    for (size_t i = from; i < packets.size(); ++i) {
+        st = ucodec_decoder_decode(dec, packets[i].bytes.data(),
+                                   static_cast<int>(packets[i].bytes.size()),
+                                   packets[i].pts);
+        if (st != UCODEC_OK) break;
+    }
+    if (st == UCODEC_OK) st = ucodec_decoder_flush(dec);
+    if (st == UCODEC_OK) st = ucodec_decoder_get_color_info(dec, out);
+    ucodec_decoder_destroy(dec);
+    return st;
+}
+
+void nv_expect_color(const ucodec_color_info& want,
+                     const ucodec_color_info& got) {
+    EXPECT_EQ(want.primaries, got.primaries);
+    EXPECT_EQ(want.transfer, got.transfer);
+    EXPECT_EQ(want.matrix, got.matrix);
+    EXPECT_EQ(want.range, got.range);
+    EXPECT_EQ(0, got.mastering_display_present);
+    EXPECT_EQ(0, got.content_light_level_present);
+}
+
+} // namespace
+
+TEST(Nvenc, ColorInfoSdrRoundtrip) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    for (const char* codec : {"h264", "hevc"}) {
+        ucodec_enc_config c = enc_cfg(codec);
+        ucodec_encoder* e = nullptr;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e)) << codec;
+        if (ucodec_encoder_get_path(e) != UCODEC_PATH_NVENC) {
+            const std::string why = ucodec_encoder_get_path_reason(e);
+            ucodec_encoder_destroy(e);
+            GTEST_SKIP() << "nvenc slot not taken: " << why;
+        }
+        const ucodec_color_info color = nv_sdr_color();
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_color_info(e, &color))
+            << codec;
+        PacketSink sink;
+        YuvFrame yuv;
+        yuv.alloc(c.width, c.height);
+        for (int i = 0; i < 4; ++i) {
+            yuv.fill(i);
+            yuv.frame.pts = i;
+            ASSERT_EQ(UCODEC_OK,
+                      ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                                &sink))
+                << codec << " frame " << i;
+        }
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+        ucodec_encoder_destroy(e);
+        ASSERT_FALSE(sink.packets.empty()) << codec;
+        ucodec_color_info got{};
+        ASSERT_EQ(UCODEC_OK, nv_decode_color(codec, sink.packets, 0, &got))
+            << codec;
+        nv_expect_color(color, got);
+    }
+}
+
+TEST(Nvenc, ColorInfoHdr10Refused) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_enc_config c = enc_cfg("hevc");
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    if (ucodec_encoder_get_path(e) != UCODEC_PATH_NVENC) {
+        const std::string why = ucodec_encoder_get_path_reason(e);
+        ucodec_encoder_destroy(e);
+        GTEST_SKIP() << "nvenc slot not taken: " << why;
+    }
+    const ucodec_color_info hdr = nv_hdr_color();
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_set_color_info(e, &hdr));
+    /* The refused call left the session usable. */
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    PacketSink sink;
+    yuv.fill(0);
+    yuv.frame.pts = 0;
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb, &sink));
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+}
+
+TEST(Nvenc, ColorInfoSurvivesRuntimeFallback) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_enc_config c = enc_cfg("h264");
+    ucodec_encoder* e = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&c, &e));
+    if (ucodec_encoder_get_path(e) != UCODEC_PATH_NVENC) {
+        const std::string why = ucodec_encoder_get_path_reason(e);
+        ucodec_encoder_destroy(e);
+        GTEST_SKIP() << "nvenc slot not taken: " << why;
+    }
+    const ucodec_color_info color = nv_sdr_color();
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_color_info(e, &color));
+
+    PacketSink sink;
+    YuvFrame yuv;
+    yuv.alloc(c.width, c.height);
+    for (int i = 0; i < 3; ++i) {
+        yuv.fill(i);
+        yuv.frame.pts = i;
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    const size_t before = sink.packets.size();
+
+    ::setenv("UCODEC_INJECT_ENCODE_HW_FAIL", "1", 1);
+    yuv.fill(10);
+    yuv.frame.pts = 10;
+    const ucodec_status injected = ucodec_encoder_encode_ram(
+        e, &yuv.frame, PacketSink::cb, &sink);
+    ::unsetenv("UCODEC_INJECT_ENCODE_HW_FAIL");
+    ASSERT_EQ(UCODEC_OK, injected);
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    for (int i = 11; i < 14; ++i) {
+        yuv.fill(i);
+        yuv.frame.pts = i;
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+    ASSERT_GT(sink.packets.size(), before);
+
+    /* The resumed segment starts on the software session's IDR and must
+     * carry the same description (cfg.has_color rides into the P1-3
+     * rebuild). */
+    ucodec_color_info got{};
+    ASSERT_EQ(UCODEC_OK, nv_decode_color("h264", sink.packets, before, &got));
+    nv_expect_color(color, got);
+}

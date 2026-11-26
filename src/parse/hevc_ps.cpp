@@ -263,9 +263,9 @@ bool scaling_list_data(BitReader* rb, HevcScalingList* sl) {
     return !rb->overread();
 }
 
-/* FFmpeg ff_h2645_decode_common_vui_params (shape only - the host
- * consumes none of it). */
-void skip_common_vui(BitReader* rb) {
+/* FFmpeg ff_h2645_decode_common_vui_params (shape kept bit-exact; the
+ * colour description is recorded for the P1-6 tracker). */
+void parse_common_vui(BitReader* rb, HevcSps* sps) {
     if (rb->u1()) { /* aspect_ratio_info_present */
         if (rb->u(8) == 255) {
             rb->u(16);
@@ -274,12 +274,14 @@ void skip_common_vui(BitReader* rb) {
     }
     if (rb->u1()) rb->u1(); /* overscan_appropriate */
     if (rb->u1()) {         /* video_signal_type */
-        rb->u(3);
-        rb->u1();
-        if (rb->u1()) {
-            rb->u(8);
-            rb->u(8);
-            rb->u(8);
+        sps->video_signal_type_present = 1;
+        sps->video_format = static_cast<int>(rb->u(3));
+        sps->video_full_range_flag = static_cast<int>(rb->u1());
+        if (rb->u1()) {     /* colour_description */
+            sps->colour_description_present = 1;
+            sps->colour_primaries = static_cast<int>(rb->u(8));
+            sps->transfer_characteristics = static_cast<int>(rb->u(8));
+            sps->matrix_coefficients = static_cast<int>(rb->u(8));
         }
     }
     if (rb->u1()) { /* chroma_loc_info */
@@ -290,8 +292,8 @@ void skip_common_vui(BitReader* rb) {
 
 /* FFmpeg decode_vui (HEVC tail): returns the default display window
  * via the alternate-header detection shape. */
-bool parse_sps_vui(BitReader* rb, const HevcSps& sps, HevcWindow* def_disp) {
-    skip_common_vui(rb);
+bool parse_sps_vui(BitReader* rb, HevcSps* sps, HevcWindow* def_disp) {
+    parse_common_vui(rb, sps);
     rb->u1(); /* neutral_chroma_indication_flag */
     rb->u1(); /* field_seq_flag */
     rb->u1(); /* frame_field_info_present_flag */
@@ -302,20 +304,20 @@ bool parse_sps_vui(BitReader* rb, const HevcSps& sps, HevcWindow* def_disp) {
             : rb->u1() != 0;
     if (def_disp_flag) {
         def_disp->left =
-            rb->ue() * static_cast<unsigned>(sub_width_c(sps.chroma_format_idc));
+            rb->ue() * static_cast<unsigned>(sub_width_c(sps->chroma_format_idc));
         def_disp->right =
-            rb->ue() * static_cast<unsigned>(sub_width_c(sps.chroma_format_idc));
+            rb->ue() * static_cast<unsigned>(sub_width_c(sps->chroma_format_idc));
         def_disp->top = rb->ue() *
-                        static_cast<unsigned>(sub_height_c(sps.chroma_format_idc));
+                        static_cast<unsigned>(sub_height_c(sps->chroma_format_idc));
         def_disp->bottom = rb->ue() *
-                           static_cast<unsigned>(sub_height_c(sps.chroma_format_idc));
+                           static_cast<unsigned>(sub_height_c(sps->chroma_format_idc));
     }
     if (rb->u1()) { /* vui_timing_info_present */
         rb->u(32);  /* num_units_in_tick */
         rb->u(32);  /* time_scale */
         if (rb->u1()) rb->ue(); /* poc_proportional_to_timing */
         if (rb->u1() &&         /* hrd_parameters_present */
-            !decode_hrd(rb, 1, sps.max_sub_layers))
+            !decode_hrd(rb, 1, sps->max_sub_layers))
             return false;
     }
     if (rb->u1()) { /* bitstream_restriction */
@@ -769,6 +771,7 @@ bool HevcParamSets::put_vps(BitReader* rb) {
 
 bool HevcParamSets::put_sps(BitReader* rb) {
     err_ = HevcPsError::None;
+    last_sps_valid_ = false; /* a failed parse reports no last SPS */
     HevcSps sps{};
     sps.vps_id = static_cast<int>(rb->u(4));
     if (!vps_valid(sps.vps_id)) {
@@ -928,7 +931,7 @@ bool HevcParamSets::put_sps(BitReader* rb) {
         static_cast<int>(rb->u1());
     if (rb->u1()) { /* vui_present */
         HevcWindow def_disp;
-        if (!parse_sps_vui(rb, sps, &def_disp)) {
+        if (!parse_sps_vui(rb, &sps, &def_disp)) {
             err_ = HevcPsError::Syntax;
             return false;
         }
@@ -1041,6 +1044,8 @@ bool HevcParamSets::put_sps(BitReader* rb) {
     }
     /* FFmpeg dedup: an identical re-sent SPS keeps the original (and
      * its dependent PPSes). */
+    last_sps_id_ = sps_id;
+    last_sps_valid_ = true;
     if (sps_valid_[sps_id] && sps_[sps_id].same_as(sps)) return true;
     remove_sps_dependent_pps(sps_id);
     sps_[sps_id] = sps;

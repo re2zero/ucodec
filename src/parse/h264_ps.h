@@ -44,6 +44,16 @@ struct H264Sps {
     /* the one VUI bit the host layer needs: the output reorder window */
     int bitstream_restriction_flag = 0;
     int num_reorder_frames = 0;
+    /* VUI colour description (P1-6), raw H.273 code points. Defaults are
+     * the "unspecified / limited range" values a stream without the VUI
+     * video_signal_type block implies. */
+    int video_signal_type_present = 0;
+    int video_format = 5; /* unspecified */
+    int video_full_range_flag = 0;
+    int colour_description_present = 0;
+    int colour_primaries = 2;
+    int transfer_characteristics = 2;
+    int matrix_coefficients = 2;
     /* SPS-owned scaling lists (PPS inherits; flat 16 when absent - the
      * FFmpeg memset-16 shape, unity to the driver). */
     uint8_t scaling_matrix4[6][16];
@@ -94,9 +104,15 @@ public:
     const H264Pps* pps(int id) const {
         return id >= 0 && id < 256 && pps_valid_[id] ? &pps_[id] : nullptr;
     }
+    /* The SPS of the most recent successful put_sps (P1-6 colour
+     * tracker; nullptr when the last put_sps failed). */
+    const H264Sps* last_sps() const {
+        return last_sps_valid_ ? &sps_[last_sps_id_] : nullptr;
+    }
     void reset() {
         for (bool& v : sps_valid_) v = false;
         for (bool& v : pps_valid_) v = false;
+        last_sps_valid_ = false;
     }
 
 private:
@@ -104,6 +120,8 @@ private:
     H264Pps pps_[256];
     bool sps_valid_[32] = {};
     bool pps_valid_[256] = {};
+    int last_sps_id_ = 0;
+    bool last_sps_valid_ = false;
 };
 
 /* Profiles whose SPS carries chroma_format_idc, the separate-colour-plane

@@ -106,7 +106,8 @@ VABufferID make_misc_buffer(VADisplay dpy, VAContextID ctx,
 /* ---- SPS/PPS/slice-header writers (CAVLC) ---- */
 
 std::vector<uint8_t> write_sps(int width, int height, int fps,
-                               int64_t bitrate) {
+                               int64_t bitrate,
+                               const ucodec_color_info* color) {
     const int mb_w = (width + 15) / 16;
     const int mb_h = (height + 15) / 16;
     const int level = guess_level(width, height, fps, bitrate);
@@ -143,11 +144,23 @@ std::vector<uint8_t> write_sps(int width, int height, int fps,
     } else {
         w.u1(0);
     }
-    /* VUI: timing only (fixed frame rate). */
+    /* VUI: timing (fixed frame rate) + the requested colour description
+     * (P1-6). Without a description the historic timing-only shape is
+     * kept bit-exact. */
     w.u1(1); /* vui_parameters_present_flag */
     w.u1(0); /* aspect_ratio_info_present */
     w.u1(0); /* overscan_info_present */
-    w.u1(0); /* video_signal_type_present */
+    if (color) {
+        w.u1(1); /* video_signal_type_present */
+        w.u(5, 3); /* video_format = unspecified */
+        w.u1(color->range);
+        w.u1(1); /* colour_description_present */
+        w.u(color->primaries, 8);
+        w.u(color->transfer, 8);
+        w.u(color->matrix, 8);
+    } else {
+        w.u1(0); /* video_signal_type_present */
+    }
     w.u1(0); /* chroma_loc_info_present */
     w.u1(1); /* timing_info_present */
     w.u(1, 32); /* num_units_in_tick = 1 */
@@ -157,6 +170,35 @@ std::vector<uint8_t> write_sps(int width, int height, int fps,
     w.u1(0); /* vcl_hrd_parameters_present */
     w.u1(0); /* pic_struct_present */
     w.u1(0); /* bitstream_restriction_present */
+    w.rbsp_trailing();
+    return rbsp_to_ebsp(w.bits());
+}
+
+/* HDR10 static metadata SEI (P1-6): mastering display colour volume
+ * (payload 137) and content light level (payload 144), the two messages
+ * H.264 streams carry for HDR10. Values are the raw SEI units. */
+std::vector<uint8_t> write_sei(const ucodec_color_info& c) {
+    BitWriter w;
+    /* NAL unit header: forbidden(1)=0, nal_ref_idc(2)=0, type(5)=6 (SEI) */
+    w.u1(0); w.u(0, 2); w.u(6, 5);
+    if (c.mastering_display_present) {
+        w.u(137, 8); /* payloadType */
+        w.u(24, 8);  /* payloadSize */
+        for (int i = 0; i < 3; ++i) {
+            w.u(static_cast<uint32_t>(c.display_primaries_x[i]), 16);
+            w.u(static_cast<uint32_t>(c.display_primaries_y[i]), 16);
+        }
+        w.u(static_cast<uint32_t>(c.white_point_x), 16);
+        w.u(static_cast<uint32_t>(c.white_point_y), 16);
+        w.u(static_cast<uint32_t>(c.max_luminance), 32);
+        w.u(static_cast<uint32_t>(c.min_luminance), 32);
+    }
+    if (c.content_light_level_present) {
+        w.u(144, 8); /* payloadType */
+        w.u(4, 8);   /* payloadSize */
+        w.u(static_cast<uint32_t>(c.max_content_light_level), 16);
+        w.u(static_cast<uint32_t>(c.max_pic_average_light_level), 16);
+    }
     w.rbsp_trailing();
     return rbsp_to_ebsp(w.bits());
 }
@@ -275,14 +317,24 @@ public:
         }
 
         profile_ = VAProfileH264High;
-        /* RC attr: ABR base; the per-frame misc RC carries the numbers. */
+        /* P1-6: HDR10 SEI rides a raw packed header. The packed-header
+         * mask is fixed at vaCreateConfig time, while set_color_info()
+         * arrives after create; declare RAW_DATA whenever the driver
+         * supports it so a later HDR call can submit the SEI. Drivers
+         * without it keep the historic mask and refuse HDR at set time
+         * (no half-written description). */
+        const bool want_hdr_sei =
+            cfg_.has_color &&
+            (cfg_.color.mastering_display_present ||
+             cfg_.color.content_light_level_present);
+        uint32_t wanted_packed =
+            VA_ENC_PACKED_HEADER_SEQUENCE |
+            VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE;
         VAConfigAttrib attrs[3]{};
         attrs[0].type = VAConfigAttribRateControl;
         attrs[0].value = VA_RC_VBR | VA_RC_CBR;
         attrs[1].type = VAConfigAttribEncPackedHeaders;
-        attrs[1].value = VA_ENC_PACKED_HEADER_SEQUENCE |
-                         VA_ENC_PACKED_HEADER_PICTURE |
-                         VA_ENC_PACKED_HEADER_SLICE;
+        attrs[1].value = wanted_packed | VA_ENC_PACKED_HEADER_RAW_DATA;
         attrs[2].type = VAConfigAttribEncMaxRefFrames;
         attrs[2].value = 1; /* L0=1, L1=0 (bf=0) */
         if (vaGetConfigAttributes(dpy_, profile_, VAEntrypointEncSlice,
@@ -290,6 +342,16 @@ public:
             return fail(reason, UCODEC_ERR_HW_FAILED,
                         "vaGetConfigAttributes failed");
         }
+        raw_packed_supported_ =
+            (attrs[1].value & VA_ENC_PACKED_HEADER_RAW_DATA) != 0;
+        if (raw_packed_supported_) wanted_packed |= VA_ENC_PACKED_HEADER_RAW_DATA;
+        if (want_hdr_sei && !raw_packed_supported_) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "driver has no raw packed header for HDR10 SEI");
+        }
+        /* The query refilled the mask with the SUPPORTED headers; pass
+         * the set this session will actually submit. */
+        attrs[1].value = wanted_packed;
         /* The query refills value with the SUPPORTED rc-mode mask;
          * pick one mode for the config (a combined mask is not a
          * valid config value - iHD rejects it). */
@@ -514,6 +576,23 @@ public:
         if (bps == bitrate_) return UCODEC_OK;
         bitrate_ = bps;
         coded_size_ = coded_size_for(bitrate_);
+        return UCODEC_OK;
+    }
+
+    /* P1-6: the packed SPS and the HDR10 SEI are generated at every IDR
+     * from cfg_, so the first (IDR) picture carries the description; no
+     * open driver state depends on it. A later description change would
+     * only appear at the next IDR, which is why the public contract is
+     * "before the first frame". */
+    ucodec_status set_color_info(const ucodec_color_info& info) override {
+        if ((info.mastering_display_present ||
+             info.content_light_level_present) &&
+            !raw_packed_supported_) {
+            err_ = "driver has no raw packed header for HDR10 SEI";
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        cfg_.has_color = true;
+        cfg_.color = info;
         return UCODEC_OK;
     }
 
@@ -775,8 +854,9 @@ private:
                 v.insert(v.end(), nal.begin(), nal.end());
                 return v;
             };
-            auto sps = with_sc(write_sps(cfg_.width, cfg_.height, cfg_.fps,
-                                         bitrate_));
+            auto sps = with_sc(write_sps(
+                cfg_.width, cfg_.height, cfg_.fps, bitrate_,
+                cfg_.has_color ? &cfg_.color : nullptr));
             auto pps = with_sc(write_pps());
             {
                 std::string s;
@@ -817,6 +897,28 @@ private:
             bufs.push_back(sps_data);
             bufs.push_back(pps_param);
             bufs.push_back(pps_data);
+            /* P1-6: HDR10 static metadata travels as prefix SEI after the
+             * parameter sets. Raw packed headers keep the NAL verbatim
+             * (the driver inserts it before the slice). */
+            if (cfg_.has_color &&
+                (cfg_.color.mastering_display_present ||
+                 cfg_.color.content_light_level_present)) {
+                auto sei = with_sc(write_sei(cfg_.color));
+                VABufferID sei_param = VA_INVALID_ID;
+                VABufferID sei_data = VA_INVALID_ID;
+                VAEncPackedHeaderParameterBuffer params{};
+                params.type = VAEncPackedHeaderRawData;
+                params.bit_length = static_cast<uint32_t>(sei.size() * 8);
+                params.has_emulation_bytes = 1;
+                vaCreateBuffer(dpy_, context_,
+                               VAEncPackedHeaderParameterBufferType,
+                               sizeof(params), 1, &params, &sei_param);
+                vaCreateBuffer(dpy_, context_,
+                               VAEncPackedHeaderDataBufferType, sei.size(), 1,
+                               sei.data(), &sei_data);
+                bufs.push_back(sei_param);
+                bufs.push_back(sei_data);
+            }
         }
 
         {
@@ -952,6 +1054,7 @@ private:
     int fd_ = -1;
     VADisplay dpy_ = nullptr;
     VAProfile profile_ = VAProfileH264High;
+    bool raw_packed_supported_ = false; /* HDR10 SEI gate (P1-6) */
     VAConfigID config_ = VA_INVALID_ID;
     VAContextID context_ = VA_INVALID_ID;
     VASurfaceID pools_[2][kPoolSize] = {};

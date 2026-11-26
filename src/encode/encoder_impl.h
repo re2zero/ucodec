@@ -28,6 +28,13 @@ struct EncConfig {
      * create chain keeps the status of the software slot so the caller
      * sees "nothing can serve this shape" instead of a path failure. */
     int bit_depth = 8;
+    /* Colour description (P1-6). The create API has no colour field
+     * (ABI), so ucodec_encoder_set_color_info() fills this through the
+     * engine's set_color_info() before the first picture. A P1-3
+     * software rebuild carries it into the fresh session so the resumed
+     * stream keeps the same VUI/sequence-header description. */
+    bool has_color = false;
+    ucodec_color_info color{};
 };
 
 class IEncoderImpl {
@@ -65,6 +72,21 @@ public:
      * answer - never a silent no-op. */
     virtual ucodec_status set_bitrate(int64_t bps) {
         (void)bps;
+        return UCODEC_ERR_UNSUPPORTED;
+    }
+    /* Attach the colour description to the not-yet-started session
+     * (P1-6). The public layer guarantees no picture was submitted, so
+     * engines may reopen their library session here; a queued keyframe
+     * request / bitrate target must survive the reopen. UNSUPPORTED
+     * means the engine cannot carry the requested description in-band
+     * (nothing is changed). A library failure while reopening is
+     * reported as-is and leaves that session closed: the next encode
+     * reports the failure and the public P1-3 machine decides whether
+     * to rebuild on the software slot (with the previously accepted
+     * description). The default is the honest "no knob on this engine"
+     * answer. */
+    virtual ucodec_status set_color_info(const ucodec_color_info& info) {
+        (void)info;
         return UCODEC_ERR_UNSUPPORTED;
     }
     /* Does this implementation accept UCODEC_FMT_* as RAM input? */

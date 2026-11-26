@@ -95,6 +95,24 @@ public:
             return fail(reason, UCODEC_ERR_HW_FAILED, init_reason_);
         }
 
+        /* P1-6: the linked SDK (ffnvcodec 12.1) has no HDR10 mastering/
+         * CLL fields in the VUI structs, so a description asking for
+         * those groups is refused as a whole (SDR triples ride VUI). */
+        if (cfg_.has_color && (cfg_.color.mastering_display_present ||
+                               cfg_.color.content_light_level_present)) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "linked NVENC SDK has no HDR10 mastering/CLL fields");
+        }
+        return open_encoder(reason);
+    }
+
+    /* Opens the driver session and its buffer pool with the current
+     * config: the init path, and the P1-6 colour-info reopen before the
+     * first picture. */
+    ucodec_status open_encoder(std::string* reason) {
+        const GUID* guid = encode_guid_for(cfg_.codec);
+        NVENCSTATUS st = NV_ENC_SUCCESS;
+        nv::CtxGuard guard(*api_, ctx_);
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS sp{};
         sp.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         sp.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
@@ -185,16 +203,46 @@ public:
     }
 
     ~NvencDirect() override {
-        if (api_ && encoder_) {
-            nv::CtxGuard guard(*api_, ctx_);
-            for (const Slot& s : ring_) {
-                if (s.bitstream)
-                    funcs_.nvEncDestroyBitstreamBuffer(encoder_, s.bitstream);
-                if (s.input) funcs_.nvEncDestroyInputBuffer(encoder_, s.input);
-            }
-            funcs_.nvEncDestroyEncoder(encoder_);
-        }
+        close_encoder();
         if (api_ && ctx_) api_->cu->cuCtxDestroy(ctx_);
+    }
+
+    void close_encoder() {
+        if (!api_ || !encoder_) return;
+        nv::CtxGuard guard(*api_, ctx_);
+        for (const Slot& s : ring_) {
+            if (s.bitstream)
+                funcs_.nvEncDestroyBitstreamBuffer(encoder_, s.bitstream);
+            if (s.input) funcs_.nvEncDestroyInputBuffer(encoder_, s.input);
+        }
+        funcs_.nvEncDestroyEncoder(encoder_);
+        encoder_ = nullptr;
+        ring_.clear();
+        pending_.clear();
+        ready_.clear();
+        submit_pts_.clear();
+    }
+
+    /* P1-6: the VUI is baked into the SPS at session init; rebuild the
+     * driver session with the new description. The public layer refuses
+     * the call after the first picture, so nothing is buffered or
+     * delivered yet; queued keyframe requests survive in this object. */
+    ucodec_status set_color_info(const ucodec_color_info& info) override {
+        if (info.mastering_display_present ||
+            info.content_light_level_present) {
+            err_ = "linked NVENC SDK has no HDR10 mastering/CLL fields";
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        close_encoder();
+        cfg_.has_color = true;
+        cfg_.color = info;
+        std::string reason;
+        const ucodec_status st = open_encoder(&reason);
+        if (st != UCODEC_OK) {
+            err_ = reason;
+            return st;
+        }
+        return UCODEC_OK;
     }
 
     bool accepts_format(int fmt) const override {
@@ -377,6 +425,21 @@ private:
      *     sees it), bf=0, delay 0, GOP = fps*2.
      *   recording: preset p4 (the wrapper's default when we set no
      *     preset), GOP = fps*10, B-frames per the codec row. */
+    /* P1-6: the H.264 and HEVC VUI carry the same video-signal-type
+     * block; the NVENC enums use the H.273 code points verbatim. */
+    static void apply_vui(NV_ENC_CONFIG_HEVC_VUI_PARAMETERS& vui,
+                          const ucodec_color_info& c) {
+        vui.videoSignalTypePresentFlag = 1;
+        vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+        vui.videoFullRangeFlag = static_cast<uint32_t>(c.range);
+        vui.colourDescriptionPresentFlag = 1;
+        vui.colourPrimaries =
+            static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(c.primaries);
+        vui.transferCharacteristics =
+            static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(c.transfer);
+        vui.colourMatrix = static_cast<NV_ENC_VUI_MATRIX_COEFFS>(c.matrix);
+    }
+
     ucodec_status build_config(const GUID* guid) {
         NV_ENC_CONFIG& cfg = enc_cfg_;
         cfg = {};
@@ -485,6 +548,9 @@ private:
             if (cfg.rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
                 h.outputBufferingPeriodSEI = 1;
             h.outputPictureTimingSEI = 1;
+            /* P1-6: SDR colour description in the VUI. */
+            if (cfg_.has_color)
+                apply_vui(h.h264VUIParameters, cfg_.color);
         } else if (cfg_.codec == "hevc") {
             NV_ENC_CONFIG_HEVC& e = cfg.encodeCodecConfig.hevcConfig;
             cfg.profileGUID = cfg_.bit_depth == 10
@@ -496,16 +562,30 @@ private:
             if (cfg.rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
                 e.outputBufferingPeriodSEI = 1;
             e.outputPictureTimingSEI = 1;
+            if (cfg_.has_color)
+                apply_vui(e.hevcVUIParameters, cfg_.color);
         } else if (cfg_.codec == "av1") {
             /* AV1's Main profile carries 8- and 10-bit: the depth is
              * signalled by the bit-depth fields, not the profile GUID.
              * Input and coded depth move together (this engine never
              * asks for an 8->10 upconvert). */
             cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+            NV_ENC_CONFIG_AV1& a = cfg.encodeCodecConfig.av1Config;
             if (cfg_.bit_depth == 10) {
-                NV_ENC_CONFIG_AV1& a = cfg.encodeCodecConfig.av1Config;
                 a.inputPixelBitDepthMinus8 = 2;
                 a.pixelBitDepthMinus8 = 2;
+            }
+            if (cfg_.has_color) {
+                /* AV1 always signals colour; the sequence header takes
+                 * the raw H.273 triple and range. */
+                a.colorPrimaries = static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(
+                    cfg_.color.primaries);
+                a.transferCharacteristics =
+                    static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(
+                        cfg_.color.transfer);
+                a.matrixCoefficients =
+                    static_cast<NV_ENC_VUI_MATRIX_COEFFS>(cfg_.color.matrix);
+                a.colorRange = static_cast<uint32_t>(cfg_.color.range);
             }
         }
 

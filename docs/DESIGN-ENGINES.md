@@ -246,6 +246,51 @@ LL 仍 `dts==pts`。
 软件引擎输出不承诺与任何外部实现逐位一致；交叉验证以“逐像素/帧数/PTS”
 为门禁，不比较码流字节。
 
+### 5.4 色彩元数据（P1-6）
+
+公共描述 `ucodec_color_info` 按各 codec 的 in-band 语法落到引擎；库只做
+传递，不做色彩空间转换。写入点与能力：
+
+| 引擎 | SDR 三要素 + range | HDR10（MDCV/CLL） | 写法 |
+|---|---|---|---|
+| x264 | ✔ | ✘ `UNSUPPORTED` | SPS VUI `video_signal_type` / `colour_description`（build 160 无 MDCV/CLL 参数） |
+| x265 | ✔ | ✔ | SPS VUI + SEI 137/144；MDCV 字符串 `G(..)B(..)R(..)WP(..)L(..)`、`maxCLL`/`maxFALL` |
+| vpx-vp9 | 严格枚举表 | ✘ `UNSUPPORTED` | 未压缩头 `color_space` + `color_range`；三元组不在表内即拒绝 |
+| SVT-AV1 | ✔ | ✔ | sequence header `color_config` + HDR_CLL / HDR_MDCV metadata OBU |
+| VAAPI h264 | ✔ | ✔ | 自写 SPS VUI + `VAEncPackedHeaderRawData` 的 SEI 137/144（随 IDR） |
+| VAAPI hevc | ✔ | ✔ | 同上（NAL 39） |
+| NVENC h264/hevc/av1 | ✔ | ✘ `UNSUPPORTED` | H.264/HEVC VUI 字段、AV1 `colorConfig`；SDK 12.1 无 mastering/CLL 字段 |
+
+细节：
+
+- **VP9 枚举**：`color_space` 是 3-bit 组合枚举，不是 H.273 三元组。编码
+  映射：`(2,2,2)→0 CS_UNKNOWN`、`(1,1,1)→2 BT709`、`(5,6,5)→1 BT601`、
+  `(6,6,6)→3 SMPTE170`、`(7,7,7)→4 SMPTE240`、`(9,14,9)→5 BT2020`；其他
+  三元组 → `UNSUPPORTED`。解码反向映射另含 `7 CS_SRGB → (1,13,0)`：
+  matrix 0 是 identity（GBR），getter 可返回，setter 不接受（4:2:0 面）。
+  VP9 in-band 没有 PQ/HLG 区分，HDR 语义在容器 Colour 元素里。
+- **AV1 定点**：`color_config` 的 H.273 三值 + `color_range` 直写；
+  HDR_MDCV 的色度 0.16 定点、max 24.8、min 18.14，HDR_CLL 16-bit。库在
+  SEI 单位与 AV1 定点间四舍五入，并把 API 的 G,B,R 顺序重排为 OBU 的
+  R,G,B。sRGB identity 组合（BT.709/sRGB/identity）的 `color_range` 与
+  4:4:4 子采样是**隐含**的，解码侧不读这两组位（读位会吞掉后续语法）。
+  SVT 的 `mastering_display` 结构是**大端字节镜像**（反汇编为
+  `rol $0x8` 存储），CLL 字段却是主机序（SVT 直接 memcpy）——两者写法
+  不同；FFmpeg 6.1 `ffprobe` 逐值交叉验证（red 34000/50000、
+  max_luminance 10000000/10000、CLL 1000/400）。
+- **VAAPI**：SEI 走 `VAEncPackedHeaderRawData`，创建期用
+  `VA_ENC_PACKED_HEADER_RAW_DATA` 能力位门控（不支持则 HDR 描述
+  `UNSUPPORTED`）。SEI 与 SPS 一起只在 IDR 提交：首帧即 IDR（流头可见），
+  周期 IDR 重复。Intel iHD 24.2.2 实测 H.264/HEVC 的 ffprobe side data
+  与写入值逐项一致。
+- **NVENC**：SDK 12.1 的 H.264/HEVC VUI 与 AV1 `colorConfig` 只有三要素、
+  range 与 `videoFormat`，没有 mastering/CLL 字段；HDR 请求在初始化前
+  拒绝，不产出“有 PQ VUI、无 MDCV”的半 HDR 流。
+- **SDR 边界**：`matrix=0`（identity/GBR）不在 setter 契约内；
+  `primaries/transfer/matrix=2` 是显式 unspecified。未调用 setter 时引擎
+  不写任何色彩字段；VA 只是在驱动支持时把 RAW_DATA 加进配置掩码，未提交
+  就不产生输出字节。
+
 ## 6. 能力矩阵（probe 位含义）
 
 `ucodec_probe_result.codec_caps[]` 恒枚举全部 codec 行：

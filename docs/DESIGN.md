@@ -56,7 +56,8 @@ src/hw/va/                     直调 VAAPI 编解码（h264/hevc 编码；
                                h264/hevc/vp9 解码）
 src/hw/nv/                     直调 NVENC/NVDEC（驱动 SDK dlopen）
 src/sw/                        直调上游软件引擎
-src/parse/                     NAL/参数集/DPB/MP4->Annex-B 等码流服务
+src/parse/                     NAL/参数集/DPB/MP4->Annex-B 等码流服务；
+                               公共层色彩描述解析（color_info.cpp）
 src/dmabuf/                    EGLImage 导入辅助（独立 .so）
 ```
 
@@ -91,6 +92,10 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
    调用方负责共享资源同步。
 9. **版本**：公共头版本宏与 CMake `project(VERSION)` 在 configure 期强校验；
    版本号变更由发布决策拍板，修复提交不自动 bump。
+10. **色彩元数据引擎无关**：编码描述在首帧前绑定到会话（引擎参数集/头
+    一旦写出不可回改），解码查询由公共层直接解析基本流（不依赖当前引擎），
+    因此 P1-3/P1-4 的路径变化不改变 `get_color_info` 的答案。引擎承载
+    不了的描述返回 `UNSUPPORTED`，不部分写入（见 DESIGN-ENGINES §5.4）。
 
 ## 5. 会话状态机
 
@@ -175,7 +180,10 @@ codec 行的软件引擎槽**重建一次**（P1-3）：
 - 编码器运行期回退只重建到软件腿（不试链上下一个硬件引擎），失败会话
   缓冲的帧丢失并产生流不连续；动态码率由 `ucodec_encoder_set_bitrate`
   提供（见 API.md「动态码率（P1-2）」），无 framerate/RC-mode 重配。
-- 无 HDR/色彩元数据公共面。
+- 色彩元数据（P1-6）由 `ucodec_encoder_set_color_info` /
+  `ucodec_decoder_get_color_info` 提供（见 API.md）。HDR10 静态元数据
+  编码只有 x265 / SVT-AV1 / VAAPI h264/hevc 支持；x264、libvpx、NVENC
+  （SDK 12.1）返回 `UNSUPPORTED`。VP9 in-band 只有 `color_space` 枚举。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 的 H.264/HEVC/VP9 解析为 FFmpeg n6.1 语义移植，provenance/许可
   审计未完成。

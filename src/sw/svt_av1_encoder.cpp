@@ -25,8 +25,10 @@
 #include "../common/uc_log.h"
 
 #include <svt-av1/EbSvtAv1Enc.h>
+#include <svt-av1/EbSvtAv1Metadata.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -36,6 +38,35 @@
 namespace ucodec {
 
 namespace {
+
+/* EbSvtAv1MasteringDisplayInfo carries the AV1 metadata OBU's
+ * big-endian byte image (the header documents the fields as BE and the
+ * encoder copies them verbatim). These produce the field value whose
+ * in-memory bytes are big-endian. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+uint16_t be16(uint16_t v) { return v; }
+uint32_t be32(uint32_t v) { return v; }
+#else
+uint16_t be16(uint16_t v) { return __builtin_bswap16(v); }
+uint32_t be32(uint32_t v) { return __builtin_bswap32(v); }
+#endif
+
+/* The public struct uses the H.264/H.265 SEI units (chromaticity in
+ * 0.00002, luminance in 0.0001 cd/m^2); the AV1 HDR_MDCV OBU uses 0.16
+ * fixed point for the chromaticities and 24.8 / 18.14 fixed point for
+ * max/min luminance (AV1 5.8.3). Round to nearest so a public
+ * description round-trips through the AV1 metadata. */
+uint16_t sei_chroma_to_av1(int v) {
+    const long long n =
+        (static_cast<long long>(v) * 65536 + 25000) / 50000;
+    return be16(static_cast<uint16_t>(n > 65535 ? 65535 : n));
+}
+uint32_t sei_luminance_to_av1(int v, int scale) {
+    const long long n =
+        (static_cast<long long>(v) * scale + 5000) / 10000;
+    return be32(static_cast<uint32_t>(
+        n > 0xffffffffLL ? 0xffffffffLL : (n < 0 ? 0 : n)));
+}
 
 class SvtAv1Encoder final : public IEncoderImpl {
 public:
@@ -261,6 +292,24 @@ public:
         return UCODEC_OK;
     }
 
+    /* P1-6: the colour description is written at session open (sequence
+     * header + metadata OBUs), so reopen with it. No picture was
+     * submitted (public contract); the queued keyframe/bitrate requests
+     * live in this object and survive. */
+    ucodec_status set_color_info(const ucodec_color_info& info) override {
+        if (submitted_frames_)
+            return fail(nullptr, UCODEC_ERR_INVALID_ARG,
+                        "svt-av1 session already coded pictures");
+        cfg_.has_color = true;
+        cfg_.color = info;
+        close_session();
+        std::string reason;
+        if (open_session(&reason) != UCODEC_OK)
+            return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                        "svt-av1 color reopen failed: " + reason);
+        return UCODEC_OK;
+    }
+
 private:
     struct Pending {
         std::vector<uint8_t> buffer;
@@ -314,6 +363,54 @@ private:
                 static_cast<uint32_t>(std::max(0, std::atoi(t)));
         config.channel_id = 0;
         config.active_channel_count = 1;
+        /* P1-6: AV1 carries the raw H.273 triple in the sequence header
+         * and the HDR10 groups as HDR_CLL/HDR_MDCV metadata OBUs.
+         * EbSvtAv1MasteringDisplayInfo is documented as "values are
+         * stored in BE format" and the encoder copies those bytes into
+         * the metadata OBU verbatim (measured 2026-11-27: host-order
+         * fields produced byte-swapped OBU payloads), so the fields get
+         * the big-endian byte image of the raw SEI units. */
+        if (cfg_.has_color) {
+            config.color_description_present_flag = 1;
+            config.color_primaries =
+                static_cast<EbColorPrimaries>(cfg_.color.primaries);
+            config.transfer_characteristics =
+                static_cast<EbTransferCharacteristics>(cfg_.color.transfer);
+            config.matrix_coefficients =
+                static_cast<EbMatrixCoefficients>(cfg_.color.matrix);
+            config.color_range = cfg_.color.range ? EB_CR_FULL_RANGE
+                                                   : EB_CR_STUDIO_RANGE;
+            if (cfg_.color.mastering_display_present) {
+                EbSvtAv1MasteringDisplayInfo& m = config.mastering_display;
+                /* Struct order is R, G, B; the API/SEI order is G, B, R. */
+                m.g.x = sei_chroma_to_av1(cfg_.color.display_primaries_x[0]);
+                m.g.y = sei_chroma_to_av1(cfg_.color.display_primaries_y[0]);
+                m.b.x = sei_chroma_to_av1(cfg_.color.display_primaries_x[1]);
+                m.b.y = sei_chroma_to_av1(cfg_.color.display_primaries_y[1]);
+                m.r.x = sei_chroma_to_av1(cfg_.color.display_primaries_x[2]);
+                m.r.y = sei_chroma_to_av1(cfg_.color.display_primaries_y[2]);
+                m.white_point.x =
+                    sei_chroma_to_av1(cfg_.color.white_point_x);
+                m.white_point.y =
+                    sei_chroma_to_av1(cfg_.color.white_point_y);
+                /* 24.8 and 18.14 fixed point. */
+                m.max_luma = sei_luminance_to_av1(cfg_.color.max_luminance,
+                                                  256);
+                m.min_luma = sei_luminance_to_av1(cfg_.color.min_luminance,
+                                                  16384);
+            }
+            if (cfg_.color.content_light_level_present) {
+                /* Unlike the MDCV struct, the CLL fields are copied
+                 * without a swap (measured: host order landed in the OBU
+                 * little-endian); store the BE byte image so the OBU
+                 * carries the spec's big-endian values. */
+                config.content_light_level.max_cll = be16(
+                    static_cast<uint16_t>(cfg_.color.max_content_light_level));
+                config.content_light_level.max_fall = be16(
+                    static_cast<uint16_t>(
+                        cfg_.color.max_pic_average_light_level));
+            }
+        }
         if (svt_av1_enc_set_parameter(enc_, &config) != EB_ErrorNone) {
             /* LOW_DELAY_P is marked inactive in newer headers; the B
              * low-delay structure with flat hierarchy is the supported

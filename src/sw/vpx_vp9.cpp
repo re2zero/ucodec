@@ -136,6 +136,53 @@ public:
                             vpx_codec_error_detail(&encoder_));
         }
         vpx_codec_control(&encoder_, VP8E_SET_CPUUSED, cpu_used_);
+        /* P1-6: VP9's colour_config carries the 3-bit color_space enum
+         * (plus range), not the raw H.273 triple, so only the
+         * combinations that enum names are representable; anything else
+         * is refused as a whole. HDR10 static metadata has no in-band
+         * VP9 carriage either (it is a container property). */
+        if (cfg_.has_color) {
+            std::string why;
+            const int cs = color_space_for(cfg_.color, &why);
+            if (cs < 0) {
+                vpx_codec_destroy(&encoder_);
+                return fail(reason, UCODEC_ERR_UNSUPPORTED, why);
+            }
+            if (!apply_color_controls(cs, cfg_.color.range)) {
+                vpx_codec_destroy(&encoder_);
+                return fail(reason, UCODEC_ERR_SW_FAILED, err_);
+            }
+            color_space_ = cs;
+        }
+        return UCODEC_OK;
+    }
+
+    ucodec_status set_color_info(const ucodec_color_info& info) override {
+        std::string why;
+        const int cs = color_space_for(info, &why);
+        if (cs < 0) {
+            err_ = why;
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        cfg_.has_color = true;
+        cfg_.color = info;
+        color_space_ = cs;
+        /* The colour_config is written by libvpx from the session's
+         * colour settings, so the session is rebuilt; no picture exists
+         * yet (public contract), the queued requests live in this object. */
+        vpx_codec_destroy(&encoder_);
+        std::memset(&encoder_, 0, sizeof(encoder_));
+        if (vpx_codec_enc_init(&encoder_, vpx_codec_vp9_cx(), &enccfg_,
+                               cfg_.bit_depth == 10
+                                   ? VPX_CODEC_USE_HIGHBITDEPTH
+                                   : 0) != VPX_CODEC_OK) {
+            return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                        std::string("vpx_codec_enc_init(color reopen): ") +
+                            vpx_codec_error_detail(&encoder_));
+        }
+        vpx_codec_control(&encoder_, VP8E_SET_CPUUSED, cpu_used_);
+        if (!apply_color_controls(cs, info.range))
+            return fail(nullptr, UCODEC_ERR_SW_FAILED, err_);
         return UCODEC_OK;
     }
 
@@ -257,6 +304,47 @@ private:
         return bps / 1000 > 0 ? bps / 1000 : 1; /* libvpx field is kbit/s */
     }
 
+    /* H.273 triple -> VP9 color_space enum. Only the tuples the enum can
+     * reproduce round-trip exactly; the table matches the tracker's
+     * inverse mapping (src/parse/color_info.cpp). */
+    static int color_space_for(const ucodec_color_info& c, std::string* why) {
+        if (c.mastering_display_present || c.content_light_level_present) {
+            *why = "vp9 carries no in-band HDR10 mastering/CLL metadata";
+            return -1;
+        }
+        struct Entry {
+            int primaries, transfer, matrix, color_space;
+        };
+        static const Entry kMap[] = {
+            {2, 2, 2, 0},  /* CS_UNKNOWN: unspecified description */
+            {1, 1, 1, 2},  /* CS_BT_709 */
+            {5, 6, 5, 1},  /* CS_BT_601 (BT.470BG primaries/matrix) */
+            {6, 6, 6, 3},  /* CS_SMPTE_170 */
+            {7, 7, 7, 4},  /* CS_SMPTE_240 */
+            {9, 14, 9, 5}, /* CS_BT_2020, 10-bit NCL transfer */
+        };
+        for (const Entry& e : kMap)
+            if (e.primaries == c.primaries && e.transfer == c.transfer &&
+                e.matrix == c.matrix)
+                return e.color_space;
+        *why = "vp9 colour_config cannot represent this colour triple";
+        return -1;
+    }
+
+    bool apply_color_controls(int color_space, int range) {
+        if (vpx_codec_control(&encoder_, VP9E_SET_COLOR_SPACE, color_space) !=
+            VPX_CODEC_OK) {
+            err_ = "VP9E_SET_COLOR_SPACE failed";
+            return false;
+        }
+        if (vpx_codec_control(&encoder_, VP9E_SET_COLOR_RANGE, range) !=
+            VPX_CODEC_OK) {
+            err_ = "VP9E_SET_COLOR_RANGE failed";
+            return false;
+        }
+        return true;
+    }
+
     /* P010 (10 bits in the HIGH bits, UV interleaved) -> planar 16-bit
      * samples with the 10 significant bits in the LOW bits, the layout
      * libvpx's high-bit-depth encoder takes (same as
@@ -335,6 +423,7 @@ private:
     vpx_codec_enc_cfg_t enccfg_{};
     unsigned long deadline_ = 0; /* VPX_DL_* */
     int cpu_used_ = 4;
+    int color_space_ = 0;            /* P1-6 VP9 color_space enum */
     int64_t bitrate_ = 0;            /* target the live config carries */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
     std::vector<uint8_t> p010_;      /* P010 -> planar 16-bit staging */

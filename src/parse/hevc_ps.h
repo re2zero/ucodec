@@ -186,6 +186,15 @@ struct HevcSps {
     int ctb_height = 0;
     int ctb_size = 0; /* count */
     int qp_bd_offset = 0;
+    /* VUI colour description (P1-6), raw H.273 code points. Defaults are
+     * the values an absent video_signal_type block implies. */
+    int video_signal_type_present = 0;
+    int video_format = 5; /* unspecified */
+    int video_full_range_flag = 0;
+    int colour_description_present = 0;
+    int colour_primaries = 2;
+    int transfer_characteristics = 2;
+    int matrix_coefficients = 2;
 
     int display_width() const {
         return width - static_cast<int>(output_window.left) -
@@ -322,10 +331,16 @@ public:
                    ? &pps_[id]
                    : nullptr;
     }
+    /* The SPS of the most recent successful put_sps (P1-6 colour
+     * tracker; nullptr when the last put_sps failed). */
+    const HevcSps* last_sps() const {
+        return last_sps_valid_ ? &sps_[last_sps_id_] : nullptr;
+    }
     void reset() {
         for (bool& v : vps_valid_) v = false;
         for (bool& v : sps_valid_) v = false;
         for (bool& v : pps_valid_) v = false;
+        last_sps_valid_ = false;
         err_ = HevcPsError::None;
     }
     HevcPsError error_kind() const { return err_; }
@@ -344,6 +359,8 @@ private:
     bool vps_valid_[kHevcMaxSpsCount] = {};
     bool sps_valid_[kHevcMaxSpsCount] = {};
     bool pps_valid_[kHevcMaxPpsCount] = {};
+    int last_sps_id_ = 0;
+    bool last_sps_valid_ = false;
     HevcPsError err_ = HevcPsError::None;
 };
 

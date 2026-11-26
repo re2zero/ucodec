@@ -2395,3 +2395,177 @@ TEST(VaDirectCrossvalHevc, Main10DmabufInputRoundtrip) {
             << "V pts " << k;
     }
 }
+
+/* ---- P1-6: colour description through the direct VAAPI encoders ---- */
+
+namespace {
+
+struct VaColorRun {
+    ucodec_path path = UCODEC_PATH_SW;
+    std::string reason;
+    ucodec_status set_status = UCODEC_ERR_INTERNAL;
+    std::vector<Packet> packets;
+};
+
+VaColorRun va_encode_with_color(const char* codec,
+                                const ucodec_color_info& color) {
+    VaColorRun r;
+    ucodec_enc_config ec{};
+    ec.codec = codec;
+    ec.width = 320;
+    ec.height = 240;
+    ec.fps = 30;
+    ec.bitrate = 4000000;
+    ec.low_latency = 1;
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ucodec_encoder* enc = nullptr;
+    if (ucodec_encoder_create(&ec, &enc) != UCODEC_OK || !enc) return r;
+    r.path = ucodec_encoder_get_path(enc);
+    r.reason = ucodec_encoder_get_path_reason(enc);
+    if (r.path == UCODEC_PATH_VAAPI) {
+        r.set_status = ucodec_encoder_set_color_info(enc, &color);
+        if (r.set_status == UCODEC_OK) {
+            PacketSink sink;
+            YuvFrame src;
+            src.alloc(ec.width, ec.height);
+            for (int i = 0; i < 8; ++i) {
+                src.fill(i);
+                src.frame.pts = i;
+                if (ucodec_encoder_encode_ram(enc, &src.frame, PacketSink::cb,
+                                              &sink) != UCODEC_OK)
+                    break;
+            }
+            ucodec_encoder_flush(enc, PacketSink::cb, &sink);
+            r.packets = std::move(sink.packets);
+        }
+    }
+    ucodec_encoder_destroy(enc);
+    return r;
+}
+
+/* Decode the VA-encoded stream on the software engine and read the
+ * description back: the public tracker parses the packed SPS VUI and the
+ * HDR10 SEI the VA encoder wrote. */
+ucodec_status va_decode_color(const char* codec,
+                              const std::vector<Packet>& packets,
+                              ucodec_color_info* out) {
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    ucodec_decoder* dec = nullptr;
+    if (ucodec_decoder_create(&dc, &dec) != UCODEC_OK || !dec)
+        return UCODEC_ERR_INTERNAL;
+    FrameSink sink;
+    ucodec_decoder_set_ram_cb(dec, FrameSink::cb, &sink);
+    ucodec_status st = UCODEC_OK;
+    for (const Packet& p : packets) {
+        st = ucodec_decoder_decode(dec, p.bytes.data(),
+                                   static_cast<int>(p.bytes.size()), p.pts);
+        if (st != UCODEC_OK) break;
+    }
+    if (st == UCODEC_OK) st = ucodec_decoder_flush(dec);
+    if (st == UCODEC_OK) st = ucodec_decoder_get_color_info(dec, out);
+    ucodec_decoder_destroy(dec);
+    return st;
+}
+
+ucodec_color_info va_sdr_color() {
+    ucodec_color_info c{};
+    c.primaries = 1; /* BT.709 */
+    c.transfer = 1;
+    c.matrix = 1;
+    c.range = 0;
+    return c;
+}
+
+ucodec_color_info va_hdr_color() {
+    ucodec_color_info c{};
+    c.primaries = 9;
+    c.transfer = 16;
+    c.matrix = 9;
+    c.range = 0;
+    c.mastering_display_present = 1;
+    c.display_primaries_x[0] = 13250;
+    c.display_primaries_y[0] = 34500;
+    c.display_primaries_x[1] = 7500;
+    c.display_primaries_y[1] = 3000;
+    c.display_primaries_x[2] = 34000;
+    c.display_primaries_y[2] = 16000;
+    c.white_point_x = 15635;
+    c.white_point_y = 16450;
+    c.max_luminance = 10000000;
+    c.min_luminance = 50;
+    c.content_light_level_present = 1;
+    c.max_content_light_level = 1000;
+    c.max_pic_average_light_level = 400;
+    return c;
+}
+
+void expect_va_color_equal(const ucodec_color_info& want,
+                           const ucodec_color_info& got) {
+    EXPECT_EQ(want.primaries, got.primaries);
+    EXPECT_EQ(want.transfer, got.transfer);
+    EXPECT_EQ(want.matrix, got.matrix);
+    EXPECT_EQ(want.range, got.range);
+    EXPECT_EQ(want.mastering_display_present, got.mastering_display_present);
+    EXPECT_EQ(want.content_light_level_present,
+              got.content_light_level_present);
+    if (want.mastering_display_present) {
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_EQ(want.display_primaries_x[i], got.display_primaries_x[i]);
+            EXPECT_EQ(want.display_primaries_y[i], got.display_primaries_y[i]);
+        }
+        EXPECT_EQ(want.white_point_x, got.white_point_x);
+        EXPECT_EQ(want.white_point_y, got.white_point_y);
+        EXPECT_EQ(want.max_luminance, got.max_luminance);
+        EXPECT_EQ(want.min_luminance, got.min_luminance);
+    }
+    if (want.content_light_level_present) {
+        EXPECT_EQ(want.max_content_light_level,
+                  got.max_content_light_level);
+        EXPECT_EQ(want.max_pic_average_light_level,
+                  got.max_pic_average_light_level);
+    }
+}
+
+void va_color_roundtrip(const char* codec, const ucodec_color_info& color) {
+    const VaColorRun run = va_encode_with_color(codec, color);
+    ASSERT_EQ(UCODEC_PATH_VAAPI, run.path) << run.reason;
+    ASSERT_EQ(UCODEC_OK, run.set_status);
+    ASSERT_FALSE(run.packets.empty());
+    ucodec_color_info got{};
+    ASSERT_EQ(UCODEC_OK, va_decode_color(codec, run.packets, &got));
+    expect_va_color_equal(color, got);
+}
+
+} // namespace
+
+TEST(VaDirectColor, H264SdrRoundtrip) {
+    const VaColorRun probe = va_encode_with_color("h264", va_sdr_color());
+    if (probe.path != UCODEC_PATH_VAAPI)
+        UC_SKIP_NO_HW("va", "va encoder slot not taken: " + probe.reason);
+    va_color_roundtrip("h264", va_sdr_color());
+}
+
+TEST(VaDirectColor, H264Hdr10SeiRoundtrip) {
+    const VaColorRun probe = va_encode_with_color("h264", va_hdr_color());
+    if (probe.path != UCODEC_PATH_VAAPI)
+        UC_SKIP_NO_HW("va", "va encoder slot not taken: " + probe.reason);
+    va_color_roundtrip("h264", va_hdr_color());
+}
+
+TEST(VaDirectColor, HevcSdrRoundtrip) {
+    const VaColorRun probe = va_encode_with_color("hevc", va_sdr_color());
+    if (probe.path != UCODEC_PATH_VAAPI)
+        UC_SKIP_NO_HW("va", "va encoder slot not taken: " + probe.reason);
+    va_color_roundtrip("hevc", va_sdr_color());
+}
+
+TEST(VaDirectColor, HevcHdr10SeiRoundtrip) {
+    const VaColorRun probe = va_encode_with_color("hevc", va_hdr_color());
+    if (probe.path != UCODEC_PATH_VAAPI)
+        UC_SKIP_NO_HW("va", "va encoder slot not taken: " + probe.reason);
+    va_color_roundtrip("hevc", va_hdr_color());
+}

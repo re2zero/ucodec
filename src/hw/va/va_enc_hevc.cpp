@@ -160,7 +160,8 @@ std::vector<uint8_t> write_vps(int level_idc, int profile_idc) {
 
 std::vector<uint8_t> write_sps(int width, int height, int disp_w,
                                int disp_h, int fps, int level_idc,
-                               int profile_idc, int bit_depth) {
+                               int profile_idc, int bit_depth,
+                               const ucodec_color_info* color) {
     BitWriter w;
     nal_header(w, 33); /* SPS */
     w.u(0, 4);         /* sps_video_parameter_set_id */
@@ -205,11 +206,22 @@ std::vector<uint8_t> write_sps(int width, int height, int disp_w,
     w.u1(0);           /* long_term_ref_pics_present_flag */
     w.u1(0);           /* sps_temporal_mvp_enabled_flag */
     w.u1(1);           /* strong_intra_smoothing_enabled_flag */
-    /* VUI: timing only. */
+    /* VUI: timing + the requested colour description (P1-6). Without a
+     * description the historic timing-only shape is kept bit-exact. */
     w.u1(1);           /* vui_parameters_present_flag */
     w.u1(0);           /* aspect_ratio_info_present_flag */
     w.u1(0);           /* overscan_info_present_flag */
-    w.u1(0);           /* video_signal_type_present_flag */
+    if (color) {
+        w.u1(1);       /* video_signal_type_present_flag */
+        w.u(5, 3);     /* video_format = unspecified */
+        w.u1(color->range);
+        w.u1(1);       /* colour_description_present_flag */
+        w.u(color->primaries, 8);
+        w.u(color->transfer, 8);
+        w.u(color->matrix, 8);
+    } else {
+        w.u1(0);       /* video_signal_type_present_flag */
+    }
     w.u1(0);           /* chroma_loc_info_present_flag */
     w.u1(0);           /* neutral_chroma_indication_flag */
     w.u1(0);           /* field_seq_flag */
@@ -222,6 +234,34 @@ std::vector<uint8_t> write_sps(int width, int height, int disp_w,
     w.u1(0);           /* vui_hrd_parameters_present_flag */
     w.u1(0);           /* bitstream_restriction_flag */
     w.u1(0);           /* sps_extension_present_flag */
+    w.rbsp_trailing();
+    return rbsp_to_ebsp(w.bits());
+}
+
+/* HDR10 static metadata SEI (P1-6): prefix SEI carrying the mastering
+ * display colour volume (payload 137) and content light level (144).
+ * Values are the raw SEI units. */
+std::vector<uint8_t> write_sei(const ucodec_color_info& c) {
+    BitWriter w;
+    nal_header(w, 39); /* PREFIX_SEI */
+    if (c.mastering_display_present) {
+        w.u(137, 8); /* payloadType */
+        w.u(24, 8);  /* payloadSize */
+        for (int i = 0; i < 3; ++i) {
+            w.u(static_cast<uint32_t>(c.display_primaries_x[i]), 16);
+            w.u(static_cast<uint32_t>(c.display_primaries_y[i]), 16);
+        }
+        w.u(static_cast<uint32_t>(c.white_point_x), 16);
+        w.u(static_cast<uint32_t>(c.white_point_y), 16);
+        w.u(static_cast<uint32_t>(c.max_luminance), 32);
+        w.u(static_cast<uint32_t>(c.min_luminance), 32);
+    }
+    if (c.content_light_level_present) {
+        w.u(144, 8); /* payloadType */
+        w.u(4, 8);   /* payloadSize */
+        w.u(static_cast<uint32_t>(c.max_content_light_level), 16);
+        w.u(static_cast<uint32_t>(c.max_pic_average_light_level), 16);
+    }
     w.rbsp_trailing();
     return rbsp_to_ebsp(w.bits());
 }
@@ -358,12 +398,22 @@ public:
             }
         }
         const VAEntrypoint entry = VAEntrypointEncSlice;
+        /* P1-6: HDR10 SEI rides a raw packed header. The packed-header
+         * mask is fixed at vaCreateConfig time, while set_color_info()
+         * arrives after create; declare RAW_DATA whenever the driver
+         * supports it so a later HDR call can submit the SEI. Drivers
+         * without it keep the historic mask and refuse HDR at set time. */
+        const bool want_hdr_sei =
+            cfg_.has_color &&
+            (cfg_.color.mastering_display_present ||
+             cfg_.color.content_light_level_present);
+        uint32_t wanted_packed =
+            VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_SLICE;
         VAConfigAttrib attrs[3]{};
         attrs[0].type = VAConfigAttribRateControl;
         attrs[0].value = VA_RC_CBR | VA_RC_VBR;
         attrs[1].type = VAConfigAttribEncPackedHeaders;
-        attrs[1].value = VA_ENC_PACKED_HEADER_SEQUENCE |
-                         VA_ENC_PACKED_HEADER_SLICE;
+        attrs[1].value = wanted_packed | VA_ENC_PACKED_HEADER_RAW_DATA;
         attrs[2].type = VAConfigAttribEncMaxRefFrames;
         attrs[2].value = 1; /* L0=1, L1=0 */
         if (vaGetConfigAttributes(dpy_, profile_, entry,
@@ -371,6 +421,14 @@ public:
             return fail(reason, UCODEC_ERR_HW_FAILED,
                         "vaGetConfigAttributes failed");
         }
+        raw_packed_supported_ =
+            (attrs[1].value & VA_ENC_PACKED_HEADER_RAW_DATA) != 0;
+        if (raw_packed_supported_) wanted_packed |= VA_ENC_PACKED_HEADER_RAW_DATA;
+        if (want_hdr_sei && !raw_packed_supported_) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "driver has no raw packed header for HDR10 SEI");
+        }
+        attrs[1].value = wanted_packed;
         const uint32_t supported = attrs[0].value;
         if (supported == VA_ATTRIB_NOT_SUPPORTED) {
             rc_mode_ = VA_RC_VBR;
@@ -601,6 +659,20 @@ public:
         if (bps == bitrate_) return UCODEC_OK;
         bitrate_ = bps;
         coded_size_ = coded_size_for(bitrate_);
+        return UCODEC_OK;
+    }
+
+    /* P1-6: the packed SPS and HDR10 SEI are generated at every IDR from
+     * cfg_; no open driver state depends on the description. */
+    ucodec_status set_color_info(const ucodec_color_info& info) override {
+        if ((info.mastering_display_present ||
+             info.content_light_level_present) &&
+            !raw_packed_supported_) {
+            err_ = "driver has no raw packed header for HDR10 SEI";
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        cfg_.has_color = true;
+        cfg_.color = info;
         return UCODEC_OK;
     }
 
@@ -890,11 +962,20 @@ private:
             const std::vector<uint8_t> sps =
                 with_sc(write_sps(surface_w_, surface_h_, cfg_.width,
                                   cfg_.height, cfg_.fps, level_, profile_idc,
-                                  cfg_.bit_depth));
+                                  cfg_.bit_depth,
+                                  cfg_.has_color ? &cfg_.color : nullptr));
             const std::vector<uint8_t> pps = with_sc(write_pps());
             seq.insert(seq.end(), sps.begin(), sps.end());
             seq.insert(seq.end(), pps.begin(), pps.end());
             add_packed(VAEncPackedHeaderHEVC_VPS, seq);
+            /* P1-6: HDR10 static metadata as a raw packed prefix SEI
+             * (after the parameter sets, before the slice). */
+            if (cfg_.has_color &&
+                (cfg_.color.mastering_display_present ||
+                 cfg_.color.content_light_level_present)) {
+                add_packed(VAEncPackedHeaderRawData,
+                           with_sc(write_sei(cfg_.color)));
+            }
         }
         const std::vector<uint8_t> slice_hdr =
             with_sc(write_slice_header(idr, poc));
@@ -995,6 +1076,7 @@ private:
     int fd_ = -1;
     VADisplay dpy_ = nullptr;
     VAProfile profile_ = VAProfileHEVCMain;
+    bool raw_packed_supported_ = false; /* HDR10 SEI gate (P1-6) */
     VAConfigID config_ = VA_INVALID_ID;
     VAContextID context_ = VA_INVALID_ID;
     VASurfaceID pools_[2][kPoolSize] = {};

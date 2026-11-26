@@ -101,6 +101,7 @@ add_library(ucodec SHARED
     src/parse/hevc_slice.cpp
     src/parse/hevc_dpb.cpp
     src/parse/vp9_frame.cpp
+    src/parse/color_info.cpp
     src/encode/encoder.cpp
     src/decode/decoder.cpp
     src/hw/nv/nv_stubs.cpp

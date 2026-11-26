@@ -11,6 +11,7 @@
 #include "../common/probe.h"
 #include "../common/uc_log.h"
 #include "../engine/engine_registry.h"
+#include "../parse/color_info.h"
 #include "../parse/extradata.h"
 
 #include <cstdlib>
@@ -64,6 +65,10 @@ struct ucodec_decoder {
     bool prefix_full = false; /* cap hit: replay cannot be guaranteed */
     int engine_pos = -1;      /* active slot in the row's dec_engines */
     bool injected_first_unsupported_ = false;
+    /* P1-6 colour description tracker: parses the elementary packets the
+     * public layer relays, so get_color_info() answers from the stream
+     * itself on every engine (independent of P1-3/P1-4 path changes). */
+    std::unique_ptr<ucodec::parse::ColorInfoTracker> color_tracker;
 };
 
 namespace ucodec {
@@ -150,6 +155,8 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
     auto* dec = new (std::nothrow) ucodec_decoder();
     if (!dec) return UCODEC_ERR_INTERNAL;
     dec->cfg = cfg;
+    dec->color_tracker =
+        std::make_unique<ucodec::parse::ColorInfoTracker>(cfg.codec);
     dec->impl_cb.ram = &ucodec::decoder_ram_trampoline;
     dec->impl_cb.dmabuf = &ucodec::decoder_dmabuf_trampoline;
     dec->impl_cb.user = dec;
@@ -703,6 +710,11 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
         fed = converted.data();
         fed_size = static_cast<int>(converted.size());
     }
+    /* P1-6: parse the elementary form every impl sees. Header-only
+     * packets update the description; picture packets are a cheap NAL /
+     * OBU scan. The tracker never affects the decode outcome. */
+    if (!flush_only && dec->color_tracker)
+        dec->color_tracker->feed(fed, fed_size);
 
     bool hop_ran = false;
     ucodec_status st;
@@ -819,6 +831,16 @@ extern "C" ucodec_path ucodec_decoder_get_path(ucodec_decoder* dec) {
 extern "C" const char* ucodec_decoder_get_path_reason(ucodec_decoder* dec) {
     if (!ucodec::handle_registry_contains(dec)) return "invalid handle";
     return dec->path_reason.c_str();
+}
+
+extern "C" ucodec_status ucodec_decoder_get_color_info(
+    ucodec_decoder* dec, ucodec_color_info* out) {
+    if (!ucodec::handle_registry_contains(dec) || !out)
+        return UCODEC_ERR_INVALID_ARG;
+    if (!dec->color_tracker || !dec->color_tracker->has_info())
+        return UCODEC_ERR_UNSUPPORTED;
+    *out = dec->color_tracker->info();
+    return UCODEC_OK;
 }
 
 extern "C" void ucodec_decoder_destroy(ucodec_decoder* dec) {

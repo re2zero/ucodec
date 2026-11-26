@@ -158,6 +158,50 @@ typedef struct {
 } ucodec_dmabuf_frame;
 
 /* ------------------------------------------------------------------ */
+/* Colour description / HDR10 static metadata (P1-6)                   */
+/* ------------------------------------------------------------------ */
+
+/* One colour description, carried in the codec bitstream itself (VUI /
+ * VP9 colour_config / AV1 sequence header) plus the optional HDR10
+ * static metadata groups (mastering display colour volume and content
+ * light level SEI / metadata OBU). Field values are the raw bitstream
+ * code points and units so an encode -> parse round trip is exact:
+ *
+ *   primaries/transfer/matrix: H.273 code points, 1..255 (2 means
+ *     unspecified; the encoder writes the value verbatim)
+ *   range: 0 = limited/TV, 1 = full/PC
+ *   display_primaries_x/y[3]: G, B, R order, 0.00002 units (0..65535)
+ *   white_point_x/y: 0.00002 units
+ *   max_luminance/min_luminance: 0.0001 cd/m^2 units
+ *   max_content_light_level / max_pic_average_light_level: cd/m^2
+ *     (0..65535)
+ *
+ * mastering_display_present / content_light_level_present gate the HDR
+ * groups; both 0 is a plain SDR description. A zeroed struct with
+ * primaries/transfer/matrix at 2 is "unspecified SDR".
+ *
+ * The HDR groups use the H.264/H.265 SEI units on every codec; the AV1
+ * HDR_MDCV metadata OBU's 0.16 / 24.8 / 18.14 fixed-point fields are
+ * converted with rounding on the way in and out, so one description
+ * means the same thing on all engines. */
+typedef struct {
+    int primaries;
+    int transfer;
+    int matrix;
+    int range;
+    int mastering_display_present;
+    int display_primaries_x[3];
+    int display_primaries_y[3];
+    int white_point_x;
+    int white_point_y;
+    int max_luminance;
+    int min_luminance;
+    int content_light_level_present;
+    int max_content_light_level;
+    int max_pic_average_light_level;
+} ucodec_color_info;
+
+/* ------------------------------------------------------------------ */
 /* Encoder                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -295,6 +339,27 @@ ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
  * concurrently with encode/destroy. */
 ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc, int64_t bps);
 
+/* Attach a colour description to the session (P1-6, additive). Must be
+ * called before the first picture is submitted: the description is part
+ * of the session's sequence headers (H.264/HEVC VUI, VP9 colour_config,
+ * AV1 sequence header), and engines either reopen their encoder
+ * configuration or bake it into the next sequence header - both are only
+ * lossless while nothing has been coded. A call after a picture was
+ * accepted answers UCODEC_ERR_INVALID_ARG and changes nothing.
+ *
+ * Out-of-range values are INVALID_ARG (primaries/transfer/matrix outside
+ * 1..255, range outside 0..1, the mastering/CLL groups outside their
+ * 16-bit or non-negative ranges). UNSUPPORTED means the session's engine
+ * cannot carry the requested part of the description in-band - nothing
+ * is applied and the session keeps its previous description. Engines
+ * that carry every SDR triple but not HDR10 static metadata (x264,
+ * libvpx VP9, NVENC under the linked SDK) answer UNSUPPORTED for a call
+ * that asks for mastering_display/content_light_level; the caller can
+ * retry with the SDR-only description. On OK the description is carried
+ * into a P1-3 software rebuild whenever the software slot can carry it. */
+ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
+                                            const ucodec_color_info* info);
+
 ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);
 
 /* Why the session runs on its current path ("hw-ok" / "vaapi-trial-encode-
@@ -364,6 +429,24 @@ void ucodec_decoder_set_dmabuf_cb(
 
 ucodec_path ucodec_decoder_get_path(ucodec_decoder* dec);
 const char* ucodec_decoder_get_path_reason(ucodec_decoder* dec);
+
+/* Report the colour description of the decoded stream (P1-6, additive).
+ * The description is parsed from the elementary bitstream by the public
+ * layer, so the answer is engine-independent (it survives P1-3 rebuilds
+ * and P1-4 chain continuation) and reflects the most recent parameter
+ * sets / sequence header seen:
+ *   - h264/hevc: SPS VUI (video_signal_type + colour_description) and
+ *     the HDR10 mastering-display/CLL SEI messages;
+ *   - vp9: colour_config of the latest key/intra-only frame;
+ *   - av1: sequence header colour_config and HDR_CLL/HDR_MDCV metadata
+ *     OBUs.
+ * UCODEC_ERR_UNSUPPORTED until the first parameter set / sequence
+ * header has been fed (or for a codec whose header parser cannot see
+ * the description). OK fills *out; fields that the stream marks
+ * "unspecified" keep the H.273 value 2 and the HDR groups stay cleared.
+ * Fails INVALID_ARG for NULL/destroyed handles or a NULL out pointer. */
+ucodec_status ucodec_decoder_get_color_info(ucodec_decoder* dec,
+                                            ucodec_color_info* out);
 
 void ucodec_decoder_destroy(ucodec_decoder* dec);
 

@@ -9,6 +9,7 @@ add_executable(uc-test-probe test_probe.cpp)
 add_executable(uc-test-api test_api_boundary.cpp)
 add_executable(uc-test-encoder-ram test_encoder_ram.cpp)
 add_executable(uc-test-decoder-ram test_decoder_ram.cpp)
+add_executable(uc-test-color-info test_color_info.cpp)
 add_executable(uc-test-nvenc test_nvenc.cpp)
 # P1-5e reads the encoded HEVC SPS (profile/bit depth) with the host
 # parser, same as the va host tests.
@@ -75,7 +76,7 @@ target_compile_options(uc-test-va-vp9-host PRIVATE -Wno-unused-parameter)
 
 foreach(t uc-test-probe uc-test-api uc-test-encoder-ram uc-test-decoder-ram
          uc-test-nvenc uc-test-dmabuf uc-test-pkts uc-fallback-runner
-         uc-test-perf)
+         uc-test-perf uc-test-color-info)
     target_link_libraries(${t} PRIVATE ucodec GTest::gtest GTest::gtest_main)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_options(${t} PRIVATE -Wno-unused-parameter)
@@ -83,6 +84,10 @@ endforeach()
 
 # Packet-format tests read the src/ parse headers directly.
 target_include_directories(uc-test-pkts PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# color_info drives the public-layer AV1 tracker with a hand-built
+# sequence header (identity-matrix sRGB has no encoder in the fleet).
+target_include_directories(uc-test-color-info PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
 # api_boundary pins the internal IEncoderImpl::request_keyframe() default
 # (P1-1): no shipped engine leaves it un-overridden, so the "no knob =>
@@ -126,6 +131,7 @@ add_test(NAME probe COMMAND uc-test-probe)
 add_test(NAME api_boundary COMMAND uc-test-api)
 add_test(NAME encoder_ram COMMAND uc-test-encoder-ram)
 add_test(NAME decoder_ram COMMAND uc-test-decoder-ram)
+add_test(NAME color_info COMMAND uc-test-color-info)
 add_test(NAME nvenc_roundtrip COMMAND uc-test-nvenc)
 add_test(NAME dmabuf_output COMMAND uc-test-dmabuf)
 add_test(NAME packet_formats COMMAND uc-test-pkts)
@@ -142,7 +148,8 @@ add_test(NAME nvenc_crossval COMMAND uc-test-crossval-nv)
 add_test(NAME perf_encode_1080p COMMAND uc-test-perf)
 
 set_tests_properties(
-    probe api_boundary encoder_ram decoder_ram nvenc_roundtrip dmabuf_output
+    probe api_boundary encoder_ram decoder_ram color_info nvenc_roundtrip
+    dmabuf_output
     packet_formats
     fallback_hw_ok fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
     PROPERTIES LABELS "unit")
@@ -184,7 +191,7 @@ if(UCODEC_ENABLE_ASAN)
     set(_lsan_env
         "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/../lsan-suppressions.txt")
     foreach(t IN ITEMS probe api_boundary encoder_ram decoder_ram
-                     nvenc_roundtrip nvenc_crossval dmabuf_output
+                     color_info nvenc_roundtrip nvenc_crossval dmabuf_output
                      packet_formats fallback_hw_ok
                      fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
                      va_h264_host va_direct_crossval va_hevc_host

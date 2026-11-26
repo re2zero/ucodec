@@ -67,7 +67,8 @@ bool parse_hrd(BitReader* rb) {
 }
 
 /* VUI: everything is skipped bit-exactly; only the bitstream
- * restriction fields are kept (FFmpeg decode_vui_parameters). */
+ * restriction fields and the colour description are kept (FFmpeg
+ * decode_vui_parameters; P1-6). */
 bool parse_vui(BitReader* rb, H264Sps* sps) {
     if (rb->u1()) { /* aspect_ratio_info_present */
         if (rb->u(8) == 255) { /* extended_sar */
@@ -77,12 +78,14 @@ bool parse_vui(BitReader* rb, H264Sps* sps) {
     }
     if (rb->u1()) rb->u1(); /* overscan_appropriate */
     if (rb->u1()) {         /* video_signal_type */
-        rb->u(3);           /* video_format */
-        rb->u1();           /* full_range */
+        sps->video_signal_type_present = 1;
+        sps->video_format = static_cast<int>(rb->u(3));
+        sps->video_full_range_flag = static_cast<int>(rb->u1());
         if (rb->u1()) {     /* colour_description */
-            rb->u(8);
-            rb->u(8);
-            rb->u(8);
+            sps->colour_description_present = 1;
+            sps->colour_primaries = static_cast<int>(rb->u(8));
+            sps->transfer_characteristics = static_cast<int>(rb->u(8));
+            sps->matrix_coefficients = static_cast<int>(rb->u(8));
         }
     }
     if (rb->u1()) { /* chroma_loc_info */
@@ -156,6 +159,7 @@ static bool decode_scaling_list(BitReader* rb, uint8_t* factors, int size,
 }
 
 bool H264ParamSets::put_sps(BitReader* rb) {
+    last_sps_valid_ = false; /* a failed parse reports no last SPS */
     H264Sps sps;
     sps.profile_idc = static_cast<int>(rb->u(8));
     sps.constraint_set_flags = static_cast<int>(rb->u(8));
@@ -279,6 +283,8 @@ bool H264ParamSets::put_sps(BitReader* rb) {
 
     sps_[sps.sps_id] = sps;
     sps_valid_[sps.sps_id] = true;
+    last_sps_id_ = sps.sps_id;
+    last_sps_valid_ = true;
     return true;
 }
 

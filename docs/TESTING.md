@@ -54,9 +54,9 @@ ctest --test-dir build-asan --output-on-failure
 | 打包/ABI | CPack/deb、find_package、NEEDED | `e2e_dev_config` + 手工检查 |
 | 安全（待补） | 解析器 fuzz、恶意流 | TD-19 |
 
-## 4. 当前 ctest 清单（32 项）
+## 4. 当前 ctest 清单（33 项）
 
-> 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 31 项）。
+> 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 32 项）。
 > 注意两种不同的“跳过”形状：
 >
 > - **CTest SKIP**：仅 `e2e_decode_dmabuf_egl`（`SKIP_RETURN_CODE=77`），
@@ -134,6 +134,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 30 | `e2e_ra` | e2e | 无 | RA 闭环丢包/延迟/EGL 四腿 |
 | 31 | `soak_ra` | soak | 无（GPU 机更强） | 2×60s RA 闭环；双门禁 |
 | 32 | `e2e_dev_config` | e2e | 无 | staged install + find_package 消费者 |
+| 33 | `color_info` | unit | 无 | P1-6：SDR 三要素/HDR10 的公共 API 契约与四 codec 编码→解码查询回环（详见 §4.2） |
 
 `encoder_ram` 内含 `Av1InputRetentionBounded`（SVT-AV1 输入保留回归门禁）：600 帧
 warmup 后 1800 帧窗口 RSS 增长必须 ≤16 MiB；ASan 构建跳过断言（quarantine
@@ -147,31 +148,68 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-26 会话 36 实测）**
+**当前基线（2026-11-27 会话 37 实测）**
 
-- `build-all`（Werror）：32/32 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
+- `build-all`（Werror）：33/33 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
-  未编入时 `nvenc_*` 同样自跳过。`uc-test-encoder-ram` 44/44（P1-5c 新增
-  `Vp9TenBitRoundTrip` / `Vp9TenBitP010Input`）。
-- `build-nv` 串行：32/32（P600，同一 SKIP）；`uc-test-encoder-ram` 44/44；
-  `uc-test-nvenc` 15/15，含 `HevcTenBitRoundtrip`（HEVC Main10
+  未编入时 `nvenc_*` 同样自跳过。`uc-test-color-info` 14/14；
+  `uc-test-encoder-ram` 44/44。
+- `build-nv` 串行：33/33（P600，同一 SKIP）；`uc-test-encoder-ram` 44/44；
+  `uc-test-nvenc` 18/18，含 `HevcTenBitRoundtrip`（HEVC Main10
   NVENC→de265 软解，SPS `profile_idc=2`/`bit_depth=10` 断言，P010 与
-  YUV420P10 输入交替）。`RESOURCE_LOCK "gpu"` 保证 `-jN` 不并发压设备；
-  P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会因 `cuvidCreateDecoder`
-  会话创建失败而门禁失败（设备负载，非产品路径缺陷，重跑通过）。
-- ASan：全量 32/32 通过（LSan suppressions 见 `tests/lsan-suppressions.txt`；
-  x265 10-bit 的关闭期线程池泄漏属上游、已在抑制表）。首跑
-  `soak_encode_av1` 的连续相 RSS 窗报 50.9 MiB > 48 MiB（SVT-AV1 1.7
-  分配器缓存的临界抖动，与本批改动路径无关），单测重跑两次与全量重跑均
-  通过。
-- Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`）：
-  全量 ctest **32/32 无 SKIP**；`uc-test-encoder-ram` 44/44；
-  `uc-test-va-direct` 30/30，含 `Main10EncodeRoundtrip`（VA HEVC Main10
+  YUV420P10 输入交替）与 P1-6 的三个色彩用例（SDR h264/hevc 回环、
+  HDR10 拒绝、注入运行期回退后续传段描述仍在）。`RESOURCE_LOCK "gpu"`
+  保证 `-jN` 不并发压设备；P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相
+  会因 `cuvidCreateDecoder` 会话创建失败而门禁失败（设备负载，非产品路径
+  缺陷；本会话首跑一次、复跑 33/33）。
+- ASan：全量 33/33 通过（LSan suppressions 见 `tests/lsan-suppressions.txt`；
+  x265 10-bit 的关闭期线程池泄漏属上游、已在抑制表；`color_info` 也纳入
+  suppression 环境）。`soak_encode_av1` 的连续相 RSS 窗在历史会话中偶发
+  临界抖动（SVT-AV1 1.7 分配器缓存），单测/全量重跑均过。
+- Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`，
+  `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR` 指向 staged
+  向量）：全量 ctest **33/33 无 SKIP**；`uc-test-encoder-ram` 44/44；
+  `uc-test-va-direct` 34/34，含 `Main10EncodeRoundtrip`（VA HEVC Main10
   编码→VA VLD 解码 P010 + de265 软解 YUV420P10 双路逐平面 PSNR、SPS
-  Main10 断言）与 `Main10DmabufInputRoundtrip`（VA 解码 dmabuf 导出
-  P010 → 编码器零拷贝导入 → de265 回环 PSNR）；Main10 conformance
-  向量腿真跑非 SKIP。
+  Main10 断言）、`Main10DmabufInputRoundtrip`（VA 解码 dmabuf 导出
+  P010 → 编码器零拷贝导入 → de265 回环 PSNR）与 `VaDirectColor.*` 4 例
+  （h264/hevc × SDR/HDR10；HDR10 的 SPS VUI + SEI 137/144 输出另经
+  ffprobe 6.1 逐值确认）。
+
+### 4.2 P1-6 色彩元数据证据（2026-11-27）
+
+`uc-test-color-info`（14 例，机器无关）覆盖：h264/hevc/vp9/av1 的 SDR
+三要素 + range 编码→解码回环；hevc/av1 的 HDR10 MDCV/CLL 回环；h264
+（x264 无字段）与 vp9（枚举不可表达）拒绝 HDR10 且不残留半套描述；
+VP9 拒绝表外三元组；未调用 setter 时四 codec 都报 `(2,2,2)/limited/无
+HDR`；首包前查询 `UNSUPPORTED`；非法参数；描述跨关键帧请求存活；
+手搓 AV1 sRGB identity 序列头断言 range 隐含为 full（不消耗后续语法位）。
+
+真机腿：`uc-test-va-direct` 新增 `VaDirectColor.*` 4 例（h264/hevc ×
+SDR/HDR10，Intel iHD 24.2.2 真跑）；`uc-test-nvenc` 新增
+`ColorInfoSdrRoundtrip`（h264+hevc）、`ColorInfoHdr10Refused`、
+`ColorInfoSurvivesRuntimeFallback`（P600；注入 P1-3 回退后解码续传段，
+描述仍在）。
+
+独立仲裁（不是自家解析器自证）：把编码包写成 Annex-B / IVF，用
+FFmpeg 6.1 `ffprobe` 读流级色彩与帧级 side data，逐值比对：
+
+| 编码器 | ffprobe 结果 |
+|---|---|
+| x264 h264 BT709 full | `bt709/bt709/bt709`、`pc` |
+| x265 hevc BT601 limited | `smpte170m/smpte170m/smpte170m`、`tv` |
+| libvpx vp9 BT2020 full | `bt2020nc`、`pc`（VP9 只有 matrix 枚举；primaries/trc 见文档说明） |
+| SVT-AV1 av1 BT2020 full | `bt2020nc/bt2020-10/bt2020`、`pc` |
+| SVT-AV1 av1 HDR10 | `smpte2084/bt2020`；MDCV（AV1 0.16/24.8/18.14 定点，ffprobe 显示分母为 65536/256/16384）`red_x=44564/65536`（=0.68）、`green_y=45220/65536`（=0.69）、`max_luminance=256000/256`（=1000 cd/m²）、`min_luminance=82/16384`（=0.005 cd/m²）；CLL `1000/400` |
+| x265 hevc HDR10 | `smpte2084/bt2020`；SEI 137/144 side data 原值：`red_x=34000/50000`、`green_y=34500/50000`、`max_luminance=10000000/10000`、`min_luminance=50/10000`、CLL `1000/400` |
+| VA iHD h264 HDR10 | SPS VUI + SEI 均被 FFmpeg 识别：`smpte2084/bt2020`、MDCV/CLL 逐值一致 |
+| VA iHD hevc HDR10 | 同上 |
+| x264 h264 HDR10 | setter `UNSUPPORTED`，输出流无色彩字段（不写半套） |
+
+AV1 的数值同时验证了两处易错点：OBU 内 R,G,B 顺序（API 的 G,B,R 已
+重排）与 SVT `mastering_display` 的大端字节镜像/CLL 主机序差异（见
+`DESIGN-ENGINES.md` §5.4）。
 
 ## 5. 边界验证清单（必须覆盖）
 
@@ -188,6 +226,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 非法 `output` 枚举（非 RAM/DMABUF） | ❌ | 必须 `INVALID_ARG`（TD-23） |
 | width/height/fps/bitrate 边界 | ✅ | 0/负/超限拒绝 |
 | P010/YUV420P10 到 8-bit 编码器 | ✅ | `INVALID_ARG`，不静默截断 |
+| 色彩描述参数/时序（P1-6） | ✅ | 三要素越界、range 非 0/1、MDCV/CLL 越界 → `INVALID_ARG`；首帧后 setter → `INVALID_ARG`；首包前 getter → `UNSUPPORTED`；引擎承载不了 → `UNSUPPORTED` 且不部分写入 |
 | 解码尺寸上限（恶意超大 SPS） | ❌ | 产品级上限 + `UNSUPPORTED`（TD-23） |
 
 ### 5.2 帧、包与格式
@@ -270,6 +309,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | 运行期回退（注入） | ✅ | `UCODEC_INJECT_ENCODE_HW_FAIL` 在任意机器可复现：SW 会话只报错不重建；NVENC（P600，LL/录屏/禁止回退/交付后失败）与 Intel VA（h264/hevc LL、h264 录屏 dts 偏移 +2）重建软件腿。断言失败帧恰交付一次、续传 key、`dts` 严格递增、混合流可解码；DMABUF 输入 `HW_FAILED` 且路径不变 |
 | 10-bit 编码（P1-5） | ✅ | `ucodec_enc_config.bit_depth=10`：x265（HEVC）、SVT-AV1（AV1）、libvpx（VP9 Profile2）软腿编码→软解回环，解码面 `UCODEC_FMT_YUV420P10`、帧数/pts 覆盖、逐平面 PSNR >32 dB（10-bit 峰值）；`YUV420P10` 直通与 `P010` 转换两路；8-bit 帧进 10-bit 会话 `INVALID_ARG` 且会话仍可用，反向亦然；h264 的 10-bit 创建 `UNSUPPORTED`；非法位深 `INVALID_ARG`；10-bit 关键帧请求 |
 | 10-bit 硬件编码（P1-5d/e） | ✅ | Intel iHD：HEVC Main10 编码→VA VLD 解码（P010，逐平面 PSNR）与 de265 软解（YUV420P10）双路；P010 dmabuf 导出→编码器零拷贝导入回环；P600：HEVC Main10 NVENC 编码→de265 软解；两者均解析 SPS 断言 `profile_idc=2` / `bit_depth=10`；驱动无 10-bit 编码器（Pascal 的 AV1、无 Main10 的 VA）→ 创建期 `UNSUPPORTED`，`prefer_hw=1` 落到下一跳 |
+| 色彩元数据（P1-6） | ✅ | SDR 三要素/range 四 codec 回环；HDR10 MDCV/CLL：x265、SVT-AV1、VA iHD h264/hevc 写入并由公共层与 ffprobe 双向确认；x264/libvpx/NVENC 拒绝 HDR10；描述跨 P1-3 回退续传（NVENC 注入腿）；ffprobe 独立仲裁见 §4.2 |
 | 奇数尺寸/最小尺寸 | ⚠️ | 各引擎明确拒绝 |
 
 ### 5.8 打包与 ABI

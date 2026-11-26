@@ -52,6 +52,10 @@ struct ucodec_encoder {
     int64_t dts_bias = 0;
     bool has_last_dts = false;
     int64_t last_dts = 0;
+    /* P1-6: a picture was accepted by the live session. The colour
+     * description is a sequence-header property, so the setter refuses
+     * after this point (the session's stream already carries headers). */
+    bool submitted = false;
 };
 
 namespace ucodec {
@@ -98,6 +102,53 @@ bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
     out->prefer_hw = c->prefer_hw != 0;
     out->allow_sw_fallback = c->allow_sw_fallback != 0;
     out->bit_depth = c->bit_depth == 10 ? 10 : 8;
+    return true;
+}
+
+/* P1-6: field validation. The ranges are the bitstream field widths, so
+ * an accepted description can be written verbatim by every engine that
+ * carries it. HDR groups that are not flagged present are ignored (a
+ * caller may fill all fields and clear the flag). */
+bool validate_color_info(const ucodec_color_info& c, std::string* why) {
+    auto triple_ok = [](int v) { return v >= 1 && v <= 255; };
+    if (!triple_ok(c.primaries) || !triple_ok(c.transfer) ||
+        !triple_ok(c.matrix)) {
+        *why = "color primaries/transfer/matrix must be in 1..255";
+        return false;
+    }
+    if (c.range != 0 && c.range != 1) {
+        *why = "color range must be 0 (limited) or 1 (full)";
+        return false;
+    }
+    if (c.mastering_display_present) {
+        for (int i = 0; i < 3; ++i) {
+            if (c.display_primaries_x[i] < 0 ||
+                c.display_primaries_x[i] > 65535 ||
+                c.display_primaries_y[i] < 0 ||
+                c.display_primaries_y[i] > 65535) {
+                *why = "mastering display primaries must be in 0..65535";
+                return false;
+            }
+        }
+        if (c.white_point_x < 0 || c.white_point_x > 65535 ||
+            c.white_point_y < 0 || c.white_point_y > 65535) {
+            *why = "mastering white point must be in 0..65535";
+            return false;
+        }
+        if (c.max_luminance < 0 || c.min_luminance < 0) {
+            *why = "mastering luminance must be non-negative";
+            return false;
+        }
+    }
+    if (c.content_light_level_present) {
+        if (c.max_content_light_level < 0 ||
+            c.max_content_light_level > 65535 ||
+            c.max_pic_average_light_level < 0 ||
+            c.max_pic_average_light_level > 65535) {
+            *why = "content light levels must be in 0..65535";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -360,6 +411,7 @@ static ucodec_status encode_ram_common(ucodec_encoder* enc,
     } else {
         st = enc->impl->encode_ram(frame, enc_cb_trampoline, &ctx);
     }
+    if (st == UCODEC_OK) enc->submitted = true;
 
     /* Internal test hook: the next N failures land *after* the engine
      * delivered this picture (NVENC drains earlier ready frames, then a
@@ -415,7 +467,9 @@ static ucodec_status encode_ram_common(ucodec_encoder* enc,
     /* Nothing for this picture reached the callback: encode it on the
      * fresh software session. Its first picture is a key picture by
      * construction (measured for every shipped software engine). */
-    return enc->impl->encode_ram(frame, enc_cb_trampoline, &ctx);
+    st = enc->impl->encode_ram(frame, enc_cb_trampoline, &ctx);
+    if (st == UCODEC_OK) enc->submitted = true;
+    return st;
 }
 
 } // namespace ucodec
@@ -457,6 +511,7 @@ extern "C" ucodec_status ucodec_encoder_encode_dmabuf(
     } else {
         ucodec::EncCbCtx ctx{enc, on_packet, user, frame->pts};
         st = enc->impl->encode_dmabuf(frame, ucodec::enc_cb_trampoline, &ctx);
+        if (st == UCODEC_OK) enc->submitted = true;
     }
     /* Non-VAAPI paths take system memory only (S2/S4 decisions): say so
      * in the log instead of leaving a bare UNSUPPORTED. The session stays
@@ -512,6 +567,43 @@ extern "C" ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc,
     } else {
         ULOG_WARN("encoder: %s bitrate retarget failed: %s",
                   enc->impl->engine_id(), enc->impl->last_error().c_str());
+    }
+    return st;
+}
+
+extern "C" ucodec_status ucodec_encoder_set_color_info(
+    ucodec_encoder* enc, const ucodec_color_info* info) {
+    if (!ucodec::handle_registry_contains(enc) || !info)
+        return UCODEC_ERR_INVALID_ARG;
+    std::string why;
+    if (!ucodec::validate_color_info(*info, &why)) {
+        ULOG_WARN("encoder: color-info rejected: %s", why.c_str());
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    if (enc->submitted) {
+        /* Sequence headers are already in the delivered stream; changing
+         * the description now would either lie (old packets keep the old
+         * VUI) or silently start a new sequence. Refuse instead. */
+        ULOG_WARN("encoder: color-info must be set before the first frame");
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    const ucodec_status st = enc->impl->set_color_info(*info);
+    if (st == UCODEC_OK) {
+        /* The live description follows the accepted call: a P1-3
+         * software rebuild opens the fresh session with it. */
+        enc->cfg.has_color = true;
+        enc->cfg.color = *info;
+        ULOG_INFO("encoder: color-info attached (primaries=%d transfer=%d "
+                  "matrix=%d range=%d hdr=%d/%d)",
+                  info->primaries, info->transfer, info->matrix, info->range,
+                  info->mastering_display_present,
+                  info->content_light_level_present);
+    } else if (st == UCODEC_ERR_UNSUPPORTED) {
+        ULOG_INFO("encoder: color-info not representable on engine %s: %s",
+                  enc->impl->engine_id(), enc->impl->last_error().c_str());
+    } else {
+        ULOG_WARN("encoder: %s color-info failed: %s", enc->impl->engine_id(),
+                  enc->impl->last_error().c_str());
     }
     return st;
 }

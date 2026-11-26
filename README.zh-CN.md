@@ -92,7 +92,7 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # GBM/EGL 可用时 32 项；硬件腿诚实 SKIP
+cd build && ctest        # GBM/EGL 可用时 33 项；硬件腿诚实 SKIP
 ```
 
 门禁：默认 / NVENC+Werror / ASan 构建（测试数随构建形状变化）；
@@ -141,7 +141,11 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
   `dts` 跨切换严格递增；失败会话内部缓冲的帧会丢失、产生流不连续，语义
   见 API.md）。DMA-BUF 输入会话不回退。关键帧请求与动态码率
   （`ucodec_encoder_set_bitrate`，按引擎原地改参或内部会话重启）已提供；
-  无 framerate/RC-mode 重配、无 HDR/色彩元数据面。
+  无 framerate/RC-mode 重配。色彩元数据
+  （`ucodec_encoder_set_color_info` / `ucodec_decoder_get_color_info`）
+  已提供：SDR 三要素/range 全引擎；HDR10 静态元数据（mastering display +
+  content light level）由 x265、SVT-AV1、VAAPI h264/hevc 承载，
+  x264/libvpx/NVENC（SDK 12.1）对 HDR10 返回 `UNSUPPORTED`（见 API.md）。
 - 默认构建直链 GPL x264/x265；GPL-free 构建开关尚未落地。
 - `src/parse/` provenance/许可审计未完成。
 

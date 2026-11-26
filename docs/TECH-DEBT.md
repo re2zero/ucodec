@@ -1,6 +1,6 @@
 # 技术债与已知缺口台账
 
-> 状态：**当前有效（2026-11-26，0.3.2）**。
+> 状态：**当前有效（2026-11-27，0.3.2）**。
 > 本文件只登记**当前仍未完成**的能力缺口与约束；已完成的历史批次记录
 > 已归档到 [docs/archive/](archive/)，不作为当前依据。
 > 规则：没有真机证据不实现、不声明能力位、不用占位代码填充。
@@ -28,7 +28,6 @@
 
 | ID | 缺口 | 当前状态 | 目标 |
 |---|---|---|---|
-| TD-13 | HDR / 色彩元数据 | 无公共面；编码不写 VUI 色彩信息 | 旁路 setter/query；先 SDR 三要素，再 HDR10 |
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
 | TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 22 个（核心 20 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
 | TD-19 | fuzz / CI | 无 libFuzzer 目标、无 CI 配置 | 解析器 fuzz + 默认/ASan/编译门禁 |

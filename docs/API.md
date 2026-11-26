@@ -55,6 +55,8 @@ ucodec_status ucodec_encoder_encode_dmabuf(ucodec_encoder*,
 ucodec_status ucodec_encoder_flush(ucodec_encoder*, ucodec_packet_cb, void*);
 ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder*);
 ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder*, int64_t bps);
+ucodec_status ucodec_encoder_set_color_info(ucodec_encoder*,
+                                            const ucodec_color_info*);
 ucodec_path     ucodec_encoder_get_path(ucodec_encoder*);
 const char*     ucodec_encoder_get_path_reason(ucodec_encoder*);
 void            ucodec_encoder_destroy(ucodec_encoder*);
@@ -219,6 +221,53 @@ SOVERSION 0）；`bps` 取 1..2147483647 bits/s（每个引擎的 RC 字段都�
 `UCODEC_INJECT_ENCODE_FAIL_AFTER_OUTPUT`。两者只注入“硬件会话坏了”这一
 形状，不改变上面的语义。
 
+### 色彩元数据（P1-6）
+
+`ucodec_encoder_set_color_info(enc, &info)` 是加性 API（不改结构/签名，
+SOVERSION 0）。`ucodec_color_info`（`ucodec.h`）使用 H.273 code point 与
+SEI 单位，调用方不需要自己换算：
+
+| 字段 | 语义 |
+|---|---|
+| `primaries` / `transfer` / `matrix` | H.273 `colour_primaries` / `transfer_characteristics` / `matrix_coefficients`，1..255 |
+| `range` | 0=limited（`video_full_range_flag=0`），1=full |
+| `mastering_display_present` | 非 0 = 携带 HDR10 MDCV |
+| `display_primaries_x/y[3]` | API 顺序 **G,B,R**；单位 0.00002（SEI 原值，0..65535） |
+| `white_point_x/y` | 同上 |
+| `max_luminance` / `min_luminance` | 0.0001 cd/m²（SEI 原值，≥0） |
+| `content_light_level_present` | 非 0 = 携带 CLL |
+| `max_content_light_level` / `max_pic_average_light_level` | cd/m²，0..65535 |
+
+setter 只接受 H.273 三要素 1..255；getter 还可能返回 `matrix=0`
+（identity/GBR）：VP9 `CS_SRGB` 与 AV1 sRGB identity 序列头在码流里就是
+这个组合（H.273 matrix 0），解码侧如实上报，编码侧不接受 0（4:2:0 面
+没有这种输入）。
+
+- 必须在**首帧提交之前**调用；首帧之后再调 → `INVALID_ARG`（引擎在首帧
+  已写参数集/开编码器，改描述只能重启会话，会破坏流连续性）。参数非法
+  （三要素越界、`range` 非 0/1、MDCV 色度越界、亮度为负、CLL 越界）→
+  `INVALID_ARG`，会话状态不变。同一会话可多次调用（首帧前），最后一次
+  生效；上一描述里的 HDR 组若新描述未给，会被清掉（不会残留）。
+- `UNSUPPORTED` 表示**当前引擎**承载不了该描述，且保证不部分写入
+  （见 `docs/DESIGN-ENGINES.md` 的引擎矩阵）：SDR 三要素 7 个编码引擎全
+  支持；HDR10 只有 x265、SVT-AV1、VAAPI h264/hevc 支持。x264（build 160
+  无 MDCV/CLL 字段）、libvpx（VP9 头只有 3-bit `color_space` + range）、
+  NVENC SDK 12.1（无 mastering/CLL 字段）对 HDR10 返回 `UNSUPPORTED`；
+  失败时不会写出 PQ 的 VUI 却没有 MDCV 的“半 HDR”码流。
+- 写入位置：h264/hevc 的 SPS VUI `video_signal_type` +
+  `colour_description`；HDR10 另写 SEI 137（MDCV）与 144（CLL），与参数集
+  一起在 IDR 前发送。AV1 写 sequence header `color_config` 与
+  HDR_CLL/HDR_MDCV metadata OBU（定点换算；OBU 内色度顺序 R,G,B 由库
+  重排）。VP9 写未压缩头的 `color_space`/`color_range`（枚举映射见
+  `DESIGN-ENGINES.md`）。
+- 会话运行期回退（P1-3）时描述随 `EncConfig` 进入软件重建会话；若软件槽
+  承载不了（如 HDR h264 回退到 x264），重建以 `UNSUPPORTED` 失败、原因进
+  `get_path_reason()`，不会静默编出无元数据的续传段。
+- 不调用 setter 时所有引擎不写任何色彩 VUI/SEI，编码时序与历史一致；
+  VA 会话在驱动支持时会把 `VA_ENC_PACKED_HEADER_RAW_DATA` 声明进配置
+  掩码（供首帧前的 setter 使用），没有提交就不会产生任何输出字节。
+  `get_path()` 与包时序都不因 set 调用改变。
+
 ### 路径与销毁
 
 `get_path()` 返回 VAAPI/NVENC/SW（解码另有 NVDEC）。`get_path_reason()`
@@ -240,6 +289,8 @@ void ucodec_decoder_set_dmabuf_cb(ucodec_decoder*,
     void (*)(const ucodec_dmabuf_frame*, void*), void*);
 ucodec_path     ucodec_decoder_get_path(ucodec_decoder*);
 const char*     ucodec_decoder_get_path_reason(ucodec_decoder*);
+ucodec_status   ucodec_decoder_get_color_info(ucodec_decoder*,
+                                              ucodec_color_info*);
 void            ucodec_decoder_destroy(ucodec_decoder*);
 ```
 
@@ -299,6 +350,26 @@ reason 为 `no-output-watchdog=64 -> sw fallback`；不允许（或 DMABUF）
 `prefer_hw=0` 跳过硬件）。已交付帧之后再拒（流中途换形状）保持
 `UNSUPPORTED` 终态，不重启会话；链尽同样保留原会话并返回 `UNSUPPORTED`。
 前缀超过 1 MiB / 64 包时拒绝续链。
+
+### 色彩元数据（P1-6）
+
+`ucodec_decoder_get_color_info(dec, &info)` 是加性 API（SOVERSION 0 不变）。
+它**不依赖当前解码引擎**：公共层从输入的基本流包解析色彩描述，因此 P1-3
+软硬回退、P1-4 运行期续链都不改变答案。解析面：
+
+- h264/hevc：Annex-B 参数集 VUI 的 `video_signal_type` +
+  `colour_description`，以及 SEI 137（mastering display）与 144（content
+  light level）；SPS 更新时以最新参数集为准。
+- vp9：未压缩帧头的 `color_space`（3-bit）与 `color_range`。
+- av1：sequence header `color_config` 与 HDR_CLL/HDR_MDCV metadata OBU；
+  定点值换算回 SEI 单位，OBU 的 R,G,B 顺序重排为 API 的 G,B,R。
+
+返回 `UNSUPPORTED` = 还没看到可解析的色彩描述（首包前，或流里确实没写）；
+此时 `info` 不被修改。参数集/帧头不带色彩描述时返回成功 + H.273
+“unspecified”（三要素 = 2、range = 0、HDR 组清零），不是错误。VP9 只有
+3-bit `color_space` 枚举，库按常见约定映射成完整三元组（见
+`DESIGN-ENGINES.md`）；VP9 in-band 没有 PQ/HLG 区分，VP9 HDR 流的权威
+色彩信息应在容器（WebM/Matroska `Colour`）。
 
 软件交付面形状门（TD-31）：公开输出面只覆盖 4:2:0 8/10-bit。`vpx-vp9`/
 `dav1d` 只交付 I420（VP9 Profile1/3、AV1 High profile 的 4:2:2/4:4:4 等
@@ -404,7 +475,11 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
   不尝试链上的下一个硬件引擎；失败会话缓冲的帧会丢失、产生流不连续
   （见「运行期回退（P1-3）」）。动态码率由 `ucodec_encoder_set_bitrate`
   提供（见上文「动态码率（P1-2）」），无 framerate/RC-mode 重配。
-- 无 HDR/色彩元数据公共面。
+- 色彩元数据由 `ucodec_encoder_set_color_info` / `ucodec_decoder_get_color_info`
+  提供（见上文「色彩元数据（P1-6）」）。HDR10（MDCV/CLL）编码只有 x265、
+  SVT-AV1、VAAPI h264/hevc 支持；x264/libvpx/NVENC 返回 `UNSUPPORTED`，
+  无法产出 HDR10 码流。VP9 只能携带 `color_space` 枚举，不能表达完整的
+  原色/传递函数三元组或 in-band HDR 元数据。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 为 FFmpeg n6.1 语义移植，provenance/许可审计未完成。
 - 解码 PTS 的上述路径偏差。

@@ -84,6 +84,15 @@ public:
         params_.i_fps_num = cfg_.fps;
         params_.i_fps_den = 1;
         params_.i_log_level = X264_LOG_WARNING;
+        /* P1-6: SDR colour description in the VUI. The linked x264
+         * (build 160) has no HDR10 mastering/CLL fields - a description
+         * asking for those groups is refused as a whole (nothing is
+         * applied) instead of dropping them silently. */
+        if (cfg_.has_color) {
+            std::string why;
+            if (!apply_color(cfg_.color, &why))
+                return fail(reason, UCODEC_ERR_UNSUPPORTED, why);
+        }
         /* The encoder opens lazily at the first frame: i_csp follows
          * the input format (I420/NV12), the wrapper's lazy shape. */
         return UCODEC_OK;
@@ -91,6 +100,23 @@ public:
 
     ~X264Encoder() override {
         if (encoder_) x264_encoder_close(encoder_);
+    }
+
+    /* P1-6: applied before the lazy open; the public layer guarantees no
+     * picture was submitted, so the VUI can still be (re)written. */
+    ucodec_status set_color_info(const ucodec_color_info& info) override {
+        if (opened_) {
+            err_ = "x264 session already opened";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        std::string why;
+        if (!apply_color(info, &why)) {
+            err_ = why;
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        cfg_.has_color = true;
+        cfg_.color = info;
+        return UCODEC_OK;
     }
 
     bool accepts_format(int fmt) const override {
@@ -215,6 +241,21 @@ public:
 private:
     static int64_t kbps(int64_t bps) {
         return bps / 1000 > 0 ? bps / 1000 : 1; /* x264 field is kbit/s */
+    }
+
+    /* x264 VUI colour fields are raw H.273 code points; x264 writes
+     * colour_description_present when any of the three is nonzero. */
+    bool apply_color(const ucodec_color_info& info, std::string* why) {
+        if (info.mastering_display_present ||
+            info.content_light_level_present) {
+            *why = "linked x264 has no HDR10 mastering/CLL fields";
+            return false;
+        }
+        params_.vui.b_fullrange = info.range;
+        params_.vui.i_colorprim = info.primaries;
+        params_.vui.i_transfer = info.transfer;
+        params_.vui.i_colmatrix = info.matrix;
+        return true;
     }
 
     ucodec_status drain_delayed(PacketCb cb, void* user) {

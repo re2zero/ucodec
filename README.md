@@ -100,7 +100,7 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # 32 tests with GBM/EGL available; hardware legs SKIP honestly
+cd build && ctest        # 33 tests with GBM/EGL available; hardware legs SKIP honestly
 ```
 
 Gates: default / NVENC+Werror / ASan builds (test count follows the build
@@ -160,7 +160,12 @@ does not pre-announce a 1.x package name.
   Keyframe requests (`ucodec_encoder_request_keyframe`) and dynamic
   bitrate retargeting (`ucodec_encoder_set_bitrate`, in-place or via an
   internal session restart per engine) are available; framerate/RC-mode
-  reconfiguration and HDR/color metadata surfaces are not.
+  reconfiguration is not. Colour metadata
+  (`ucodec_encoder_set_color_info` / `ucodec_decoder_get_color_info`)
+  covers the SDR triple/range on every encoder and HDR10 static metadata
+  (mastering display + content light level) on x265, SVT-AV1 and VAAPI
+  H.264/HEVC; x264, libvpx VP9 and NVENC under SDK 12.1 answer
+  `UNSUPPORTED` for HDR10 (see API.md).
 - Default build links GPL x264/x265; GPL-free build switch not landed.
 - `src/parse/` provenance/license audit not finished.
 

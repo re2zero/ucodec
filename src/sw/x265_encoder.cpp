@@ -125,6 +125,11 @@ public:
         params_->bOpenGOP = 1;
         params_->vui.bEnableVideoSignalTypePresentFlag = 1;
         params_->vui.bEnableVideoFullRangeFlag = 0;
+        /* P1-6: the requested colour description replaces the wrapper's
+         * fixed VUI arm (video signal type stays present, full range and
+         * the colour triple follow the caller; HDR10 groups ride the
+         * MDCV/CLL strings/fields x265 emits as prefix SEI). */
+        if (cfg_.has_color) apply_color(cfg_.color);
         /* X265_LOG_INFO = the x265 default: the log level is part of
          * the info-SEI option string, so it changes the bitstream. */
         params_->logLevel = X265_LOG_INFO;
@@ -134,6 +139,28 @@ public:
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         "x265_encoder_open failed");
         }
+        return UCODEC_OK;
+    }
+
+    ucodec_status set_color_info(const ucodec_color_info& info) override {
+        if (submitted_) {
+            err_ = "x265 session already coded pictures";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        cfg_.has_color = true;
+        cfg_.color = info;
+        apply_color(info);
+        /* The VUI is baked into the SPS at open; no picture exists yet,
+         * so reopening is lossless. Queued keyframe requests and a
+         * pending bitrate retarget live in this object and survive. */
+        if (encoder_) {
+            api_->encoder_close(encoder_);
+            encoder_ = nullptr;
+        }
+        encoder_ = api_->encoder_open(params_);
+        if (!encoder_)
+            return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                        "x265_encoder_open(color reopen) failed");
         return UCODEC_OK;
     }
 
@@ -277,6 +304,44 @@ private:
         return bps / 1000 > 0 ? bps / 1000 : 1; /* x265 field is kbit/s */
     }
 
+    /* P1-6: raw H.273/SEI values in, x265 VUI + HDR10 SEI fields out.
+     * masteringDisplayColorVolume keeps the SEI's own units (0.00002 for
+     * the chromaticity coordinates, 0.0001 cd/m^2 for the luminances);
+     * maxCLL/maxFall are cd/m^2. The string must outlive encoder_open,
+     * which is why it lives in a member. */
+    void apply_color(const ucodec_color_info& info) {
+        params_->vui.bEnableVideoSignalTypePresentFlag = 1;
+        params_->vui.bEnableVideoFullRangeFlag = info.range;
+        params_->vui.bEnableColorDescriptionPresentFlag = 1;
+        params_->vui.colorPrimaries = info.primaries;
+        params_->vui.transferCharacteristics = info.transfer;
+        params_->vui.matrixCoeffs = info.matrix;
+        if (info.mastering_display_present) {
+            char buf[192];
+            std::snprintf(
+                buf, sizeof(buf), "G(%d,%d)B(%d,%d)R(%d,%d)WP(%d,%d)L(%d,%d)",
+                info.display_primaries_x[0], info.display_primaries_y[0],
+                info.display_primaries_x[1], info.display_primaries_y[1],
+                info.display_primaries_x[2], info.display_primaries_y[2],
+                info.white_point_x, info.white_point_y, info.max_luminance,
+                info.min_luminance);
+            mdcv_ = buf;
+            params_->masteringDisplayColorVolume = mdcv_.c_str();
+        } else {
+            mdcv_.clear();
+            params_->masteringDisplayColorVolume = nullptr;
+        }
+        if (info.content_light_level_present) {
+            params_->maxCLL =
+                static_cast<uint16_t>(info.max_content_light_level);
+            params_->maxFALL =
+                static_cast<uint16_t>(info.max_pic_average_light_level);
+        } else {
+            params_->maxCLL = 0;
+            params_->maxFALL = 0;
+        }
+    }
+
     ucodec_status drain_delayed(PacketCb cb, void* user) {
         /* Drain delayed frames (wrapper loop shape: until the encoder
          * reports none left). */
@@ -408,6 +473,7 @@ private:
     int64_t bitrate_ = 0;            /* target the open session carries */
     int64_t pending_bitrate_ = 0;    /* P1-2 restart queued for next submit */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
+    std::string mdcv_;               /* P1-6 MDCV SEI string lifetime */
     std::vector<uint8_t> out_;
     std::vector<uint8_t> p010_; /* P010 -> planar 16-bit staging */
     std::string err_;
