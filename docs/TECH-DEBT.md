@@ -19,6 +19,7 @@
 | TD-04 | AV1 10-bit NVDEC 实证 | 直调 cuvid 已按 P016→`UCODEC_FMT_P010` 实现，fleet 无 AV1 NVDEC 硬件，未实证 | RTX 30/40 或同代 NVDEC（`nvidia-smi` 支持 AV1 decode） | `uc-test-crossval-nv` 增 AV1 Main10 语料；cuvid vs dav1d 逐像素 |
 | TD-05 | 12-bit / 4:2:2 / 4:4:4 公开面 | 公共格式枚举与直调引擎契约只覆盖 4:2:0 8/10-bit；越界形状诚实 `UNSUPPORTED` | 具备 12-bit 或 4:2:2/4:4:4 编解码单元的硬件 + 可分发测试内容 | 先定公共格式面，再逐引擎扩契约与测试 |
 | TD-06 | I010-only VAAPI 驱动交付 | 直调 VA 解码按 P010 surface 交付；仅暴露 I010 的驱动形态未在 fleet 出现 | 仅支持 I010 的 VAAPI 驱动/硬件 | 按驱动实际 surface fourcc 增加交付分支与 EGL 导入腿；先取证再改 |
+| TD-32 | NVENC AV1 10-bit 编码实证 | 直调 nvenc 已按 AV1 Main profile + `inputPixelBitDepthMinus8=2` / `pixelBitDepthMinus8=2` 实现、由驱动 `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` 门控；fleet（P600）无 AV1 编码器，未实证 | RTX 40 / Ada 或同代 NVENC（`nvidia-smi` 报告 AV1 encode） | `uc-test-nvenc` 增 AV1 10-bit 回环（创建位深 + 码流位深断言 + dav1d 解码 PSNR）；Werror/ASan |
 
 ## 2. 非硬件门槛缺口（当前已知）
 
@@ -27,7 +28,6 @@
 
 | ID | 缺口 | 当前状态 | 目标 |
 |---|---|---|---|
-| TD-10 | 10-bit 编码 | 软件腿 x265（HEVC）与 SVT-AV1（AV1）已支持 `bit_depth=10`（P1-5a/b，YUV420P10/P010 输入）；libvpx VP9 Profile2（P1-5c）、VAAPI HEVC Main10（P1-5d）、NVENC（P1-5e）仍只 8-bit，10-bit 请求诚实 `UNSUPPORTED` | 其余引擎按计划/硬件解锁；编码→解码 PSNR/像素门禁 |
 | TD-13 | HDR / 色彩元数据 | 无公共面；编码不写 VUI 色彩信息 | 旁路 setter/query；先 SDR 三要素，再 HDR10 |
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
 | TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，公共 C 函数仅 22 个（核心 20 + EGL 2）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |

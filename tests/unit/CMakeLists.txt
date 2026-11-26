@@ -10,6 +10,9 @@ add_executable(uc-test-api test_api_boundary.cpp)
 add_executable(uc-test-encoder-ram test_encoder_ram.cpp)
 add_executable(uc-test-decoder-ram test_decoder_ram.cpp)
 add_executable(uc-test-nvenc test_nvenc.cpp)
+# P1-5e reads the encoded HEVC SPS (profile/bit depth) with the host
+# parser, same as the va host tests.
+target_include_directories(uc-test-nvenc PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(uc-test-dmabuf test_dmabuf.cpp)
 add_executable(uc-test-pkts test_pkts.cpp)
 add_executable(uc-fallback-runner fallback_runner.cpp)

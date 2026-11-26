@@ -11,6 +11,7 @@
 #include "parse/hevc_ps.h"
 #include "corpus_gen.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
@@ -2027,4 +2028,370 @@ TEST(VaDirectCrossval, MidGopSpsChangeDefersRebuild) {
         static_cast<unsigned>(patched.size()));
     ASSERT_EQ(static_cast<size_t>(kFrames), va_patched.size());
     compare_frames(va_patched, va_orig, "midgop-sps-change");
+}
+
+/* ---------------- P1-5d: HEVC Main10 encode on the va slot ----------------
+ *
+ * A 10-bit session selects VAProfileHEVCMain10, P010 surfaces and the
+ * Main 10 packed parameter sets (profile_idc 2, bit_depth_minus8 2).
+ * Evidence: the SPS parsed out of the encoded stream, the va VLD decode
+ * of that stream (SW fallback denied) delivering P010 pictures, and the
+ * de265 software decode delivering YUV420P10 - both pixel-compared
+ * against the 10-bit source. Inputs alternate between the planar
+ * (YUV420P10) and semi-planar (P010) public faces. */
+namespace {
+
+double psnr10_planar(const uint8_t* a, int stride_a, const uint8_t* b,
+                     int stride_b, int w, int h) {
+    auto sample = [](const uint8_t* p) {
+        return static_cast<uint16_t>(p[0] |
+                                     (static_cast<uint16_t>(p[1]) << 8));
+    };
+    double mse = 0.0;
+    for (int row = 0; row < h; ++row) {
+        const uint8_t* pa = a + static_cast<size_t>(row) * stride_a;
+        const uint8_t* pb = b + static_cast<size_t>(row) * stride_b;
+        for (int x = 0; x < w; ++x) {
+            const double d = static_cast<double>(sample(pa + 2 * x)) -
+                             static_cast<double>(sample(pb + 2 * x));
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>(w) * h;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10((1023.0 * 1023.0) / mse);
+}
+
+auto p010_hi = [](const uint8_t* p) {
+    const uint16_t v =
+        static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+    return static_cast<uint16_t>(v >> 6);
+};
+auto ten_lo = [](const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+};
+
+/* Decoded P010 luma (planar, 10 bits in the high bits) vs the planar
+ * low-bit source. */
+double psnr10_p010_y(const uint8_t* a, int stride_a, const uint8_t* b,
+                     int stride_b, int w, int h) {
+    double mse = 0.0;
+    for (int row = 0; row < h; ++row) {
+        const uint8_t* pa = a + static_cast<size_t>(row) * stride_a;
+        const uint8_t* pb = b + static_cast<size_t>(row) * stride_b;
+        for (int x = 0; x < w; ++x) {
+            const double d = static_cast<double>(p010_hi(pa + 2 * x)) -
+                             static_cast<double>(ten_lo(pb + 2 * x));
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>(w) * h;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10((1023.0 * 1023.0) / mse);
+}
+
+/* Decoded P010 chroma: U/V interleaved as 16-bit pairs, so component
+ * selects which slot of each pair is compared with the planar source. */
+double psnr10_p010_uv(const uint8_t* a, int stride_a, const uint8_t* b,
+                      int stride_b, int w, int h, int component) {
+    double mse = 0.0;
+    for (int row = 0; row < h; ++row) {
+        const uint8_t* pa = a + static_cast<size_t>(row) * stride_a;
+        const uint8_t* pb = b + static_cast<size_t>(row) * stride_b;
+        for (int x = 0; x < w; ++x) {
+            const double d =
+                static_cast<double>(p010_hi(pa + 4 * x + 2 * component)) -
+                static_cast<double>(ten_lo(pb + 2 * x));
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>(w) * h;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10((1023.0 * 1023.0) / mse);
+}
+
+/* First SPS of the Annex-B stream must be HEVC Main 10 at 10 bits. */
+bool hevc_sps_is_main10(const std::vector<uint8_t>& stream,
+                        ucodec::parse::HevcSps* out) {
+    std::vector<ucodec::parse::RawNal> nals;
+    if (!ucodec::parse::split_annexb(
+            stream.data(), static_cast<int>(stream.size()), &nals))
+        return false;
+    ucodec::parse::HevcParamSets ps;
+    for (const ucodec::parse::RawNal& n : nals) {
+        /* split_annexb exposes the H.264 5-bit type; HEVC carries the
+         * 6-bit unit type in the first header byte, MSB-first. */
+        const int type = (n.data[0] >> 1) & 0x3f;
+        if (type != 32 /* VPS */ && type != 33 /* SPS */ &&
+            type != 34 /* PPS */)
+            continue;
+        if (n.size <= 2) continue;
+        std::vector<uint8_t> scratch;
+        const int rbsp_size = n.size - 2;
+        const uint8_t* rbsp =
+            ucodec::parse::unescape_rbsp(n.data + 2, rbsp_size, &scratch);
+        const int unescaped = scratch.empty()
+                                  ? rbsp_size
+                                  : static_cast<int>(scratch.size());
+        ucodec::parse::BitReader rb(rbsp, unescaped);
+        /* The store mirrors FFmpeg: an SPS needs its VPS present. */
+        if (type == 32) ps.put_vps(&rb);
+        else if (type == 34) ps.put_pps(&rb);
+        else if (!ps.put_sps(&rb)) return false;
+    }
+    const ucodec::parse::HevcSps* sps = ps.sps(0);
+    if (!sps) return false;
+    *out = *sps;
+    return sps->ptl.profile_idc == 2 && sps->bit_depth == 10 &&
+           sps->bit_depth_chroma == 10;
+}
+
+} // namespace
+
+TEST(VaDirectCrossvalHevc, Main10EncodeRoundtrip) {
+    if (!va_hevc_available())
+        UC_SKIP_NO_HW("va", "no VAAPI VLD on this machine");
+
+    constexpr int kFrames = 8;
+    constexpr int kWidth = 320, kHeight = 240;
+    ucodec_enc_config ec{};
+    ec.codec = "hevc";
+    ec.width = kWidth;
+    ec.height = kHeight;
+    ec.fps = 30;
+    ec.bitrate = 2000000;
+    ec.low_latency = 1;
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ec.bit_depth = 10;
+    ucodec_encoder* enc = nullptr;
+    if (ucodec_encoder_create(&ec, &enc) != UCODEC_OK)
+        GTEST_SKIP() << "driver has no HEVC Main10 encode entrypoint";
+    if (ucodec_encoder_get_path(enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(enc);
+        ucodec_encoder_destroy(enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+
+    Yuv10Frame yuv;
+    yuv.alloc(kWidth, kHeight);
+    P010Frame p010;
+    PacketSink sink;
+    for (int i = 0; i < kFrames; ++i) {
+        yuv.fill(i); /* also sets pts = i */
+        const ucodec_frame* f = &yuv.frame;
+        if (i % 2) {
+            p010.from(yuv); /* carries the source pts */
+            f = &p010.frame;
+        }
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(enc, f, PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(enc, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(enc);
+
+    ASSERT_FALSE(sink.packets.empty());
+    EXPECT_EQ(1, sink.packets.front().key);
+    std::vector<uint8_t> stream;
+    for (const auto& p : sink.packets)
+        stream.insert(stream.end(), p.bytes.begin(), p.bytes.end());
+    ucodec::parse::HevcSps sps;
+    ASSERT_TRUE(hevc_sps_is_main10(stream, &sps))
+        << "encoded stream does not declare HEVC Main 10";
+    EXPECT_EQ(2, sps.ptl.profile_idc);
+    EXPECT_EQ(10, sps.bit_depth);
+
+    /* Hardware decode leg: the same driver family that encoded it
+     * (SW fallback denied) must deliver P010 pictures, in order. */
+    const auto va_frames = decode_with(
+        "va", "hevc", stream.data(), static_cast<unsigned>(stream.size()));
+    ASSERT_EQ(static_cast<size_t>(kFrames), va_frames.size());
+    for (size_t k = 0; k < va_frames.size(); ++k) {
+        EXPECT_EQ(static_cast<int64_t>(k), va_frames[k].pts) << "va pts " << k;
+        EXPECT_EQ(UCODEC_FMT_P010, va_frames[k].format) << "va frame " << k;
+        EXPECT_EQ(kWidth, va_frames[k].width);
+        EXPECT_EQ(kHeight, va_frames[k].height);
+        yuv.fill(static_cast<int>(k));
+        const int cw = kWidth / 2, ch = kHeight / 2;
+        EXPECT_GT(psnr10_p010_y(va_frames[k].planes[0].data(),
+                               va_frames[k].linesize[0], yuv.y.data(),
+                               kWidth * 2, kWidth, kHeight),
+                  32.0)
+            << "va Y pts " << k;
+        EXPECT_GT(psnr10_p010_uv(va_frames[k].planes[1].data(),
+                                va_frames[k].linesize[1], yuv.u.data(),
+                                cw * 2, cw, ch, /*component=*/0),
+                  32.0)
+            << "va U pts " << k;
+        EXPECT_GT(psnr10_p010_uv(va_frames[k].planes[1].data(),
+                                va_frames[k].linesize[1], yuv.v.data(),
+                                cw * 2, cw, ch, /*component=*/1),
+                  32.0)
+            << "va V pts " << k;
+    }
+
+    /* Independent decode: de265 is the shipped Main10 software
+     * reference and delivers the planar low-bit face. */
+    const auto sw_frames = decode_with(
+        "de265", "hevc", stream.data(), static_cast<unsigned>(stream.size()));
+    ASSERT_EQ(static_cast<size_t>(kFrames), sw_frames.size());
+    for (size_t k = 0; k < sw_frames.size(); ++k) {
+        EXPECT_EQ(UCODEC_FMT_YUV420P10, sw_frames[k].format) << "sw frame " << k;
+        yuv.fill(static_cast<int>(k));
+        const int cw = kWidth / 2, ch = kHeight / 2;
+        EXPECT_GT(psnr10_planar(sw_frames[k].planes[0].data(),
+                               sw_frames[k].linesize[0], yuv.y.data(),
+                               kWidth * 2, kWidth, kHeight),
+                  32.0)
+            << "sw Y pts " << k;
+        EXPECT_GT(psnr10_planar(sw_frames[k].planes[1].data(),
+                               sw_frames[k].linesize[1], yuv.u.data(),
+                               cw * 2, cw, ch),
+                  32.0)
+            << "sw U pts " << k;
+        EXPECT_GT(psnr10_planar(sw_frames[k].planes[2].data(),
+                               sw_frames[k].linesize[2], yuv.v.data(),
+                               cw * 2, cw, ch),
+                  32.0)
+            << "sw V pts " << k;
+    }
+}
+
+/* ---------------- P1-5d: P010 DMA-BUF input on the va encoder ----------------
+ *
+ * Zero-copy input leg: a Main10 stream decoded by the va VLD with
+ * DMABUF output exports P010 frames; the public encoder must import
+ * those descriptors directly (DRM_FORMAT_P010, shared fd, 2 planes)
+ * and produce a stream that decodes back with the expected pixels.
+ * This is the only leg that exercises the P010 surface import; the RAM
+ * legs (YUV420P10/P010) are covered by Main10EncodeRoundtrip. */
+namespace {
+
+struct DmabufFeed {
+    ucodec_encoder* enc = nullptr;
+    PacketSink* sink = nullptr;
+    int frames = 0;
+    ucodec_status first = UCODEC_OK;
+    ucodec_status last = UCODEC_OK;
+
+    static void cb(const ucodec_dmabuf_frame* f, void* user) {
+        auto* s = static_cast<DmabufFeed*>(user);
+        const ucodec_status st = ucodec_encoder_encode_dmabuf(
+            s->enc, f, PacketSink::cb, s->sink);
+        if (s->frames == 0) s->first = st;
+        s->last = st;
+        ++s->frames;
+    }
+};
+
+} // namespace
+
+TEST(VaDirectCrossvalHevc, Main10DmabufInputRoundtrip) {
+    if (!va_hevc_available())
+        UC_SKIP_NO_HW("va", "no VAAPI VLD on this machine");
+
+    constexpr int kFrames = 4;
+    constexpr int kWidth = 320, kHeight = 240;
+    ucodec_enc_config ec{};
+    ec.codec = "hevc";
+    ec.width = kWidth;
+    ec.height = kHeight;
+    ec.fps = 30;
+    ec.bitrate = 4000000;
+    ec.low_latency = 1;
+    ec.prefer_hw = 1;
+    ec.allow_sw_fallback = 1;
+    ec.bit_depth = 10;
+    ucodec_encoder* ram_enc = nullptr;
+    if (ucodec_encoder_create(&ec, &ram_enc) != UCODEC_OK)
+        GTEST_SKIP() << "driver has no HEVC Main10 encode entrypoint";
+    if (ucodec_encoder_get_path(ram_enc) != UCODEC_PATH_VAAPI) {
+        const std::string why = ucodec_encoder_get_path_reason(ram_enc);
+        ucodec_encoder_destroy(ram_enc);
+        GTEST_SKIP() << "va encoder slot not taken: " << why;
+    }
+
+    /* Source stream: RAM-fed Main10 (the dmabuf frames below come from
+     * decoding it). */
+    Yuv10Frame yuv;
+    yuv.alloc(kWidth, kHeight);
+    PacketSink ram;
+    for (int i = 0; i < kFrames; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(
+                                 ram_enc, &yuv.frame, PacketSink::cb, &ram))
+            << "frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(ram_enc, PacketSink::cb, &ram));
+    ucodec_encoder_destroy(ram_enc);
+    ASSERT_FALSE(ram.packets.empty());
+    std::vector<uint8_t> stream;
+    for (const auto& p : ram.packets)
+        stream.insert(stream.end(), p.bytes.begin(), p.bytes.end());
+
+    ucodec_encoder* dmabuf_enc = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_create(&ec, &dmabuf_enc));
+    ASSERT_EQ(UCODEC_PATH_VAAPI, ucodec_encoder_get_path(dmabuf_enc));
+
+    ucodec_dec_config dc{};
+    dc.codec = "hevc";
+    dc.prefer_hw = 1;
+    dc.allow_sw_fallback = 0;
+    dc.output = UCODEC_OUTPUT_DMABUF;
+    ucodec_decoder* dec = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&dc, &dec));
+    ASSERT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(dec));
+
+    PacketSink out;
+    DmabufFeed feed;
+    feed.enc = dmabuf_enc;
+    feed.sink = &out;
+    ucodec_decoder_set_dmabuf_cb(dec, DmabufFeed::cb, &feed);
+    int64_t pts = 0;
+    for (const std::vector<uint8_t>& au :
+         split_annexb_aus_hevc(stream.data(), stream.size())) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(dec, au.data(), (int)au.size(), pts++));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(dec));
+    ucodec_decoder_destroy(dec);
+
+    EXPECT_EQ(kFrames, feed.frames);
+    EXPECT_EQ(UCODEC_OK, feed.first) << "P010 dmabuf import refused";
+    EXPECT_EQ(UCODEC_OK, feed.last);
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_flush(dmabuf_enc, PacketSink::cb, &out));
+    ucodec_encoder_destroy(dmabuf_enc);
+    ASSERT_FALSE(out.packets.empty());
+
+    /* The dmabuf-fed stream decodes (de265) to the source content; a
+     * wrong P010 layout (bit alignment / plane swap) shows up here. */
+    std::vector<uint8_t> out_stream;
+    for (const auto& p : out.packets)
+        out_stream.insert(out_stream.end(), p.bytes.begin(), p.bytes.end());
+    const auto frames = decode_with(
+        "de265", "hevc", out_stream.data(),
+        static_cast<unsigned>(out_stream.size()));
+    ASSERT_EQ(static_cast<size_t>(kFrames), frames.size());
+    for (size_t k = 0; k < frames.size(); ++k) {
+        EXPECT_EQ(UCODEC_FMT_YUV420P10, frames[k].format) << "frame " << k;
+        yuv.fill(static_cast<int>(k));
+        const int cw = kWidth / 2, ch = kHeight / 2;
+        EXPECT_GT(psnr10_planar(frames[k].planes[0].data(),
+                               frames[k].linesize[0], yuv.y.data(),
+                               kWidth * 2, kWidth, kHeight),
+                  32.0)
+            << "Y pts " << k;
+        EXPECT_GT(psnr10_planar(frames[k].planes[1].data(),
+                               frames[k].linesize[1], yuv.u.data(),
+                               cw * 2, cw, ch),
+                  32.0)
+            << "U pts " << k;
+        EXPECT_GT(psnr10_planar(frames[k].planes[2].data(),
+                               frames[k].linesize[2], yuv.v.data(),
+                               cw * 2, cw, ch),
+                  32.0)
+            << "V pts " << k;
+    }
 }

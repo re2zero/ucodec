@@ -138,31 +138,40 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 `encoder_ram` 内含 `Av1InputRetentionBounded`（SVT-AV1 输入保留回归门禁）：600 帧
 warmup 后 1800 帧窗口 RSS 增长必须 ≤16 MiB；ASan 构建跳过断言（quarantine
 保留已释放缓冲），只保留编码/生命周期检查。10-bit 腿由同文件的
-`HevcTenBit*` / `Av1TenBit*` / `TenBit*` 覆盖（编码→软解回环 + PSNR、
-P010 输入、位深不匹配拒绝、不支持位深的创建状态）。`soak_encode_av1` 只跑连续相：
+`HevcTenBit*` / `Av1TenBit*` / `Vp9TenBit*` / `TenBit*` 覆盖（编码→软解
+回环 + PSNR、P010 输入、位深不匹配拒绝、不支持位深的创建状态）；
+`uc-test-va-direct` 的 `Main10EncodeRoundtrip`（Intel VA 真机）与
+`uc-test-nvenc` 的 `HevcTenBitRoundtrip`（P600）覆盖硬件 10-bit 腿，
+均从码流解析 SPS 断言 `profile_idc=2` / `bit_depth=10`。`soak_encode_av1` 只跑连续相：
 libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释放的池，churn
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-26 会话 35 实测）**
+**当前基线（2026-11-26 会话 36 实测）**
 
 - `build-all`（Werror）：32/32 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
-  未编入时 `nvenc_*` 同样自跳过。`uc-test-encoder-ram` 42/42（新增 10 个
-  P1-5 用例）。
-- `build-nv` 串行：32/32（P600，同一 SKIP）；`uc-test-encoder-ram` 42/42
-  （10-bit 软件腿在 NVENC 构建同样全绿）。`RESOURCE_LOCK "gpu"` 保证 `-jN`
-  不并发压设备；P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会因
-  `cuvidCreateDecoder` 会话创建失败而门禁失败（设备负载，非产品路径缺陷，
-  重跑通过）。
+  未编入时 `nvenc_*` 同样自跳过。`uc-test-encoder-ram` 44/44（P1-5c 新增
+  `Vp9TenBitRoundTrip` / `Vp9TenBitP010Input`）。
+- `build-nv` 串行：32/32（P600，同一 SKIP）；`uc-test-encoder-ram` 44/44；
+  `uc-test-nvenc` 15/15，含 `HevcTenBitRoundtrip`（HEVC Main10
+  NVENC→de265 软解，SPS `profile_idc=2`/`bit_depth=10` 断言，P010 与
+  YUV420P10 输入交替）。`RESOURCE_LOCK "gpu"` 保证 `-jN` 不并发压设备；
+  P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会因 `cuvidCreateDecoder`
+  会话创建失败而门禁失败（设备负载，非产品路径缺陷，重跑通过）。
 - ASan：全量 32/32 通过（LSan suppressions 见 `tests/lsan-suppressions.txt`；
-  x265 10-bit 的关闭期线程池泄漏属上游、已在抑制表）。
+  x265 10-bit 的关闭期线程池泄漏属上游、已在抑制表）。首跑
+  `soak_encode_av1` 的连续相 RSS 窗报 50.9 MiB > 48 MiB（SVT-AV1 1.7
+  分配器缓存的临界抖动，与本批改动路径无关），单测重跑两次与全量重跑均
+  通过。
 - Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`）：
-  全量 ctest **32/32 无 SKIP**；`uc-test-encoder-ram` 42/42，含全部
-  `*TenBit*` 用例——`prefer_hw=1` 的 10-bit 会话在 VA 拒绝后落到 x265
-  软件腿（`TenBitCreateUsesSoftwareChain`），P010/YUV420P10 双输入面
-  编码→软解 PSNR 门禁通过。
+  全量 ctest **32/32 无 SKIP**；`uc-test-encoder-ram` 44/44；
+  `uc-test-va-direct` 30/30，含 `Main10EncodeRoundtrip`（VA HEVC Main10
+  编码→VA VLD 解码 P010 + de265 软解 YUV420P10 双路逐平面 PSNR、SPS
+  Main10 断言）与 `Main10DmabufInputRoundtrip`（VA 解码 dmabuf 导出
+  P010 → 编码器零拷贝导入 → de265 回环 PSNR）；Main10 conformance
+  向量腿真跑非 SKIP。
 
 ## 5. 边界验证清单（必须覆盖）
 
@@ -259,8 +268,8 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | LL 逐帧交付 | ✅ | h264/hevc/vp9 每个 encode 调用出包（libvpx 显式 lag=0；SVT-AV1 保留 PPCS 流水线，按回环断言） |
 | 动态码率/RC 重配 | ✅ | 7 引擎：libvpx/NVENC/VA 原地改参；x264/x265/SVT-AV1 会话重启（库不支持运行期 ABR 改目标，实测见 API.md）。窗口跟随、不丢帧、`dts` 单调、LL `dts==pts`；framerate/RC-mode 重配仍未提供 |
 | 运行期回退（注入） | ✅ | `UCODEC_INJECT_ENCODE_HW_FAIL` 在任意机器可复现：SW 会话只报错不重建；NVENC（P600，LL/录屏/禁止回退/交付后失败）与 Intel VA（h264/hevc LL、h264 录屏 dts 偏移 +2）重建软件腿。断言失败帧恰交付一次、续传 key、`dts` 严格递增、混合流可解码；DMABUF 输入 `HW_FAILED` 且路径不变 |
-| 10-bit 编码（P1-5a/b） | ✅ | `ucodec_enc_config.bit_depth=10`：x265（HEVC）与 SVT-AV1（AV1）编码→软解回环，解码面 `UCODEC_FMT_YUV420P10`、帧数/pts 覆盖、逐平面 PSNR >32 dB（10-bit 峰值）；`YUV420P10` 直通与 `P010` 转换两路；8-bit 帧进 10-bit 会话 `INVALID_ARG` 且会话仍可用，反向亦然；h264/vp9 的 10-bit 创建 `UNSUPPORTED`；非法位深 `INVALID_ARG`；10-bit 关键帧请求；`prefer_hw=1` 落到软件腿 |
-| 10-bit 硬件编码 | ❌ | P1-5c（libvpx VP9 P2）/P1-5d（VA HEVC Main10）/P1-5e（NVENC）未落地（TD-10） |
+| 10-bit 编码（P1-5） | ✅ | `ucodec_enc_config.bit_depth=10`：x265（HEVC）、SVT-AV1（AV1）、libvpx（VP9 Profile2）软腿编码→软解回环，解码面 `UCODEC_FMT_YUV420P10`、帧数/pts 覆盖、逐平面 PSNR >32 dB（10-bit 峰值）；`YUV420P10` 直通与 `P010` 转换两路；8-bit 帧进 10-bit 会话 `INVALID_ARG` 且会话仍可用，反向亦然；h264 的 10-bit 创建 `UNSUPPORTED`；非法位深 `INVALID_ARG`；10-bit 关键帧请求 |
+| 10-bit 硬件编码（P1-5d/e） | ✅ | Intel iHD：HEVC Main10 编码→VA VLD 解码（P010，逐平面 PSNR）与 de265 软解（YUV420P10）双路；P010 dmabuf 导出→编码器零拷贝导入回环；P600：HEVC Main10 NVENC 编码→de265 软解；两者均解析 SPS 断言 `profile_idc=2` / `bit_depth=10`；驱动无 10-bit 编码器（Pascal 的 AV1、无 Main10 的 VA）→ 创建期 `UNSUPPORTED`，`prefer_hw=1` 落到下一跳 |
 | 奇数尺寸/最小尺寸 | ⚠️ | 各引擎明确拒绝 |
 
 ### 5.8 打包与 ABI

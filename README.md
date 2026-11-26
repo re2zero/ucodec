@@ -48,13 +48,16 @@ chain (VA-API → NVENC → SW where offered) with every hop recorded in
 | Codec | Encode | Decode |
 |---|---|---|
 | H.264 | VAAPI 8-bit, NVENC 8-bit, x264 8-bit | VAAPI 8-bit progressive, NVDEC 8/10-bit, OpenH264 8-bit |
-| HEVC | VAAPI Main 8-bit, NVENC 8-bit, x265 8/10-bit | VAAPI Main/Main10 8/10-bit, NVDEC 8/10-bit, libde265 8/10-bit |
-| VP9 | libvpx 8-bit (no NVENC VP9 encode) | VAAPI P0 8-bit / P2 10-bit, NVDEC 8/10-bit, libvpx 8/10-bit |
-| AV1 | NVENC 8-bit, SVT-AV1 8/10-bit | NVDEC 8-bit, dav1d 8/10-bit |
+| HEVC | VAAPI Main/Main10 8/10-bit, NVENC 8/10-bit, x265 8/10-bit | VAAPI Main/Main10 8/10-bit, NVDEC 8/10-bit, libde265 8/10-bit |
+| VP9 | libvpx Profile0/2 8/10-bit (no NVENC VP9 encode) | VAAPI P0 8-bit / P2 10-bit, NVDEC 8/10-bit, libvpx 8/10-bit |
+| AV1 | NVENC 8-bit (10-bit implemented, unverified - TD-32), SVT-AV1 8/10-bit | NVDEC 8-bit, dav1d 8/10-bit |
 
-Not supported: hardware 10-bit encode (VAAPI/NVENC), H.264 10-bit,
-VP9 Profile2 encode, 12-bit, 4:2:2/4:4:4,
+Not supported: H.264 10-bit, 12-bit, 4:2:2/4:4:4,
 interlaced, VP9 P1/P3, AV1 P1/P2, VA-API VP9/AV1 encode, VA-API AV1 decode.
+10-bit encode is served by x265/SVT-AV1 (software), libvpx (VP9 Profile 2),
+VAAPI (HEVC Main 10) and NVENC (HEVC Main 10 / AV1 where the driver has a
+10-bit encoder); a driver without one answers UNSUPPORTED and the chain
+continues.
 Hardware-gated gaps are tracked in [docs/TECH-DEBT.md](docs/TECH-DEBT.md);
 software/API gaps are listed in [docs/API.md](docs/API.md).
 
@@ -137,10 +140,10 @@ does not pre-announce a 1.x package name.
 
 ## Known limitations (current)
 
-- 10-bit encode is software-only (x265 HEVC / SVT-AV1); hardware 10-bit
-  encode, H.264 10-bit and VP9 Profile2 encode are outside the current
-  contract. H.264 10-bit / 12-bit / 4:2:2 / 4:4:4 / interlaced decode
-  outside the current contract.
+- 10-bit encode is served by x265 / SVT-AV1 (software), libvpx (VP9
+  Profile 2), VAAPI (HEVC Main 10) and NVENC (HEVC Main 10 / AV1 where the
+  driver exposes a 10-bit encoder). H.264 10-bit / 12-bit / 4:2:2 / 4:4:4 /
+  interlaced decode are outside the current contract.
 - VA-API VP9/AV1 encode and VA-API AV1 decode have no direct engine
   (TECH-DEBT TD-01/02/03).
 - NVDEC has no DMA-BUF export; mid-stream resolution changes are not

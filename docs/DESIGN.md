@@ -30,15 +30,14 @@ Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP9/AV1 编解码公
 |---|---|---|
 | H.264 编码 | VAAPI 8-bit 4:2:0、NVENC 8-bit | x264 8-bit |
 | H.264 解码 | VAAPI 8-bit 4:2:0 渐进、NVDEC 8/10-bit 4:2:0 | OpenH264 8-bit |
-| HEVC 编码 | VAAPI Main 8-bit、NVENC 8-bit | x265 8/10-bit |
+| HEVC 编码 | VAAPI Main/Main10 8/10-bit、NVENC 8/10-bit | x265 8/10-bit |
 | HEVC 解码 | VAAPI Main/Main10 8/10-bit 4:2:0、NVDEC 8/10-bit | libde265 8/10-bit |
-| VP9 编码 | —（NVENC 无 VP9 编码） | libvpx 8-bit |
+| VP9 编码 | —（NVENC 无 VP9 编码） | libvpx Profile0/2 8/10-bit |
 | VP9 解码 | VAAPI Profile0 8-bit / Profile2 10-bit 4:2:0、NVDEC 8/10-bit | libvpx 8/10-bit |
-| AV1 编码 | NVENC 8-bit | SVT-AV1 8/10-bit |
+| AV1 编码 | NVENC 8-bit（10-bit 实现未实证，TD-32） | SVT-AV1 8/10-bit |
 | AV1 解码 | NVDEC 8-bit（10-bit 未实证） | dav1d 8/10-bit |
 
-不在当前能力面：硬件 10-bit 编码（VAAPI/NVENC）、H.264 10-bit、
-VP9 Profile2 编码、12-bit、4:2:2/4:4:4、场编码、
+不在当前能力面：H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、
 VP9 Profile1/3、AV1 Profile1/2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。
 其中硬件门槛项登记在 [TECH-DEBT.md](TECH-DEBT.md)；非硬件缺口见
 [API.md](API.md) 的“已知限制”。
@@ -166,9 +165,9 @@ codec 行的软件引擎槽**重建一次**（P1-3）：
 
 ## 8. 已知限制（当前）
 
-- 10-bit 编码仅软件腿（x265 HEVC / SVT-AV1）；硬件 10-bit 编码、H.264
-  10-bit、VP9 Profile2 编码、12-bit/4:2:2/4:4:4、场编码、VP9 P1/P3、
-  AV1 P1/P2 不在能力面。
+- 10-bit 编码由 x265 / SVT-AV1 / libvpx（VP9 P2）/ VAAPI（HEVC
+  Main10）/ NVENC（HEVC Main10；AV1 10-bit 需驱动能力位）提供；H.264
+  10-bit、12-bit/4:2:2/4:4:4、场编码、VP9 P1/P3、AV1 P1/P2 不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
 - 解码 PTS 按显示位规则交付（超帧/show_existing/多 TU/B 帧重排），

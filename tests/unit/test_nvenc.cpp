@@ -5,9 +5,13 @@
  * software-only machines and meaningful on NVIDIA hardware. */
 #include "test_util.h"
 
+#include "parse/bitreader.h"
+#include "parse/hevc_ps.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <vector>
 
@@ -539,6 +543,88 @@ ucodec_encoder* make_nvenc_session(const ucodec_enc_config& cfg) {
     return e;
 }
 
+/* ---------------- P1-5e helpers: 10-bit stream evidence ----------------
+ *
+ * The SPS is parsed straight out of the encoded Annex-B stream: the
+ * profile_idc / bit-depth fields are the encoder's own declaration, not
+ * something inferred from the decoder's delivery face. */
+bool hevc_sps_is_main10(const std::vector<uint8_t>& stream,
+                        ucodec::parse::HevcSps* out) {
+    std::vector<ucodec::parse::RawNal> nals;
+    if (!ucodec::parse::split_annexb(
+            stream.data(), static_cast<int>(stream.size()), &nals))
+        return false;
+    ucodec::parse::HevcParamSets ps;
+    for (const ucodec::parse::RawNal& n : nals) {
+        /* split_annexb exposes the H.264 5-bit type; HEVC carries the
+         * 6-bit unit type in the first header byte, MSB-first. */
+        const int type = (n.data[0] >> 1) & 0x3f;
+        if (type != 32 /* VPS */ && type != 33 /* SPS */ &&
+            type != 34 /* PPS */)
+            continue;
+        if (n.size <= 2) continue;
+        std::vector<uint8_t> scratch;
+        const int rbsp_size = n.size - 2;
+        const uint8_t* rbsp =
+            ucodec::parse::unescape_rbsp(n.data + 2, rbsp_size, &scratch);
+        const int unescaped = scratch.empty()
+                                  ? rbsp_size
+                                  : static_cast<int>(scratch.size());
+        ucodec::parse::BitReader rb(rbsp, unescaped);
+        /* The store mirrors FFmpeg: an SPS needs its VPS present. */
+        if (type == 32) ps.put_vps(&rb);
+        else if (type == 34) ps.put_pps(&rb);
+        else if (!ps.put_sps(&rb)) return false;
+    }
+    const ucodec::parse::HevcSps* sps = ps.sps(0);
+    if (!sps) return false;
+    *out = *sps;
+    return sps->ptl.profile_idc == 2 && sps->bit_depth == 10 &&
+           sps->bit_depth_chroma == 10;
+}
+
+/* Decode all packets through the codec's software engine (prefer_hw=0):
+ * the 10-bit delivery face is YUV420P10 and independent of the GPU. */
+std::vector<FrameSink::Frame> decode_sw_frames(
+    const char* codec, const std::vector<Packet>& packets) {
+    ucodec_dec_config dc{};
+    dc.codec = codec;
+    dc.prefer_hw = 0;
+    dc.allow_sw_fallback = 1;
+    dc.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    FrameSink fs;
+    if (ucodec_decoder_create(&dc, &d) != UCODEC_OK) return fs.frames;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (const auto& p : packets)
+        ucodec_decoder_decode(d, p.bytes.data(),
+                              static_cast<int>(p.bytes.size()), p.pts);
+    ucodec_decoder_flush(d);
+    ucodec_decoder_destroy(d);
+    return fs.frames;
+}
+
+double psnr10(const uint8_t* a, int stride_a, const uint8_t* b, int stride_b,
+              int w, int h) {
+    auto sample = [](const uint8_t* p) {
+        return static_cast<uint16_t>(p[0] |
+                                     (static_cast<uint16_t>(p[1]) << 8));
+    };
+    double mse = 0.0;
+    for (int row = 0; row < h; ++row) {
+        const uint8_t* pa = a + static_cast<size_t>(row) * stride_a;
+        const uint8_t* pb = b + static_cast<size_t>(row) * stride_b;
+        for (int x = 0; x < w; ++x) {
+            const double d = static_cast<double>(sample(pa + 2 * x)) -
+                             static_cast<double>(sample(pb + 2 * x));
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>(w) * h;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10((1023.0 * 1023.0) / mse);
+}
+
 } // namespace
 
 TEST(Nvenc, RuntimeFallbackLowLatency) {
@@ -863,4 +949,86 @@ TEST(Nvenc, RuntimeFallbackKeepsLiveBitrate) {
     EXPECT_GT(high, low * 2)
         << "the rebuilt session kept the create-time target: low=" << low
         << " high=" << high;
+}
+
+/* ---------------- P1-5e: HEVC Main10 on NVENC ----------------
+ *
+ * The 10-bit session is gated by the driver's own capability bit
+ * (NV_ENC_CAPS_SUPPORT_10BIT_ENCODE); a GPU without it answers
+ * UNSUPPORTED at create and the chain falls through. Three independent
+ * checks on the output: the SPS declares profile_idc 2 / bit_depth 10,
+ * a software decode delivers every pts as YUV420P10, and per-plane PSNR
+ * against the 10-bit source stays above the lossy threshold. Inputs
+ * alternate between the planar and P010 faces. */
+TEST(Nvenc, HevcTenBitRoundtrip) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_enc_config c = enc_cfg("hevc");
+    c.bit_depth = 10;
+    c.bitrate = 2000000;
+    ucodec_encoder* e = nullptr;
+    if (ucodec_encoder_create(&c, &e) != UCODEC_OK)
+        GTEST_SKIP() << "GPU has no 10-bit hevc nvenc encoder";
+    if (ucodec_encoder_get_path(e) != UCODEC_PATH_NVENC) {
+        const std::string why = ucodec_encoder_get_path_reason(e);
+        ucodec_encoder_destroy(e);
+        GTEST_SKIP() << "nvenc slot not taken: " << why;
+    }
+
+    constexpr int kFrames = 8;
+    constexpr int kWidth = 320, kHeight = 240;
+    Yuv10Frame yuv;
+    yuv.alloc(kWidth, kHeight);
+    P010Frame p010;
+    PacketSink sink;
+    for (int i = 0; i < kFrames; ++i) {
+        yuv.fill(i);
+        const ucodec_frame* f = &yuv.frame;
+        if (i % 2) {
+            p010.from(yuv);
+            f = &p010.frame;
+        }
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, f, PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    ASSERT_FALSE(sink.packets.empty());
+    EXPECT_EQ(1, sink.packets.front().key);
+
+    std::vector<uint8_t> stream;
+    for (const auto& p : sink.packets)
+        stream.insert(stream.end(), p.bytes.begin(), p.bytes.end());
+    ucodec::parse::HevcSps sps;
+    ASSERT_TRUE(hevc_sps_is_main10(stream, &sps))
+        << "encoded stream does not declare HEVC Main 10";
+    EXPECT_EQ(2, sps.ptl.profile_idc);
+    EXPECT_EQ(10, sps.bit_depth);
+
+    const auto frames = decode_sw_frames("hevc", sink.packets);
+    ASSERT_EQ(static_cast<size_t>(kFrames), frames.size());
+    std::vector<int> seen(kFrames, 0);
+    for (const auto& f : frames) {
+        EXPECT_EQ(UCODEC_FMT_YUV420P10, f.format);
+        ASSERT_GE(f.pts, 0);
+        ASSERT_LT(f.pts, kFrames);
+        yuv.fill(static_cast<int>(f.pts));
+        const int cw = kWidth / 2, ch = kHeight / 2;
+        EXPECT_GT(psnr10(f.planes[0].data(), f.linesize[0], yuv.y.data(),
+                         kWidth * 2, kWidth, kHeight),
+                  32.0)
+            << "Y pts " << f.pts;
+        EXPECT_GT(psnr10(f.planes[1].data(), f.linesize[1], yuv.u.data(),
+                         cw * 2, cw, ch),
+                  32.0)
+            << "U pts " << f.pts;
+        EXPECT_GT(psnr10(f.planes[2].data(), f.linesize[2], yuv.v.data(),
+                         cw * 2, cw, ch),
+                  32.0)
+            << "V pts " << f.pts;
+        seen[static_cast<size_t>(f.pts)] = 1;
+    }
+    for (int i = 0; i < kFrames; ++i)
+        EXPECT_TRUE(seen[static_cast<size_t>(i)]) << "missing pts " << i;
 }

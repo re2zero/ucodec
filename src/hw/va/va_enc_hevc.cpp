@@ -11,6 +11,14 @@
  * VBR. Packed VPS/SPS/PPS are emitted at every IDR, the packed slice
  * header every picture.
  *
+ * P1-5d 10-bit: a bit_depth=10 session selects VAProfileHEVCMain10,
+ * P010 surfaces/VAImages (VA_RT_FORMAT_YUV420_10), profile_idc 2 in
+ * the packed VPS/SPS PTL (with the Main 10 constraint-flag branch) and
+ * bit_depth_minus8 = 2 in the SPS + VA sequence buffer. RAM input is
+ * P010 (pass-through) or YUV420P10 (shifted left 6 + interleaved);
+ * dmabuf input is DRM_FORMAT_P010. A driver without the Main 10 encode
+ * entrypoint refuses at create with UCODEC_ERR_UNSUPPORTED.
+ *
  * Flow per frame mirrors va_enc_h264.cpp (libavutil/vaapi_encode.c
  * shape): upload or import the input surface -> render misc/seq
  * params, picture params, packed headers (VPS/SPS/PPS at IDR) + slice
@@ -38,6 +46,7 @@
 #include <vector>
 
 #include "bitwriter.h"
+#include "va_stage.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -87,27 +96,46 @@ void nal_header(BitWriter& w, int type) {
     w.u(1, 3);          /* nuh_temporal_id_plus1 */
 }
 
-/* profile_tier_level(profile_present=1, level_present=1), Main profile,
- * single sub-layer (max_sub_layers_minus1 == 0). */
-void profile_tier_level(BitWriter& w, int level_idc) {
-    w.u(0, 2);  /* general_profile_space */
-    w.u1(0);    /* general_tier_flag */
-    w.u(1, 5);  /* general_profile_idc = Main */
+/* profile_tier_level(profile_present=1, level_present=1), single
+ * sub-layer (max_sub_layers_minus1 == 0). profile_idc 1 = Main,
+ * 2 = Main 10 (P1-5d). */
+void profile_tier_level(BitWriter& w, int level_idc, int profile_idc) {
+    w.u(0, 2); /* general_profile_space */
+    w.u1(0);   /* general_tier_flag */
+    w.u(static_cast<uint32_t>(profile_idc), 5); /* general_profile_idc */
     /* general_profile_compatibility_flag[1] (Main) and [2] (Main 10). */
     w.u(0x60000000u, 32);
-    w.u1(1);    /* general_progressive_source_flag */
-    w.u1(0);    /* general_interlaced_source_flag */
-    w.u1(1);    /* general_non_packed_constraint_flag */
-    w.u1(1);    /* general_frame_only_constraint_flag */
-    /* Main profile takes the reserved_zero_43bits branch, then the
-     * single general_inbld_flag/reserved bit. */
-    w.u(0, 32);
-    w.u(0, 11);
-    w.u1(0);
+    w.u1(1); /* general_progressive_source_flag */
+    w.u1(0); /* general_interlaced_source_flag */
+    w.u1(1); /* general_non_packed_constraint_flag */
+    w.u1(1); /* general_frame_only_constraint_flag */
+    if (profile_idc == 2) {
+        /* Main 10 takes the 9-constraint-flag branch (43 bits total:
+         * 9 flags + reserved_zero_34bits), then the inbld bit. The
+         * values are the profile's own limits: <=12/<=10-bit,
+         * 4:2:0, not monochrome, not intra-only. */
+        w.u1(1); /* general_max_12bit_constraint_flag */
+        w.u1(1); /* general_max_10bit_constraint_flag */
+        w.u1(0); /* general_max_8bit_constraint_flag */
+        w.u1(0); /* general_max_422chroma_constraint_flag */
+        w.u1(1); /* general_max_420chroma_constraint_flag */
+        w.u1(0); /* general_max_monochrome_constraint_flag */
+        w.u1(0); /* general_intra_constraint_flag */
+        w.u1(0); /* general_one_picture_only_constraint_flag */
+        w.u1(0); /* general_lower_bit_rate_constraint_flag */
+        w.u(0, 32); /* reserved_zero_34bits */
+        w.u(0, 2);
+    } else {
+        /* Main profile takes the reserved_zero_43bits branch, then the
+         * single general_inbld_flag/reserved bit. */
+        w.u(0, 32);
+        w.u(0, 11);
+    }
+    w.u1(0); /* general_inbld_flag */
     w.u(static_cast<uint32_t>(level_idc), 8); /* general_level_idc */
 }
 
-std::vector<uint8_t> write_vps(int level_idc) {
+std::vector<uint8_t> write_vps(int level_idc, int profile_idc) {
     BitWriter w;
     nal_header(w, 32); /* VPS */
     w.u(0, 4);         /* vps_video_parameter_set_id */
@@ -117,7 +145,7 @@ std::vector<uint8_t> write_vps(int level_idc) {
     w.u(0, 3);         /* vps_max_sub_layers_minus1 */
     w.u1(1);           /* vps_temporal_id_nesting_flag */
     w.u(0xffff, 16);   /* vps_reserved_0xffff_16bits */
-    profile_tier_level(w, level_idc);
+    profile_tier_level(w, level_idc, profile_idc);
     w.u1(0);           /* vps_sub_layer_ordering_info_present_flag */
     w.ue(1);           /* vps_max_dec_pic_buffering_minus1 (ref + cur) */
     w.ue(0);           /* vps_max_num_reorder_pics */
@@ -131,13 +159,14 @@ std::vector<uint8_t> write_vps(int level_idc) {
 }
 
 std::vector<uint8_t> write_sps(int width, int height, int disp_w,
-                               int disp_h, int fps, int level_idc) {
+                               int disp_h, int fps, int level_idc,
+                               int profile_idc, int bit_depth) {
     BitWriter w;
     nal_header(w, 33); /* SPS */
     w.u(0, 4);         /* sps_video_parameter_set_id */
     w.u(0, 3);         /* sps_max_sub_layers_minus1 */
     w.u1(1);           /* sps_temporal_id_nesting_flag */
-    profile_tier_level(w, level_idc);
+    profile_tier_level(w, level_idc, profile_idc);
     w.ue(0);           /* sps_seq_parameter_set_id */
     w.ue(1);           /* chroma_format_idc = 4:2:0 */
     w.ue(static_cast<uint32_t>(width));
@@ -155,8 +184,8 @@ std::vector<uint8_t> write_sps(int width, int height, int disp_w,
     } else {
         w.u1(0);       /* conformance_window_flag */
     }
-    w.ue(0);           /* bit_depth_luma_minus8 */
-    w.ue(0);           /* bit_depth_chroma_minus8 */
+    w.ue(static_cast<uint32_t>(bit_depth - 8)); /* bit_depth_luma_minus8 */
+    w.ue(static_cast<uint32_t>(bit_depth - 8)); /* bit_depth_chroma_minus8 */
     w.ue(4);           /* log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits) */
     w.u1(0);           /* sps_sub_layer_ordering_info_present_flag */
     w.ue(1);           /* sps_max_dec_pic_buffering_minus1 */
@@ -272,13 +301,9 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "direct va encoder serves hevc only");
         }
-        if (cfg_.bit_depth != 8) {
-            /* P1-5d (HEVC Main10: Main10 profile/config, P010 surfaces,
-             * bit-depth fields in VPS/SPS/PPS) is not landed. Refuse the
-             * depth instead of encoding 8-bit. */
+        if (cfg_.bit_depth != 8 && cfg_.bit_depth != 10) {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
-                        "direct va encoder encodes 8-bit hevc Main only "
-                        "(P1-5d not implemented)");
+                        "direct va encoder serves 8/10-bit hevc only");
         }
         if (cfg_.width <= 0 || cfg_.height <= 0 || cfg_.fps <= 0 ||
             cfg_.bitrate <= 0) {
@@ -304,7 +329,34 @@ public:
         }
 
         level_ = guess_level(cfg_.width, cfg_.height, cfg_.fps);
-        profile_ = VAProfileHEVCMain;
+        /* P1-5d: 10-bit 4:2:0 sessions ride HEVC Main 10. The profile
+         * picks the config attributes, the surface format and the
+         * packed VPS/SPS profile/bit-depth fields. */
+        profile_ = cfg_.bit_depth == 10 ? VAProfileHEVCMain10
+                                        : VAProfileHEVCMain;
+        /* Capability absence is UNSUPPORTED, not a path failure: a
+         * driver without the profile's encode entrypoint (e.g. an old
+         * VA stack without Main 10 encode) makes the create chain move
+         * on with an honest status. */
+        {
+            VAEntrypoint entries[16]{};
+            int n_entries = 0;
+            if (vaQueryConfigEntrypoints(dpy_, profile_, entries,
+                                         &n_entries) != VA_STATUS_SUCCESS) {
+                return fail(reason, UCODEC_ERR_HW_FAILED,
+                            "vaQueryConfigEntrypoints failed");
+            }
+            bool has_slice = false;
+            for (int i = 0; i < n_entries; ++i)
+                if (entries[i] == VAEntrypointEncSlice) has_slice = true;
+            if (!has_slice) {
+                return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                            cfg_.bit_depth == 10
+                                ? "driver has no HEVC Main 10 encode "
+                                  "entrypoint"
+                                : "driver has no HEVC encode entrypoint");
+            }
+        }
         const VAEntrypoint entry = VAEntrypointEncSlice;
         VAConfigAttrib attrs[3]{};
         attrs[0].type = VAConfigAttribRateControl;
@@ -349,14 +401,18 @@ public:
         sattr[0].type = VASurfaceAttribPixelFormat;
         sattr[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
         sattr[0].value.type = VAGenericValueTypeInteger;
-        sattr[0].value.value.i = VA_FOURCC_NV12;
+        sattr[0].value.value.i =
+            cfg_.bit_depth == 10 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
         sattr[1].type = VASurfaceAttribUsageHint;
         sattr[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
         sattr[1].value.type = VAGenericValueTypeInteger;
         sattr[1].value.value.i = VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER;
+        const unsigned rt_format =
+            cfg_.bit_depth == 10 ? VA_RT_FORMAT_YUV420_10
+                                 : VA_RT_FORMAT_YUV420;
         for (int pool : {0, 1}) {
             VASurfaceID* ids = pools_[pool];
-            if (vaCreateSurfaces(dpy_, VA_RT_FORMAT_YUV420, surface_w_,
+            if (vaCreateSurfaces(dpy_, rt_format, surface_w_,
                                  surface_h_, ids, kPoolSize, sattr, 2) !=
                 VA_STATUS_SUCCESS) {
                 return fail(reason, UCODEC_ERR_HW_FAILED,
@@ -392,6 +448,8 @@ public:
     }
 
     bool accepts_format(int fmt) const override {
+        if (cfg_.bit_depth == 10) /* P1-5d: P010/planar 16-bit input */
+            return fmt == UCODEC_FMT_P010 || fmt == UCODEC_FMT_YUV420P10;
         return fmt == UCODEC_FMT_NV12 || fmt == UCODEC_FMT_YUV420P;
     }
 
@@ -407,7 +465,13 @@ public:
             return UCODEC_ERR_INVALID_ARG;
         }
         if (cfg_.width % 2 || cfg_.height % 2) {
-            err_ = "va encoder requires even dimensions (nv12)";
+            err_ = "va encoder requires even dimensions (4:2:0)";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (cfg_.bit_depth == 10 &&
+            (!frame->data[1] ||
+             (frame->format == UCODEC_FMT_YUV420P10 && !frame->data[2]))) {
+            err_ = "10-bit va input needs all planes";
             return UCODEC_ERR_INVALID_ARG;
         }
 
@@ -418,12 +482,17 @@ public:
     }
 
     /* Zero-copy input: the dmabuf is imported as a VA surface through
-     * the prime2/legacy shapes and fed into the pipeline directly. */
+     * the prime2/legacy shapes and fed into the pipeline directly.
+     * P1-5d: a 10-bit session imports DRM_FORMAT_P010 (the same
+     * semi-planar layout its RAM face takes); any other depth/format
+     * pairing is refused, never converted behind the caller's back. */
     ucodec_status encode_dmabuf(const ucodec_dmabuf_frame* in, PacketCb cb,
                                 void* user) override {
         if (!in) return UCODEC_ERR_INVALID_ARG;
-        if (in->drm_format != 0x3231564e /* DRM_FORMAT_NV12 */ ||
-            in->plane_count != 2)
+        const bool ten_bit = cfg_.bit_depth == 10;
+        const uint32_t want_fmt = ten_bit ? 0x30313050u /* DRM_FORMAT_P010 */
+                                          : 0x3231564eu /* DRM_FORMAT_NV12 */;
+        if (in->drm_format != want_fmt || in->plane_count != 2)
             return UCODEC_ERR_UNSUPPORTED;
         if (in->fd[0] < 0 || in->fd[1] < 0)
             return UCODEC_ERR_INVALID_ARG;
@@ -436,12 +505,15 @@ public:
             err_ = "frame size does not match encoder config";
             return UCODEC_ERR_INVALID_ARG;
         }
+        const unsigned fourcc = ten_bit ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+        const unsigned rt_format =
+            ten_bit ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
 
         VASurfaceAttrib attrs[3]{};
         for (int i = 0; i < 3; ++i) attrs[i].flags = VA_SURFACE_ATTRIB_SETTABLE;
         attrs[0].type = VASurfaceAttribPixelFormat;
         attrs[0].value.type = VAGenericValueTypeInteger;
-        attrs[0].value.value.i = VA_FOURCC_NV12;
+        attrs[0].value.value.i = static_cast<int>(fourcc);
         attrs[1].type = VASurfaceAttribMemoryType;
         attrs[1].value.type = VAGenericValueTypeInteger;
         attrs[2].type = VASurfaceAttribExternalBufferDescriptor;
@@ -451,7 +523,7 @@ public:
         VAStatus st = VA_STATUS_SUCCESS;
         if (in->modifier != 0) {
             VADRMPRIMESurfaceDescriptor prime{};
-            prime.fourcc = VA_FOURCC_NV12;
+            prime.fourcc = fourcc;
             prime.width = static_cast<uint32_t>(surface_w_);
             prime.height = static_cast<uint32_t>(surface_h_);
             prime.num_objects = 1;
@@ -460,7 +532,7 @@ public:
                 in->offset[1] + in->stride[1] * (surface_h_ / 2));
             prime.objects[0].drm_format_modifier = in->modifier;
             prime.num_layers = 1;
-            prime.layers[0].drm_format = 0x3231564e;
+            prime.layers[0].drm_format = in->drm_format;
             prime.layers[0].num_planes = 2;
             prime.layers[0].object_index[0] = 0;
             prime.layers[0].object_index[1] = 0;
@@ -471,13 +543,13 @@ public:
             attrs[1].value.value.i = static_cast<int>(
                 VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2);
             attrs[2].value.value.p = &prime;
-            st = vaCreateSurfaces(dpy_, VA_RT_FORMAT_YUV420, surface_w_,
-                                  surface_h_, &surface, 1, attrs, 3);
+            st = vaCreateSurfaces(dpy_, rt_format, surface_w_, surface_h_,
+                                  &surface, 1, attrs, 3);
         }
         if (st != VA_STATUS_SUCCESS) {
             const uintptr_t fd_up = static_cast<uintptr_t>(in->fd[0]);
             VASurfaceAttribExternalBuffers ext{};
-            ext.pixel_format = VA_FOURCC_NV12;
+            ext.pixel_format = fourcc;
             ext.width = static_cast<uint32_t>(surface_w_);
             ext.height = static_cast<uint32_t>(surface_h_);
             ext.num_planes = 2;
@@ -492,8 +564,8 @@ public:
             attrs[1].value.value.i = static_cast<int>(
                 VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME);
             attrs[2].value.value.p = &ext;
-            st = vaCreateSurfaces(dpy_, VA_RT_FORMAT_YUV420, surface_w_,
-                                  surface_h_, &surface, 1, attrs, 3);
+            st = vaCreateSurfaces(dpy_, rt_format, surface_w_, surface_h_,
+                                  &surface, 1, attrs, 3);
             if (st != VA_STATUS_SUCCESS) {
                 err_ = std::string("dmabuf import: ") + vaErrorStr(st);
                 ULOG_WARN("va-hevc: %s", err_.c_str());
@@ -552,10 +624,18 @@ private:
     }
 
     ucodec_status upload_frame(const ucodec_frame* frame, VASurfaceID dst) {
+        const bool ten_bit = cfg_.bit_depth == 10;
         VAImageFormat fmt{};
-        fmt.fourcc = VA_FOURCC_NV12;
-        fmt.byte_order = VA_LSB_FIRST;
-        fmt.bits_per_pixel = 12;
+        if (ten_bit) {
+            /* P1-5d: iHD's P010 encode-image shape (2 bytes/sample,
+             * 10 bits in the high bits, interleaved UV), queried from
+             * the driver like the decode staging does. */
+            fmt = va_stage::image_format_for(dpy_, 10);
+        } else {
+            fmt.fourcc = VA_FOURCC_NV12;
+            fmt.byte_order = VA_LSB_FIRST;
+            fmt.bits_per_pixel = 12;
+        }
         VAImage image{};
         image.image_id = VA_INVALID_ID;
         if (vaCreateImage(dpy_, &fmt, cfg_.width, cfg_.height, &image) !=
@@ -571,20 +651,59 @@ private:
         }
         uint8_t* y = static_cast<uint8_t*>(mapped) + image.offsets[0];
         uint8_t* uv = static_cast<uint8_t*>(mapped) + image.offsets[1];
-        if (frame->format == UCODEC_FMT_NV12) {
+        if (!ten_bit) {
+            if (frame->format == UCODEC_FMT_NV12) {
+                for (int yrow = 0; yrow < cfg_.height; ++yrow)
+                    std::memcpy(y + yrow * image.pitches[0],
+                                frame->data[0] + yrow * frame->linesize[0],
+                                static_cast<size_t>(cfg_.width));
+                for (int uvrow = 0; uvrow < cfg_.height / 2; ++uvrow)
+                    std::memcpy(uv + uvrow * image.pitches[1],
+                                frame->data[1] + uvrow * frame->linesize[1],
+                                static_cast<size_t>(cfg_.width));
+            } else {
+                for (int yrow = 0; yrow < cfg_.height; ++yrow)
+                    std::memcpy(y + yrow * image.pitches[0],
+                                frame->data[0] + yrow * frame->linesize[0],
+                                static_cast<size_t>(cfg_.width));
+                for (int uvrow = 0; uvrow < cfg_.height / 2; ++uvrow) {
+                    uint8_t* d = uv + uvrow * image.pitches[1];
+                    const uint8_t* u =
+                        frame->data[1] + uvrow * frame->linesize[1];
+                    const uint8_t* v =
+                        frame->data[2] + uvrow * frame->linesize[2];
+                    for (int x = 0; x < cfg_.width / 2; ++x) {
+                        d[2 * x] = u[x];
+                        d[2 * x + 1] = v[x];
+                    }
+                }
+            }
+        } else if (frame->format == UCODEC_FMT_P010) {
+            /* P010 is the image layout already: 2 bytes/sample with the
+             * 10 significant bits in the high bits, UV interleaved. */
+            const size_t row_bytes = static_cast<size_t>(cfg_.width) * 2;
             for (int yrow = 0; yrow < cfg_.height; ++yrow)
                 std::memcpy(y + yrow * image.pitches[0],
                             frame->data[0] + yrow * frame->linesize[0],
-                            static_cast<size_t>(cfg_.width));
+                            row_bytes);
             for (int uvrow = 0; uvrow < cfg_.height / 2; ++uvrow)
                 std::memcpy(uv + uvrow * image.pitches[1],
                             frame->data[1] + uvrow * frame->linesize[1],
-                            static_cast<size_t>(cfg_.width));
+                            row_bytes);
         } else {
-            for (int yrow = 0; yrow < cfg_.height; ++yrow)
-                std::memcpy(y + yrow * image.pitches[0],
-                            frame->data[0] + yrow * frame->linesize[0],
-                            static_cast<size_t>(cfg_.width));
+            /* UCODEC_FMT_YUV420P10 (10 bits in the LOW bits, planar) ->
+             * P010 staging: shift left by 6, interleave U/V. */
+            for (int yrow = 0; yrow < cfg_.height; ++yrow) {
+                uint8_t* d = y + yrow * image.pitches[0];
+                const uint8_t* s =
+                    frame->data[0] + yrow * frame->linesize[0];
+                for (int x = 0; x < cfg_.width; ++x) {
+                    uint16_t v = 0;
+                    std::memcpy(&v, s + 2 * x, sizeof(v));
+                    v = static_cast<uint16_t>(v << 6);
+                    std::memcpy(d + 2 * x, &v, sizeof(v));
+                }
+            }
             for (int uvrow = 0; uvrow < cfg_.height / 2; ++uvrow) {
                 uint8_t* d = uv + uvrow * image.pitches[1];
                 const uint8_t* u =
@@ -592,8 +711,13 @@ private:
                 const uint8_t* v =
                     frame->data[2] + uvrow * frame->linesize[2];
                 for (int x = 0; x < cfg_.width / 2; ++x) {
-                    d[2 * x] = u[x];
-                    d[2 * x + 1] = v[x];
+                    uint16_t su = 0, sv = 0;
+                    std::memcpy(&su, u + 2 * x, sizeof(su));
+                    std::memcpy(&sv, v + 2 * x, sizeof(sv));
+                    su = static_cast<uint16_t>(su << 6);
+                    sv = static_cast<uint16_t>(sv << 6);
+                    std::memcpy(d + 4 * x, &su, sizeof(su));
+                    std::memcpy(d + 4 * x + 2, &sv, sizeof(sv));
                 }
             }
         }
@@ -615,6 +739,9 @@ private:
         const bool idr = force_idr || ::getenv("UCODEC_VA_ALLIDR") != nullptr ||
                          frame_num_ == 0 || frames_since_idr_ >= gop();
         const int poc = idr ? 0 : (prev_poc_ + 1) & 0xff;
+        const int profile_idc = cfg_.bit_depth == 10 ? 2 : 1; /* Main/Main10 */
+        const uint8_t depth_minus8 =
+            static_cast<uint8_t>(cfg_.bit_depth - 8);
         std::vector<VABufferID> bufs;
         auto cleanup = [&]() {
             for (VABufferID id : bufs)
@@ -648,7 +775,8 @@ private:
 
         {
             VAEncSequenceParameterBufferHEVC vseq{};
-            vseq.general_profile_idc = 1; /* Main */
+            vseq.general_profile_idc =
+                static_cast<uint8_t>(profile_idc); /* Main / Main 10 */
             vseq.general_level_idc = static_cast<uint8_t>(level_);
             vseq.general_tier_flag = 0; /* Main tier */
             vseq.intra_period = static_cast<uint32_t>(gop());
@@ -660,8 +788,8 @@ private:
             vseq.pic_height_in_luma_samples =
                 static_cast<uint16_t>(surface_h_);
             vseq.seq_fields.bits.chroma_format_idc = 1;
-            vseq.seq_fields.bits.bit_depth_luma_minus8 = 0;
-            vseq.seq_fields.bits.bit_depth_chroma_minus8 = 0;
+            vseq.seq_fields.bits.bit_depth_luma_minus8 = depth_minus8;
+            vseq.seq_fields.bits.bit_depth_chroma_minus8 = depth_minus8;
             vseq.seq_fields.bits.strong_intra_smoothing_enabled_flag = 1;
             vseq.seq_fields.bits.amp_enabled_flag = 1;
             vseq.seq_fields.bits.sample_adaptive_offset_enabled_flag = 0;
@@ -757,10 +885,12 @@ private:
             /* VAEncPackedHeaderSequence carries the complete parameter
              * set: VPS + SPS + PPS concatenated (the FFmpeg VAAPI shape,
              * and what iHD expects). */
-            std::vector<uint8_t> seq = with_sc(write_vps(level_));
+            std::vector<uint8_t> seq =
+                with_sc(write_vps(level_, profile_idc));
             const std::vector<uint8_t> sps =
                 with_sc(write_sps(surface_w_, surface_h_, cfg_.width,
-                                  cfg_.height, cfg_.fps, level_));
+                                  cfg_.height, cfg_.fps, level_, profile_idc,
+                                  cfg_.bit_depth));
             const std::vector<uint8_t> pps = with_sc(write_pps());
             seq.insert(seq.end(), sps.begin(), sps.end());
             seq.insert(seq.end(), pps.begin(), pps.end());

@@ -98,16 +98,27 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
   - **x265**：HEVC 8/10-bit（multilib `x265_api_get(10)`；链接的库没有
     10-bit API 时 10-bit 请求诚实 `UNSUPPORTED`）。
   - **SVT-AV1**：AV1 8/10-bit（`encoder_bit_depth=10`、`EB_TEN_BIT`）。
-  - VAAPI（h264/hevc）、NVENC、x264、libvpx：目前只服务 8-bit，10-bit
-    请求逐引擎诚实 `UNSUPPORTED`（P1-5c/d/e 未落地）；h264 与 vp9 的
-    10-bit 创建因此整体返回 `UNSUPPORTED`。
+  - **libvpx（vpx-vp9）**：VP9 Profile2 8/10-bit（`g_profile=2`、
+    `VPX_IMG_FMT_I42016`、`VPX_CODEC_USE_HIGHBITDEPTH`）；链接库无
+    `CONFIG_VP9_HIGHBITDEPTH` 时 10-bit 请求 `UNSUPPORTED`。
+  - **VAAPI（hevc）**：HEVC Main/Main10 8/10-bit（P010 surface/VAImage，
+    打包 VPS/SPS 位深字段）；驱动无 Main10 编码入口时 `UNSUPPORTED`，
+    链继续。
+  - **NVENC（hevc/av1）**：HEVC Main/Main10 与 AV1 Main 8/10-bit；
+    `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` 为 0 时 `UNSUPPORTED`
+    （P600 实测 HEVC 10-bit=1、H.264 10-bit=0、无 AV1 编码器；AV1
+    10-bit 路径已实现但未在 Ada 实证，TD-32）。
+  - x264 与 H.264 10-bit 不在契约：h264 的 10-bit 创建整体
+    `UNSUPPORTED`。
 - 8-bit 会话拒绝 P010/YUV420P10；10-bit 会话拒绝 YUV420P/NV12。
 
 ### DMA-BUF 输入
 
-`encode_dmabuf` 当前仅 VAAPI 会话支持：`DRM_FORMAT_NV12`、`plane_count==2`、
-所有 plane 共享同一 fd、尺寸与会话一致。成功时零拷贝导入；多 object/非
-NV12 → `UNSUPPORTED`；结构坏输入 → `INVALID_ARG`；导入失败 →
+`encode_dmabuf` 当前仅 VAAPI 会话支持：8-bit 会话收 `DRM_FORMAT_NV12`，
+10-bit 会话收 `DRM_FORMAT_P010`（二者都是 2 plane 半平面形）；要求
+`plane_count==2`、所有 plane 共享同一 fd、尺寸与会话一致。成功时零拷贝
+导入；格式与会话位深不匹配/多 object → `UNSUPPORTED`；结构坏输入 →
+`INVALID_ARG`；导入失败 →
 `UCODEC_ERR_DMABUF`。SW/NVENC 返回 `UNSUPPORTED`，不隐式下载。
 
 ### 关键帧请求（P1-1）
@@ -339,8 +350,8 @@ YUV422P/YUV420P10=3、BGRA=1、未知=0。
 |---|---|---|
 | `UCODEC_FMT_YUV420P` | 软解/VA RAM | 软编/硬编 |
 | `UCODEC_FMT_NV12` | VA/NV RAM | x264/VA/NV 编码 |
-| `UCODEC_FMT_P010` | VA/NV 10-bit | x265/SVT-AV1 10-bit 会话（转换） |
-| `UCODEC_FMT_YUV420P10` | 软解 10-bit | x265/SVT-AV1 10-bit 会话（直通） |
+| `UCODEC_FMT_P010` | VA/NV 10-bit | x265/SVT-AV1/libvpx 10-bit 会话（转换）、VA(hevc)/NVENC 10-bit 会话（直通） |
+| `UCODEC_FMT_YUV420P10` | 软解 10-bit | x265/SVT-AV1/libvpx 10-bit 会话（直通）、VA(hevc)/NVENC 10-bit 会话（转换） |
 | `UCODEC_FMT_BGRA/YUV422P/NV16` | 无 | 无（保留枚举，待清理/实现） |
 
 `ucodec_dmabuf_frame`：per-plane `fd[4]`、`plane_count`、`offset/stride`、
@@ -383,9 +394,9 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
 
 ## 已知限制（当前）
 
-- 10-bit 编码目前只有软件腿（x265 HEVC / SVT-AV1）；H.264 10-bit、
-  libvpx VP9 Profile2 编码（P1-5c）、VAAPI/NVENC 10-bit 编码
-  （P1-5d/e）、12-bit、4:2:2/4:4:4、场编码、VP9 P1/P3、AV1 P1/P2
+- 10-bit 编码由 x265（HEVC）、SVT-AV1（AV1）、libvpx（VP9 Profile2）、
+  VAAPI（HEVC Main10）与 NVENC（HEVC Main10 / AV1，按驱动能力位）提供；
+  H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、VP9 P1/P3、AV1 P1/P2
   不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。

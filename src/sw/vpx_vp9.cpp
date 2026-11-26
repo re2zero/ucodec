@@ -12,6 +12,15 @@
  * realtime/good per the codec row's option lists. Decoder = vpx
  * defaults + threads, NULL-decode drains (libvpxdec.c shape).
  *
+ * P1-5c 10-bit: VP9 Profile 2. libvpx needs the profile set explicitly
+ * (its default profile 0 refuses high-bit-depth input at enc_init -
+ * measured 2026-11-26), g_bit_depth/g_input_bit_depth 10 and
+ * VPX_CODEC_USE_HIGHBITDEPTH; frames are wrapped as I42016 (planar
+ * 16-bit, 10 significant bits in the LOW bits). UCODEC_FMT_P010 (10
+ * bits in the high bits, interleaved UV) is converted into a planar
+ * staging buffer. A linked libvpx without CONFIG_VP9_HIGHBITDEPTH
+ * lacks VPX_CODEC_CAP_HIGHBITDEPTH and refuses the depth honestly.
+ *
  * P1-2 bitrate retarget: vpx_codec_enc_config_set() applies
  * rc_target_bitrate in place (measured 2026-11-25: the next window
  * follows the new target, pts/DPB continue, no forced key frame).
@@ -70,12 +79,21 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "vpx engine serves vp9 only");
         }
-        if (cfg_.bit_depth != 8) {
-            /* P1-5c (VP9 Profile2 encode via VPX_IMG_FMT_I42016) is not
-             * landed: refuse the depth instead of encoding 8-bit. */
+        if (cfg_.bit_depth != 8 && cfg_.bit_depth != 10) {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
-                        "vpx engine encodes 8-bit vp9 only (P1-5c not "
-                        "implemented)");
+                        "vpx engine serves 8/10-bit vp9 only");
+        }
+        /* P1-5c: VP9 Profile 2 is the 10-bit 4:2:0 profile. libvpx
+         * requires the profile to be set explicitly - its default
+         * profile 0 refuses high-bit-depth input at enc_init ("Codec
+         * high bit-depth not supported in profile < 2", probe
+         * 2026-11-26). A build without CONFIG_VP9_HIGHBITDEPTH lacks
+         * the capability flag and is refused honestly. */
+        if (cfg_.bit_depth == 10 &&
+            !(vpx_codec_get_caps(vpx_codec_vp9_cx()) &
+              VPX_CODEC_CAP_HIGHBITDEPTH)) {
+            return fail(reason, UCODEC_ERR_UNSUPPORTED,
+                        "linked libvpx has no high-bit-depth vp9 encoder");
         }
         vpx_codec_err_t err = vpx_codec_enc_config_default(
             vpx_codec_vp9_cx(), &enccfg_, 0);
@@ -83,6 +101,11 @@ public:
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         std::string("enc_config_default: ") +
                             vpx_codec_err_to_string(err));
+        }
+        if (cfg_.bit_depth == 10) {
+            enccfg_.g_profile = 2; /* Profile 2: 10-bit 4:2:0 */
+            enccfg_.g_bit_depth = VPX_BITS_10;
+            enccfg_.g_input_bit_depth = 10;
         }
         enccfg_.g_w = static_cast<unsigned int>(cfg_.width);
         enccfg_.g_h = static_cast<unsigned int>(cfg_.height);
@@ -105,7 +128,9 @@ public:
         cpu_used_ = cfg_.low_latency ? 8 : 4;
 
         if (vpx_codec_enc_init(&encoder_, vpx_codec_vp9_cx(), &enccfg_,
-                               0) != VPX_CODEC_OK) {
+                               cfg_.bit_depth == 10
+                                   ? VPX_CODEC_USE_HIGHBITDEPTH
+                                   : 0) != VPX_CODEC_OK) {
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         std::string("vpx_codec_enc_init: ") +
                             vpx_codec_error_detail(&encoder_));
@@ -117,6 +142,8 @@ public:
     ~VpxVp9Encoder() override { vpx_codec_destroy(&encoder_); }
 
     bool accepts_format(int fmt) const override {
+        if (cfg_.bit_depth == 10) /* Profile 2 planar/semi-planar 16-bit */
+            return fmt == UCODEC_FMT_YUV420P10 || fmt == UCODEC_FMT_P010;
         return fmt == UCODEC_FMT_YUV420P; /* libvpx I420 input */
     }
 
@@ -137,17 +164,42 @@ public:
         }
 
         vpx_image_t img{};
-        if (!vpx_img_wrap(&img, VPX_IMG_FMT_I420, cfg_.width, cfg_.height, 1,
+        const vpx_img_fmt_t img_fmt = cfg_.bit_depth == 10
+                                          ? VPX_IMG_FMT_I42016
+                                          : VPX_IMG_FMT_I420;
+        if (!vpx_img_wrap(&img, img_fmt, cfg_.width, cfg_.height, 1,
                           reinterpret_cast<unsigned char*>(1))) {
             err_ = "vpx_img_wrap failed";
             return UCODEC_ERR_SW_FAILED;
         }
-        img.planes[VPX_PLANE_Y] = frame->data[0];
-        img.planes[VPX_PLANE_U] = frame->data[1];
-        img.planes[VPX_PLANE_V] = frame->data[2];
-        img.stride[VPX_PLANE_Y] = frame->linesize[0];
-        img.stride[VPX_PLANE_U] = frame->linesize[1];
-        img.stride[VPX_PLANE_V] = frame->linesize[2];
+        uint8_t* planes[3] = {frame->data[0], frame->data[1], frame->data[2]};
+        int strides[3] = {frame->linesize[0], frame->linesize[1],
+                          frame->linesize[2]};
+        if (cfg_.bit_depth == 10) {
+            /* libvpx high-bit-depth input is 16-bit little-endian with
+             * the 10 significant bits in the LOW bits (the
+             * UCODEC_FMT_YUV420P10 face; the layout FFmpeg's libvpxenc
+             * feeds). P010 (VAAPI face: 10 bits in the high bits, UV
+             * interleaved) is converted into a planar staging buffer. */
+            if (!frame->data[1] ||
+                (frame->format == UCODEC_FMT_YUV420P10 &&
+                 !frame->data[2])) {
+                err_ = "10-bit vpx input needs all planes";
+                return UCODEC_ERR_INVALID_ARG;
+            }
+            if (frame->format == UCODEC_FMT_P010)
+                stage_p010(frame, planes, strides);
+            /* The 16-bit container carries 10 valid bits (vpx_img_wrap
+             * marks I42016 as plain 16-bit; the encoder's authority is
+             * enccfg_.g_input_bit_depth). */
+            img.bit_depth = VPX_BITS_10;
+        }
+        img.planes[VPX_PLANE_Y] = planes[0];
+        img.planes[VPX_PLANE_U] = planes[1];
+        img.planes[VPX_PLANE_V] = planes[2];
+        img.stride[VPX_PLANE_Y] = static_cast<unsigned int>(strides[0]);
+        img.stride[VPX_PLANE_U] = static_cast<unsigned int>(strides[1]);
+        img.stride[VPX_PLANE_V] = static_cast<unsigned int>(strides[2]);
         /* P1-1: VPX_EFLAG_FORCE_KF (vpx_encoder.h) makes this submitted
          * picture the key frame of its GOP; VP8_EFLAG_* are the decoder
          * flags and do not exist in this API surface. Consumed only
@@ -205,6 +257,54 @@ private:
         return bps / 1000 > 0 ? bps / 1000 : 1; /* libvpx field is kbit/s */
     }
 
+    /* P010 (10 bits in the HIGH bits, UV interleaved) -> planar 16-bit
+     * samples with the 10 significant bits in the LOW bits, the layout
+     * libvpx's high-bit-depth encoder takes (same as
+     * UCODEC_FMT_YUV420P10, which therefore passes through uncopied). */
+    void stage_p010(const ucodec_frame* frame, uint8_t* planes[3],
+                    int strides[3]) {
+        const int w = cfg_.width;
+        const int h = cfg_.height;
+        const size_t y_bytes = static_cast<size_t>(w) * h * 2;
+        const size_t c_bytes = static_cast<size_t>(w / 2) * (h / 2) * 2;
+        p010_.resize(y_bytes + 2 * c_bytes);
+        uint8_t* y = p010_.data();
+        uint8_t* u = y + y_bytes;
+        uint8_t* v = u + c_bytes;
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* src =
+                frame->data[0] + static_cast<size_t>(row) * frame->linesize[0];
+            uint8_t* dst = y + static_cast<size_t>(row) * w * 2;
+            for (int x = 0; x < w; ++x) {
+                uint16_t s = 0;
+                std::memcpy(&s, src + 2 * x, sizeof(s));
+                s = static_cast<uint16_t>(s >> 6);
+                std::memcpy(dst + 2 * x, &s, sizeof(s));
+            }
+        }
+        for (int row = 0; row < h / 2; ++row) {
+            const uint8_t* src =
+                frame->data[1] + static_cast<size_t>(row) * frame->linesize[1];
+            uint8_t* du = u + static_cast<size_t>(row) * (w / 2) * 2;
+            uint8_t* dv = v + static_cast<size_t>(row) * (w / 2) * 2;
+            for (int x = 0; x < w / 2; ++x) {
+                uint16_t su = 0, sv = 0;
+                std::memcpy(&su, src + 4 * x, sizeof(su));
+                std::memcpy(&sv, src + 4 * x + 2, sizeof(sv));
+                su = static_cast<uint16_t>(su >> 6);
+                sv = static_cast<uint16_t>(sv >> 6);
+                std::memcpy(du + 2 * x, &su, sizeof(su));
+                std::memcpy(dv + 2 * x, &sv, sizeof(sv));
+            }
+        }
+        planes[0] = y;
+        planes[1] = u;
+        planes[2] = v;
+        strides[0] = w * 2;
+        strides[1] = (w / 2) * 2;
+        strides[2] = (w / 2) * 2;
+    }
+
     ucodec_status fail(std::string* reason, ucodec_status st,
                        const std::string& msg) {
         err_ = msg;
@@ -237,6 +337,7 @@ private:
     int cpu_used_ = 4;
     int64_t bitrate_ = 0;            /* target the live config carries */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
+    std::vector<uint8_t> p010_;      /* P010 -> planar 16-bit staging */
     std::string err_;
 };
 

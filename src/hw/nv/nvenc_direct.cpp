@@ -24,7 +24,17 @@
  *
  * P1-2 bitrate retarget: nvEncReconfigureEncoder updates rcParams in
  * place (reInitEncoder=0, no forced IDR); the submission FIFO and the
- * dts arithmetic stay untouched. */
+ * dts arithmetic stay untouched.
+ *
+ * P1-5e 10-bit: HEVC uses NV_ENC_HEVC_PROFILE_MAIN10_GUID +
+ * pixelBitDepthMinus8=2, AV1 uses the Main profile GUID with
+ * input/pixelBitDepthMinus8=2. Input buffers are
+ * NV_ENC_BUFFER_FORMAT_YUV420_10BIT - semi-planar 16-bit samples with
+ * the 10 significant bits in the MSBs (the nvEncodeAPI.h comment, i.e.
+ * the P010 layout): P010 passes through, YUV420P10 is shifted left 6
+ * and interleaved. NV_ENC_CAPS_SUPPORT_10BIT_ENCODE gates the shape
+ * (P600: hevc=1, h264=0, no AV1 encoder); a GPU without the capability
+ * refuses at create. */
 #include "../../encode/encoder_impl.h"
 
 #include "../../common/codec_table.h"
@@ -54,12 +64,15 @@ public:
 
     ucodec_status init(std::string* reason) {
         desc_ = find_codec(cfg_.codec);
-        if (cfg_.bit_depth != 8) {
-            /* P1-5e (P016/P010 input + Main10/10-bit profile settings) is
-             * not landed. Refuse the depth instead of encoding 8-bit. */
+        /* P1-5e: 10-bit is a session contract like the software engines'.
+         * NVENC serves it for HEVC (Main 10) and AV1 (Main has a 10-bit
+         * arm); h264 10-bit is outside the public contract and vp9 has
+         * no NVENC encoder at all. The driver's per-GUID capability bit
+         * decides whether this GPU actually has a 10-bit encoder. */
+        if (cfg_.bit_depth == 10 && cfg_.codec != "hevc" &&
+            cfg_.codec != "av1") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
-                        "nvenc encoder encodes 8-bit only "
-                        "(P1-5e not implemented)");
+                        "nvenc has no 10-bit " + cfg_.codec + " encoder");
         }
         const GUID* guid = encode_guid_for(cfg_.codec);
         if (!guid) {
@@ -113,6 +126,23 @@ public:
             }
         }
 
+        /* P1-5e: the 10-bit input/output format is a per-GUID driver
+         * capability, not a header constant - a GPU without one refuses
+         * the shape honestly instead of failing later inside the
+         * pipeline. */
+        if (cfg_.bit_depth == 10) {
+            NV_ENC_CAPS_PARAM cp{};
+            cp.version = NV_ENC_CAPS_PARAM_VER;
+            cp.capsToQuery = NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+            int supported = 0;
+            st = funcs_.nvEncGetEncodeCaps(encoder_, *guid, &cp, &supported);
+            if (st != NV_ENC_SUCCESS || supported == 0) {
+                init_reason_ = std::string("gpu has no 10-bit ") +
+                               cfg_.codec + " nvenc encoder";
+                return fail(reason, UCODEC_ERR_UNSUPPORTED, init_reason_);
+            }
+        }
+
         if (build_config(guid) != UCODEC_OK) {
             return fail(reason, UCODEC_ERR_HW_FAILED, init_reason_);
         }
@@ -133,7 +163,7 @@ public:
             ib.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
             ib.width = static_cast<uint32_t>(cfg_.width);
             ib.height = static_cast<uint32_t>(cfg_.height);
-            ib.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
+            ib.bufferFmt = input_buffer_fmt();
             if ((st = funcs_.nvEncCreateInputBuffer(encoder_, &ib)) !=
                 NV_ENC_SUCCESS) {
                 init_reason_ = "nvEncCreateInputBuffer: " + nv::nv_enc_err(st);
@@ -168,6 +198,8 @@ public:
     }
 
     bool accepts_format(int fmt) const override {
+        if (cfg_.bit_depth == 10) /* P1-5e: P010 / planar 16-bit input */
+            return fmt == UCODEC_FMT_P010 || fmt == UCODEC_FMT_YUV420P10;
         return fmt == UCODEC_FMT_NV12 || fmt == UCODEC_FMT_YUV420P;
     }
 
@@ -183,7 +215,13 @@ public:
             return UCODEC_ERR_INVALID_ARG;
         }
         if (cfg_.width % 2 || cfg_.height % 2) {
-            err_ = "nvenc encoder requires even dimensions (nv12)";
+            err_ = "nvenc encoder requires even dimensions (4:2:0)";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (cfg_.bit_depth == 10 &&
+            (!frame->data[1] ||
+             (frame->format == UCODEC_FMT_YUV420P10 && !frame->data[2]))) {
+            err_ = "10-bit nvenc input needs all planes";
             return UCODEC_ERR_INVALID_ARG;
         }
 
@@ -208,7 +246,10 @@ public:
             ULOG_DEBUG("nvenc-direct: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
-        copy_to_nv12(frame, lb.bufferDataPtr, lb.pitch);
+        if (cfg_.bit_depth == 10)
+            copy_to_p010(frame, lb.bufferDataPtr, lb.pitch);
+        else
+            copy_to_nv12(frame, lb.bufferDataPtr, lb.pitch);
         funcs_.nvEncUnlockInputBuffer(encoder_, lb.inputBuffer);
 
         NV_ENC_PIC_PARAMS pic{};
@@ -218,7 +259,7 @@ public:
         pic.inputPitch = lb.pitch;
         pic.inputBuffer = ring_[idx].input;
         pic.outputBitstream = ring_[idx].bitstream;
-        pic.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
+        pic.bufferFmt = input_buffer_fmt();
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.inputTimeStamp = static_cast<uint64_t>(frame->pts);
         /* P1-1: NV_ENC_PIC_FLAG_FORCEIDR (nvEncodeAPI.h) applies to this
@@ -430,11 +471,11 @@ private:
         }
 
         /* Wrapper dressing (n6.1 nvenc.c): codec profile forced to
-         * Main, SPS/PPS repeated per IDR, IDR period = GOP, HRD
-         * buffering-period SEI on CBR, picture-timing SEI always.
-         * Presentation-level settings - the cross-validation gate is
-         * bit-exact against them, and they are sane for our consumers
-         * (mid-stream joins, muxer timing). */
+         * Main (Main 10 with a 10-bit session, P1-5e), SPS/PPS repeated
+         * per IDR, IDR period = GOP, HRD buffering-period SEI on CBR,
+         * picture-timing SEI always. Presentation-level settings - the
+         * cross-validation gate is bit-exact against them, and they are
+         * sane for our consumers (mid-stream joins, muxer timing). */
         if (cfg_.codec == "h264") {
             NV_ENC_CONFIG_H264& h = cfg.encodeCodecConfig.h264Config;
             cfg.profileGUID = NV_ENC_H264_PROFILE_MAIN_GUID;
@@ -446,11 +487,26 @@ private:
             h.outputPictureTimingSEI = 1;
         } else if (cfg_.codec == "hevc") {
             NV_ENC_CONFIG_HEVC& e = cfg.encodeCodecConfig.hevcConfig;
-            cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            cfg.profileGUID = cfg_.bit_depth == 10
+                                  ? NV_ENC_HEVC_PROFILE_MAIN10_GUID
+                                  : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            if (cfg_.bit_depth == 10)
+                e.pixelBitDepthMinus8 = 2; /* Main 10 input depth */
             e.idrPeriod = cfg.gopLength;
             if (cfg.rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
                 e.outputBufferingPeriodSEI = 1;
             e.outputPictureTimingSEI = 1;
+        } else if (cfg_.codec == "av1") {
+            /* AV1's Main profile carries 8- and 10-bit: the depth is
+             * signalled by the bit-depth fields, not the profile GUID.
+             * Input and coded depth move together (this engine never
+             * asks for an 8->10 upconvert). */
+            cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+            if (cfg_.bit_depth == 10) {
+                NV_ENC_CONFIG_AV1& a = cfg.encodeCodecConfig.av1Config;
+                a.inputPixelBitDepthMinus8 = 2;
+                a.pixelBitDepthMinus8 = 2;
+            }
         }
 
         init_params_.encodeConfig = &enc_cfg_;
@@ -511,6 +567,16 @@ private:
         return UCODEC_OK;
     }
 
+    /* P1-5e: the 10-bit 4:2:0 buffer is semi-planar with 2 bytes per
+     * sample and the 10 significant bits in the MSBs - the P010 layout
+     * (see the nvEncodeAPI.h comment on
+     * NV_ENC_BUFFER_FORMAT_YUV420_10BIT), which is also the face VAAPI
+     * delivers and UCODEC_FMT_P010 describes. */
+    NV_ENC_BUFFER_FORMAT input_buffer_fmt() const {
+        return cfg_.bit_depth == 10 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+                                    : NV_ENC_BUFFER_FORMAT_NV12;
+    }
+
     void copy_to_nv12(const ucodec_frame* src, void* dst_base,
                       uint32_t pitch) {
         const int w = src->width, h = src->height;
@@ -531,6 +597,59 @@ private:
                     d[2 * x] = u[x];
                     d[2 * x + 1] = v[x];
                 }
+            }
+        }
+    }
+
+    void copy_to_p010(const ucodec_frame* src, void* dst_base,
+                      uint32_t pitch) {
+        const int w = src->width, h = src->height;
+        uint8_t* dst = static_cast<uint8_t*>(dst_base);
+        const size_t row_bytes = static_cast<size_t>(w) * 2;
+        if (src->format == UCODEC_FMT_P010) {
+            /* Already the target layout (10 bits in the high bits, UV
+             * interleaved): straight row copies. */
+            for (int y = 0; y < h; ++y)
+                std::memcpy(dst + static_cast<size_t>(y) * pitch,
+                            src->data[0] +
+                                static_cast<size_t>(y) * src->linesize[0],
+                            row_bytes);
+            for (int y = 0; y < h / 2; ++y)
+                std::memcpy(dst + static_cast<size_t>(pitch) * h +
+                                static_cast<size_t>(y) * pitch,
+                            src->data[1] +
+                                static_cast<size_t>(y) * src->linesize[1],
+                            row_bytes);
+            return;
+        }
+        /* UCODEC_FMT_YUV420P10 (10 bits in the LOW bits, planar) -> P010:
+         * shift left by 6, interleave U/V. */
+        for (int y = 0; y < h; ++y) {
+            uint8_t* d = dst + static_cast<size_t>(y) * pitch;
+            const uint8_t* s =
+                src->data[0] + static_cast<size_t>(y) * src->linesize[0];
+            for (int x = 0; x < w; ++x) {
+                uint16_t v = 0;
+                std::memcpy(&v, s + 2 * x, sizeof(v));
+                v = static_cast<uint16_t>(v << 6);
+                std::memcpy(d + 2 * x, &v, sizeof(v));
+            }
+        }
+        for (int y = 0; y < h / 2; ++y) {
+            uint8_t* d = dst + static_cast<size_t>(pitch) * h +
+                         static_cast<size_t>(y) * pitch;
+            const uint8_t* u =
+                src->data[1] + static_cast<size_t>(y) * src->linesize[1];
+            const uint8_t* v =
+                src->data[2] + static_cast<size_t>(y) * src->linesize[2];
+            for (int x = 0; x < w / 2; ++x) {
+                uint16_t su = 0, sv = 0;
+                std::memcpy(&su, u + 2 * x, sizeof(su));
+                std::memcpy(&sv, v + 2 * x, sizeof(sv));
+                su = static_cast<uint16_t>(su << 6);
+                sv = static_cast<uint16_t>(sv << 6);
+                std::memcpy(d + 4 * x, &su, sizeof(su));
+                std::memcpy(d + 4 * x + 2, &sv, sizeof(sv));
             }
         }
     }

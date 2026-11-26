@@ -1170,6 +1170,17 @@ TEST(EncoderRam, Av1TenBitP010Input) {
     ten_bit_roundtrip("av1", 6, /*use_p010=*/true);
 }
 
+/* P1-5c: VP9 Profile 2 (10-bit 4:2:0) rides libvpx's high-bit-depth
+ * API; the stream decodes back through the vpx decoder as YUV420P10.
+ * Builds without CONFIG_VP9_HIGHBITDEPTH self-skip (create UNSUPPORTED). */
+TEST(EncoderRam, Vp9TenBitRoundTrip) {
+    ten_bit_roundtrip("vp9", 10, /*use_p010=*/false);
+}
+
+TEST(EncoderRam, Vp9TenBitP010Input) {
+    ten_bit_roundtrip("vp9", 6, /*use_p010=*/true);
+}
+
 /* The depth is a session contract: a 10-bit session refuses 8-bit
  * frames instead of upconverting them, and the refusal does not poison
  * the session. */
@@ -1248,11 +1259,12 @@ TEST(EncoderRam, EightBitSessionRefusesTenBitFrames) {
     ucodec_encoder_destroy(e);
 }
 
-/* h264 10-bit is outside the contract (no engine serves it), and
- * VP9 Profile2 encode is P1-5c (not landed): create answers UNSUPPORTED,
- * not a path failure. */
+/* h264 10-bit is outside the contract (no engine serves it): create
+ * answers UNSUPPORTED, not a path failure. vp9/hevc/av1 10-bit are
+ * served (P1-5a/b/c and the hardware legs) and have their own
+ * round-trip gates. */
 TEST(EncoderRam, TenBitUnsupportedCodecsRefuseAtCreate) {
-    for (const char* codec : {"h264", "vp9"}) {
+    for (const char* codec : {"h264"}) {
         ucodec_enc_config c{};
         c.codec = codec;
         c.width = 320;
@@ -1333,14 +1345,19 @@ TEST(EncoderRam, HevcTenBitKeyframeRequest) {
     for (const auto& f : frames) EXPECT_EQ(UCODEC_FMT_YUV420P10, f.format);
 }
 
-/* prefer_hw=1 must still land on the software tail: no hardware engine
- * serves 10-bit yet, and the chain keeps the software slot's refusal
- * kind (UNSUPPORTED only when that slot is unavailable too). */
-TEST(EncoderRam, TenBitCreateUsesSoftwareChain) {
+/* prefer_hw=1 must produce a working 10-bit session whichever slot
+ * serves it: VAAPI Main10 / NVENC Main10 where the machine has one,
+ * the software tail otherwise. The engine-specific round trips live in
+ * `va_direct`/`nvenc`; this gate only pins the selection contract
+ * (never a silent 8-bit session, never a path failure). */
+TEST(EncoderRam, TenBitCreateWithPreferHw) {
     ucodec_encoder* e = make_depth10_enc("hevc", 320, 240, 2000000,
                                          /*prefer_hw=*/1);
     if (!e) GTEST_SKIP() << "10-bit hevc encoder not in this build";
-    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    const ucodec_path path = ucodec_encoder_get_path(e);
+    EXPECT_TRUE(path == UCODEC_PATH_SW || path == UCODEC_PATH_VAAPI ||
+                path == UCODEC_PATH_NVENC)
+        << ucodec_encoder_get_path_reason(e);
     ucodec_test::Yuv10Frame yuv;
     yuv.alloc(320, 240);
     ucodec_test::PacketSink sink;

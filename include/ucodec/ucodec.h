@@ -183,11 +183,13 @@ typedef struct {
      * UCODEC_FMT_YUV420P10 / UCODEC_FMT_P010 RAM frames and refuses
      * 8-bit frames (nothing is upconverted silently), an 8-bit session
      * takes UCODEC_FMT_YUV420P (h264 also NV12). Engines that cannot
-     * serve the requested depth say so: x265 (10-bit library builds)
-     * and SVT-AV1 serve 10-bit; VAAPI, NVENC, x264 and libvpx refuse
-     * with UCODEC_ERR_UNSUPPORTED (P1-5d/e and P1-5c are not landed).
-     * create returns UCODEC_ERR_UNSUPPORTED when no engine that could
-     * serve the requested depth exists on this machine. */
+     * serve the requested depth say so with UCODEC_ERR_UNSUPPORTED:
+     * x265, SVT-AV1, the libvpx VP9 Profile 2 encoder, VAAPI (HEVC
+     * Main 10) and NVENC (HEVC Main 10 / AV1 where the driver exposes
+     * a 10-bit encoder) serve 10-bit; x264 and H.264 10-bit stay
+     * outside the contract. create returns UCODEC_ERR_UNSUPPORTED when
+     * no engine that could serve the requested depth exists on this
+     * machine. */
     int bit_depth;
 } ucodec_enc_config;
 
