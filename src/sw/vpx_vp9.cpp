@@ -262,6 +262,7 @@ public:
                          const FrameCb& cb) override {
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         if (!cb.ram) return UCODEC_OK;
+        if (shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
         /* Split the packet's superframe ourselves and feed one subframe
          * per libvpx call: its decoder keeps a single output slot per
          * decode call, so handing it a superframe with several VISIBLE
@@ -299,6 +300,7 @@ public:
         if (!cb.ram) return UCODEC_OK;
         /* NULL decode = EOS marker: buffered frames drain below,
          * continuing the last packet's display sequence. */
+        if (shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
         return feed_and_drain(nullptr, 0, cb);
     }
 
@@ -319,12 +321,19 @@ private:
         vpx_codec_iter_t iter = nullptr;
         while (const vpx_image_t* img =
                    vpx_codec_get_frame(&decoder_, &iter)) {
-            deliver(img, call_pts_ + call_out_++, cb);
+            /* A picture the public face cannot represent is a permanent
+             * stream-shape verdict, never a silently dropped frame: the
+             * decode call fails and the chain machine (P1-4) sees the
+             * engine refusal (TD-31). */
+            const ucodec_status st =
+                deliver(img, call_pts_ + call_out_++, cb);
+            if (st != UCODEC_OK) return st;
         }
         return UCODEC_OK;
     }
 
-    void deliver(const vpx_image_t* img, int64_t pts, const FrameCb& cb) {
+    ucodec_status deliver(const vpx_image_t* img, int64_t pts,
+                          const FrameCb& cb) {
         /* 10-bit streams (Profile 2) come back as I42016: same planar
          * layout with 16-bit samples in the low bits - the
          * UCODEC_FMT_YUV420P10 face. */
@@ -333,9 +342,11 @@ private:
         const int base_fmt =
             static_cast<int>(img->fmt) & ~VPX_IMG_FMT_HIGHBITDEPTH;
         if (base_fmt != VPX_IMG_FMT_I420) {
-            err_ = "vpx direct: I420 8/10-bit output only (honest refusal)";
+            shape_unsupported_ = true; /* permanent stream verdict (TD-31) */
+            err_ = "vpx direct: I420 8/10-bit output only (stream shape "
+                   "outside the direct decode contract)";
             ULOG_WARN("vpx-direct: %s", err_.c_str());
-            return;
+            return UCODEC_ERR_UNSUPPORTED;
         }
         ucodec_frame out{};
         out.data[0] = img->planes[VPX_PLANE_Y];
@@ -350,11 +361,14 @@ private:
         out.height = static_cast<int>(img->d_h);
         out.pts = pts;
         cb.ram(&out, cb.user);
+        return UCODEC_OK;
     }
 
     DecConfig cfg_;
     vpx_codec_ctx_t decoder_{};
     std::string err_;
+    /* an out-of-face picture is a permanent stream verdict (TD-31) */
+    bool shape_unsupported_ = false;
     /* current packet's display base + frames it has displayed so far
      * (TD-14/P0-3b: pts + k, see decode()) */
     int64_t call_pts_ = 0;

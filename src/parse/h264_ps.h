@@ -106,6 +106,18 @@ private:
     bool pps_valid_[256] = {};
 };
 
+/* Profiles whose SPS carries chroma_format_idc, the separate-colour-plane
+ * flag and the bit depths (FFmpeg high_family_profile). Engines that gate
+ * on the stream shape read the same family check as the parser. */
+inline bool h264_high_family_profile(int profile_idc) {
+    return profile_idc == 100 || profile_idc == 110 ||
+           profile_idc == 122 || profile_idc == 244 ||
+           profile_idc == 44 || profile_idc == 83 ||
+           profile_idc == 86 || profile_idc == 118 ||
+           profile_idc == 128 || profile_idc == 138 ||
+           profile_idc == 144;
+}
+
 } // namespace parse
 } // namespace ucodec
 

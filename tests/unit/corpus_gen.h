@@ -79,6 +79,27 @@ inline void fill_yuv420(uint8_t* y, uint8_t* u, uint8_t* v, int w, int h,
     }
 }
 
+/* 4:4:4 planes are all full size; same deterministic texture family.
+ * Each plane walks its own stride (x264/libvpx I444 allocate all three
+ * at the luma stride, but the callers pass what the image reports). */
+inline void fill_yuv444(uint8_t* y, uint8_t* u, uint8_t* v, int w, int h,
+                        int frame, int stride_y, int stride_u,
+                        int stride_v) {
+    for (int r = 0; r < h; ++r) {
+        uint8_t* row = y + static_cast<size_t>(r) * stride_y;
+        for (int c = 0; c < w; ++c)
+            row[c] = static_cast<uint8_t>((c / 8 + r / 8 + frame * 3) & 0xff);
+    }
+    for (int r = 0; r < h; ++r) {
+        uint8_t* ru = u + static_cast<size_t>(r) * stride_u;
+        uint8_t* rv = v + static_cast<size_t>(r) * stride_v;
+        for (int c = 0; c < w; ++c) {
+            ru[c] = static_cast<uint8_t>((c * 3 + r * 5 + frame * 7) & 0xff);
+            rv[c] = static_cast<uint8_t>((c * 7 + r * 3 + frame * 5) & 0xff);
+        }
+    }
+}
+
 /* "key=value[:key=value...]" - also accepts commas (x264 CLI style). */
 inline std::vector<std::pair<std::string, std::string>> parse_params(
     const std::string& params) {
@@ -118,7 +139,8 @@ inline bool write_nal(FILE* f, const void* data, int size) {
  * order - the container's packet shape. */
 inline bool encode_x264(const std::string& path, int w, int h, int frames,
                         const std::string& params,
-                        std::vector<int64_t>* au_pts = nullptr) {
+                        std::vector<int64_t>* au_pts = nullptr,
+                        int csp = X264_CSP_I420) {
     x264_param_t p;
     if (x264_param_default_preset(&p, "veryfast", nullptr) < 0) return false;
     for (const auto& kv : parse_params(params)) {
@@ -127,6 +149,7 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
     }
     p.i_width = w;
     p.i_height = h;
+    p.i_csp = csp;
     p.i_fps_num = 30;
     p.i_fps_den = 1;
     p.i_frame_total = frames;
@@ -141,7 +164,7 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
         return false;
     }
     x264_picture_t pic;
-    if (x264_picture_alloc(&pic, X264_CSP_I420, w, h) < 0) {
+    if (x264_picture_alloc(&pic, csp, w, h) < 0) {
         std::fclose(f);
         x264_encoder_close(enc);
         return false;
@@ -156,8 +179,14 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
         if (au_pts) au_pts->push_back(out.i_pts);
     };
     for (int i = 0; i < frames && ok; ++i) {
-        fill_yuv420(pic.img.plane[0], pic.img.plane[1], pic.img.plane[2], w,
-                    h, i, pic.img.i_stride[0]);
+        if (csp == X264_CSP_I444) {
+            fill_yuv444(pic.img.plane[0], pic.img.plane[1], pic.img.plane[2],
+                        w, h, i, pic.img.i_stride[0], pic.img.i_stride[1],
+                        pic.img.i_stride[2]);
+        } else {
+            fill_yuv420(pic.img.plane[0], pic.img.plane[1], pic.img.plane[2],
+                        w, h, i, pic.img.i_stride[0]);
+        }
         pic.i_pts = i;
         x264_nal_t* nal = nullptr;
         int nnal = 0;
@@ -346,7 +375,7 @@ inline void ivf_header(uint8_t* h, int w, int h_, int fps, uint32_t frames) {
 
 inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
                            const std::string& params, bool ten_bit = false,
-                           bool gray = false) {
+                           bool gray = false, bool i444 = false) {
     vpx_codec_enc_cfg_t cfg;
     if (vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0) !=
         VPX_CODEC_OK)
@@ -367,6 +396,10 @@ inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
         cfg.g_profile = 2;
         cfg.g_input_bit_depth = 10;
         cfg.g_bit_depth = VPX_BITS_10;
+    } else if (i444) {
+        /* Profile 1 = 4:2:2/4:4:4 8-bit: the out-of-face shape for the
+         * direct VP9 decode contract (TD-31). */
+        cfg.g_profile = 1;
     }
     bool lossless = false;
     bool error_resilient = false;
@@ -395,7 +428,8 @@ inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
     ivf_header(hdr, w, h, 30, static_cast<uint32_t>(frames));
     bool ok = std::fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
     vpx_image_t img;
-    vpx_img_fmt_t fmt = ten_bit ? VPX_IMG_FMT_I42016 : VPX_IMG_FMT_I420;
+    vpx_img_fmt_t fmt = ten_bit ? VPX_IMG_FMT_I42016
+                                : (i444 ? VPX_IMG_FMT_I444 : VPX_IMG_FMT_I420);
     if (!vpx_img_alloc(&img, fmt, static_cast<unsigned>(w),
                        static_cast<unsigned>(h), 1)) {
         std::fclose(f);
@@ -490,6 +524,10 @@ inline bool encode_vp9_ivf(const std::string& path, int w, int h, int frames,
                 fill(img.planes[VPX_PLANE_Y], 0, h);
                 fill(img.planes[VPX_PLANE_U], 1, h / 2);
                 fill(img.planes[VPX_PLANE_V], 2, h / 2);
+            } else if (i444) {
+                fill_yuv444(img.planes[VPX_PLANE_Y], img.planes[VPX_PLANE_U],
+                            img.planes[VPX_PLANE_V], w, h, i, img.stride[0],
+                            img.stride[1], img.stride[2]);
             } else if (!ten_bit) {
                 fill_yuv420(img.planes[VPX_PLANE_Y], img.planes[VPX_PLANE_U],
                             img.planes[VPX_PLANE_V], w, h, i, img.stride[0]);

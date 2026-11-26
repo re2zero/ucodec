@@ -18,9 +18,12 @@
 
 #include "../../common/codec_table.h"
 #include "../../common/uc_log.h"
+#include "../../parse/bitreader.h"
+#include "../../parse/vp9_frame.h"
 #include "nv_dl.h"
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace ucodec {
@@ -114,11 +117,25 @@ public:
         seq_rejected_ = false;
         active_cb_ = &cb;
 
+        if (vp9_shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
+
         CUVIDSOURCEDATAPACKET pkt{};
         pkt.payload = data;
         pkt.payload_size = static_cast<unsigned long>(size);
         pkt.flags = CUVID_PKT_TIMESTAMP;
         pkt.timestamp = static_cast<unsigned long long>(pts);
+        /* VP9 profile gate (TD-31): CUVIDEOFORMAT carries no VP9 profile
+         * (the parser reports 4:2:0 for every VP9 stream), so the
+         * driver's decoder silently produces nothing for Profile 1/3
+         * (4:4:4) while every call answers OK - the shape never reaches
+         * the sequence checkpoint and only the 64-call silent watchdog
+         * would notice. The profile is the first three bits of the
+         * uncompressed frame header; refuse out-of-face profiles here. */
+        if (cfg_.codec == "vp9" && !vp9_profile_in_face(data, size)) {
+            vp9_shape_unsupported_ = true; /* permanent stream verdict */
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_UNSUPPORTED;
+        }
         if (api_->cuvid->cuvidParseVideoData(parser_, &pkt) != CUDA_SUCCESS) {
             err_ = "cuvidParseVideoData failed";
             ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
@@ -144,6 +161,9 @@ public:
         err_pending_ = false;
         seq_rejected_ = false;
         active_cb_ = &cb;
+        /* a VP9 profile outside the face is a permanent stream verdict
+         * (TD-31): no packet of this stream can come back into it */
+        if (vp9_shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
         CUVIDSOURCEDATAPACKET pkt{};
         pkt.flags = CUVID_PKT_ENDOFSTREAM;
         if (api_->cuvid->cuvidParseVideoData(parser_, &pkt) != CUDA_SUCCESS) {
@@ -160,6 +180,31 @@ public:
     const std::string& last_error() const override { return err_; }
 
 private:
+    /* VP9 profile is the first three bits of the uncompressed frame
+     * header: frame marker (2), profile_low, profile_high, plus the
+     * reserved bit when the profile reads 3. Profiles 0 (8-bit) and 2
+     * (10-bit) are the 4:2:0 faces the driver decodes; 1/3 (4:4:4)
+     * produce no picture at all. Malformed framing/headers are not a
+     * verdict - the parser owns them. */
+    bool vp9_profile_in_face(const uint8_t* data, int size) {
+        std::vector<parse::Vp9Subframe> frames;
+        if (parse::split_vp9_frames(data, size, &frames) <= 0 ||
+            frames.empty())
+            return true;
+        const parse::Vp9Subframe& f0 = frames[0];
+        parse::BitReader rb(data + f0.offset, f0.size);
+        if (rb.u(2) != 2) return true; /* frame_marker mismatch */
+        const int profile_low = static_cast<int>(rb.u1());
+        const int profile_high = static_cast<int>(rb.u1());
+        const int profile = (profile_high << 1) | profile_low;
+        if (profile == 3) (void)rb.u1(); /* reserved_zero_bit */
+        if (rb.overread()) return true;
+        if (profile == 0 || profile == 2) return true;
+        err_ = "cuvid direct: VP9 profile " + std::to_string(profile) +
+               " outside the 4:2:0 8/10-bit output contract";
+        return false;
+    }
+
     /* ---- parser callbacks (static, CUDAAPI) ------------------------ */
 
     static int CUDAAPI seq_cb(void* user, CUVIDEOFORMAT* fmt) {
@@ -326,6 +371,8 @@ private:
     std::vector<uint8_t> staging_;
     bool err_pending_ = false;
     bool seq_rejected_ = false; /* sequence callback refused the shape */
+    /* VP9 P1/P3 verdict is permanent for the session (TD-31) */
+    bool vp9_shape_unsupported_ = false;
     std::string err_;
 };
 

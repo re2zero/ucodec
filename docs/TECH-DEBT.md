@@ -37,7 +37,6 @@
 | TD-23 | 公共 API 参数校验缺口 | 非法 `output` 枚举未拒绝；解码无恶意超大 SPS 尺寸上限 | 枚举白名单校验；尺寸上限 + `UNSUPPORTED`；api_boundary 扩展 |
 | TD-24 | 打包冒烟（autopkgtest） | 只有 CPack/deb 内容与 `e2e_dev_config`，无安装后运行冒烟 | `debian/tests/` smoke：装包→probe→短回环 |
 | TD-28 | libde265 无视 `pic_output_flag` | `BUMPING_A_ericsson_1`：de265 1.0.16 输出全部 66 张解码图；直调 VA DPB 与 FFmpeg 原生解码器（`ffprobe -count_frames` 仲裁）均为 49（flag=1 的图片）。软件参考腿因此不能按“帧数一致”比较该向量 | 交叉验证测试已按 pts 逐图对比 + 钉 49（TESTING/本表在案）；上游修复前不把 de265 输出集合当权威；新 BUMPING 类向量需先仲裁 |
-| TD-31 | 软件解码交付面只覆盖 I420 | `vpx-vp9`/`dav1d` 的 `deliver` 遇到 4:2:2/4:4:4 帧只丢帧并置 `err_`，decode 仍返回 OK（vpx 不传播；dav1d 注释为 “frame dropped, session stays usable”）。P1-4 续链会把 VP9 Profile1 / AV1 4:4:4 落到这类引擎上：0 帧但会话“健康” | 先做“形状×引擎”交付面取证；再选择扩展公共格式（I422/I444）或把这些形状升级为运行期 `UNSUPPORTED` 终态 |
 
 ## 3. 门槛与证据规则
 

@@ -34,11 +34,17 @@
  * or parameter-set-less access unit.
  *
  * The decoder is unchanged - output is I420/NV12 as OpenH264 produces
- * it. */
+ * it. Stream shapes outside 8-bit 4:2:0 (High10/High422/High444,
+ * CAVLC444, or a high-family SPS declaring another chroma format/bit
+ * depth) are refused with UNSUPPORTED at the first SPS: OpenH264 itself
+ * answers those with recoverable "bitstream error" states and no
+ * picture, which reads as a healthy zero-frame session (TD-31). */
 #include "../decode/decoder_impl.h"
 
 #include "../common/codec_table.h"
 #include "../common/uc_log.h"
+#include "../parse/bitreader.h"
+#include "../parse/h264_ps.h"
 
 #include <wels/codec_api.h>
 
@@ -46,6 +52,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace ucodec {
 
@@ -73,6 +80,67 @@ bool has_idr_nal(const uint8_t* data, int size) {
         if ((data[hdr] & 0x1f) == 5) return true;
     }
     return false;
+}
+
+/* ---- stream-shape gate (TD-31) ------------------------------------ */
+
+/* The SPS header settles the public face before the body: profile
+ * family, then (high-family profiles) chroma_format_idc, the
+ * separate-colour-plane flag and the bit depths. Only those few ue()
+ * reads are consumed - the rest of the SPS stays OpenH264's business,
+ * and a header that cannot be read is never a refusal (no verdict
+ * without evidence). */
+enum class SpsShape { InFace, OutOfFace, Unknown };
+
+/* RBSP view of one SPS NAL (header byte skipped, EP removed when
+ * present - the scratch vector owns the unescaped copy). */
+const uint8_t* h264_rbsp(const parse::RawNal& nal,
+                         std::vector<uint8_t>* scratch, int* size) {
+    const uint8_t* rbsp =
+        parse::unescape_rbsp(nal.data + 1, nal.size - 1, scratch);
+    *size = rbsp == scratch->data() ? static_cast<int>(scratch->size())
+                                    : nal.size - 1;
+    return rbsp;
+}
+
+SpsShape sps_shape(const parse::RawNal& nal) {
+    if (!nal.data || nal.size < 4) return SpsShape::Unknown;
+    std::vector<uint8_t> scratch;
+    int rbsp_size = 0;
+    const uint8_t* rbsp = h264_rbsp(nal, &scratch, &rbsp_size);
+    parse::BitReader rb(rbsp, rbsp_size);
+    const uint32_t profile = rb.u(8);
+    rb.u(8);       /* constraint_set_flags */
+    rb.u(8);       /* level_idc */
+    (void)rb.ue(); /* seq_parameter_set_id */
+    if (rb.overread()) return SpsShape::Unknown;
+
+    switch (profile) {
+        case 66: /* Baseline */
+        case 77: /* Main */
+        case 88: /* Extended: 4:2:0 8-bit face without the high syntax */
+            return SpsShape::InFace;
+        case 110: /* High 10 */
+        case 122: /* High 4:2:2 */
+        case 244: /* High 4:4:4 Predictive */
+        case 44:  /* CAVLC 4:4:4 */
+            return SpsShape::OutOfFace;
+        default:
+            break;
+    }
+    if (!parse::h264_high_family_profile(static_cast<int>(profile)))
+        return SpsShape::Unknown; /* unknown family: decoder's call */
+
+    const uint32_t chroma = rb.ue();
+    uint32_t separate_plane = 0;
+    if (chroma == 3) separate_plane = rb.u1();
+    const uint32_t depth_luma = rb.ue();
+    const uint32_t depth_chroma = rb.ue();
+    if (rb.overread()) return SpsShape::Unknown;
+    if (chroma != 1 || separate_plane || depth_luma != 0 ||
+        depth_chroma != 0)
+        return SpsShape::OutOfFace;
+    return SpsShape::InFace;
 }
 
 class OpenH264Decoder final : public IDecoderImpl {
@@ -116,6 +184,13 @@ public:
                          const FrameCb& cb) override {
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         if (!cb.ram) return UCODEC_OK; /* DMABUF sessions never pick SW */
+        if (shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
+
+        /* A shape outside the public face is a permanent verdict: the
+         * AU never reaches OpenH264 (which would keep answering
+         * recoverable errors with no picture). The caller may keep
+         * feeding packets - every one answers UNSUPPORTED. */
+        if (!sps_shape_in_face(data, size)) return UCODEC_ERR_UNSUPPORTED;
 
         /* One AU in, at most one picture out of the decode call itself;
          * the decoder echoes the packet timestamp on the picture it
@@ -130,6 +205,7 @@ public:
 
     ucodec_status flush(const FrameCb& cb) override {
         if (!dec_ || !cb.ram) return UCODEC_OK;
+        if (shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
         return drain_reorder(cb);
     }
 
@@ -138,6 +214,25 @@ public:
     const std::string& last_error() const override { return err_; }
 
 private:
+    /* Scan the AU's SPS NALs (if any) against the public face. Sets the
+     * sticky verdict when one is out of face. NAL splitting failures
+     * and unreadable headers are not a verdict - OpenH264 still owns
+     * the packet. */
+    bool sps_shape_in_face(const uint8_t* data, int size) {
+        std::vector<parse::RawNal> nals;
+        if (!parse::split_annexb(data, size, &nals)) return true;
+        for (const parse::RawNal& nal : nals) {
+            if (nal.type != 7) continue;
+            if (sps_shape(nal) != SpsShape::OutOfFace) continue;
+            shape_unsupported_ = true;
+            err_ = "openh264 direct: stream shape outside the direct decode "
+                   "contract (8-bit 4:2:0 only)";
+            ULOG_WARN("openh264-direct: %s", err_.c_str());
+            return false;
+        }
+        return true;
+    }
+
     /* Release every picture the reorder buffer holds. Called at IDR
      * boundaries and at flush. DecodeFrame2(NULL, 0) flips the context's
      * bEndOfStreamFlag, which is what lets FlushFrame answer with
@@ -277,6 +372,10 @@ private:
     DecConfig cfg_;
     const CodecDesc* desc_ = nullptr;
     ISVCDecoder* dec_ = nullptr;
+    /* sticky TD-31 verdict: an out-of-face SPS keeps every subsequent
+     * call at UNSUPPORTED (the stream cannot come back into the face
+     * without a new sequence) */
+    bool shape_unsupported_ = false;
     std::string err_;
 };
 

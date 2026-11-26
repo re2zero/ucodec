@@ -67,6 +67,7 @@ public:
                          const FrameCb& cb) override {
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         if (!cb.ram) return UCODEC_OK; /* no sink attached yet: drop */
+        if (shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
 
         /* Own the bytes: dav1d may retain the wrapped data past this
          * call; the release callback frees our copy when it is done. */
@@ -90,6 +91,7 @@ public:
         /* No EOS packet in dav1d: buffered pictures drain through
          * get_picture until EAGAIN (wrapper draining shape). */
         if (!cb.ram) return UCODEC_OK;
+        if (shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
         return drain(cb);
     }
 
@@ -126,8 +128,12 @@ private:
             Dav1dPicture pic{};
             const int got = dav1d_get_picture(ctx_, &pic);
             if (got == 0) {
-                deliver(pic, cb);
+                const ucodec_status st = deliver(pic, cb);
                 dav1d_picture_unref(&pic);
+                if (st != UCODEC_OK) {
+                    dav1d_data_unref(d);
+                    return st;
+                }
                 stalls = 0;
                 continue;
             }
@@ -163,8 +169,9 @@ private:
                 }
                 return UCODEC_OK; /* drained */
             }
-            deliver(pic, cb);
+            const ucodec_status st = deliver(pic, cb);
             dav1d_picture_unref(&pic);
+            if (st != UCODEC_OK) return st;
         }
     }
 
@@ -186,15 +193,21 @@ private:
         return ts;
     }
 
-    void deliver(const Dav1dPicture& pic, const FrameCb& cb) {
-        /* consume the display slot even when the shape gate drops the
-         * frame: the packet's remaining frames keep their ordinals */
+    ucodec_status deliver(const Dav1dPicture& pic, const FrameCb& cb) {
+        /* consume the display slot even when the shape gate refuses the
+         * picture: the packet's remaining frames keep their ordinals */
         const int64_t pts = display_pts(pic.m.timestamp);
         if (pic.p.layout != DAV1D_PIXEL_LAYOUT_I420 ||
             (pic.p.bpc != 8 && pic.p.bpc != 10)) {
-            err_ = "dav1d direct: 8/10-bit I420 output only (honest refusal)";
+            /* A permanent stream-shape verdict, never a silently dropped
+             * frame: the decode call fails and the chain machine (P1-4)
+             * sees the engine refusal (TD-31). Sticky: every later
+             * picture of this stream has the same shape. */
+            shape_unsupported_ = true;
+            err_ = "dav1d direct: 8/10-bit I420 output only (stream shape "
+                   "outside the direct decode contract)";
             ULOG_WARN("dav1d-direct: %s", err_.c_str());
-            return; /* frame dropped, session stays usable */
+            return UCODEC_ERR_UNSUPPORTED;
         }
         ucodec_frame out{};
         out.data[0] = static_cast<uint8_t*>(pic.data[0]);
@@ -209,6 +222,7 @@ private:
         out.height = pic.p.h;
         out.pts = pts;
         cb.ram(&out, cb.user);
+        return UCODEC_OK;
     }
 
     /* send-EAGAIN / get-EAGAIN bound: a full queue with no picture to
@@ -220,6 +234,8 @@ private:
     Dav1dSettings settings_{};
     Dav1dContext* ctx_ = nullptr;
     std::string err_;
+    /* an out-of-face picture is a permanent stream verdict (TD-31) */
+    bool shape_unsupported_ = false;
     /* display-ordinal state for multi-frame packets (display_pts) */
     bool have_ts_ = false;
     int64_t last_ts_ = 0;

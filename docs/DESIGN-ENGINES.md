@@ -84,6 +84,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   `chain-continue(<from>-><to>)`、`chain-stopped(...)`、
   `chain-exhausted(<engine>)`。链尽时保留原会话与 `UNSUPPORTED`
   终态，后续包仍由该引擎诚实回答。
+- 引擎的**交付面**同样属于形状契约（TD-31，2026-11-26 关闭）：软件
+  交付只覆盖公开格式，越界画面在出帧点（vpx/dav1d）或首个 SPS
+  （OpenH264）即报 `UNSUPPORTED` 并粘性化；续链因此不会落到
+  “OK + 0 帧”的健康会话，而是同一 `chain-exhausted` 终态。
 
 ## 5. 各引擎形状契约（当前）
 
@@ -167,6 +171,10 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 解码：
 
 - 4:2:0 8/10-bit；cuvid parser 负责 NAL/DPB/参考；host 只 plumb 回调。
+- VP9 profile 门（TD-31）：`CUVIDEOFORMAT` 不带 VP9 profile（parser 恒报
+  4:2:0），驱动对 Profile1/3（4:4:4）不产图且每次 decode 都答 OK；引擎在
+  喂 parser 前读未压缩帧头前三位，P1/P3 → `UNSUPPORTED`（不等 64 包
+  静默看门狗）。
 - 8-bit 交付 NV12，10-bit 交付 P010（P016 高位对齐）。
 - PTS：使用 parser 回传的 `CUVIDPARSERDISPINFO::timestamp`，显示回调是
   显示序且时间戳随画面穿过 DPB（P600/580.173.02，x264/x265 bframes=3
@@ -181,9 +189,9 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 |---|---|---|
 | x264 | YUV420P/NV12 → Annex-B | ABR，无 VBV；bf=0/3 由会话决定 |
 | x265 | YUV420P → Annex-B | 8-bit；默认 `frameNumThreads=1`；ABR，无 VBV |
-| vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码；解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k` |
-| dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局拒绝；`EAGAIN` 按 dav1d.h 的 send→get→retry 循环处理（引用不丢、不泄漏）；一包多帧同时间戳时首帧包 PTS、后续 +1 |
-| OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（解码序喂入时按显示序排列、不递增）；flush 先 EOS 再排空重排尾部；**每个 IDR 处同样 EOS+FlushFrame 排空**（2.3.1 重排队列按裸 POC lsb 排序且无序列边界重置，周期 IDR 的 lsb 复用会丢 GOP 尾帧/重复画面，TD-30） |
+| vpx-vp9 | YUV420P → 裸帧 | 8-bit 编码；解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k`；交付面 I420 8/10-bit，I422/I444 → `UNSUPPORTED`（粘性，TD-31） |
+| dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局/位深 → `UNSUPPORTED` 终态（粘性，TD-31）；`EAGAIN` 按 dav1d.h 的 send→get→retry 循环处理（引用不丢、不泄漏）；一包多帧同时间戳时首帧包 PTS、后续 +1 |
+| OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；SPS 形状门：High10/High422/High444/CAVLC444 及非 8-bit 4:2:0 的 high-family SPS 在首个 SPS 即 `UNSUPPORTED`（粘性，TD-31）；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（解码序喂入时按显示序排列、不递增）；flush 先 EOS 再排空重排尾部；**每个 IDR 处同样 EOS+FlushFrame 排空**（2.3.1 重排队列按裸 POC lsb 排序且无序列边界重置，周期 IDR 的 lsb 复用会丢 GOP 尾帧/重复画面，TD-30） |
 | libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝 |
 | SVT-AV1 | YUV420P → low-overhead OBU | 8-bit；`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长）；零帧会话的 flush 快速返回（1.7 的 EOS 路径在该形状永不就绪） |
 

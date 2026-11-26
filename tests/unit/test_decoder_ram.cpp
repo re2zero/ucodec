@@ -722,6 +722,230 @@ TEST(DecoderRam, Av1MultiFramePacketStepsPts) {
     }
 }
 
+/* ---- TD-31: out-of-face delivery shapes refuse honestly ----------- */
+
+namespace {
+
+/* IVF blocks after the 32-byte file header (12-byte size/pts header). */
+std::vector<std::vector<uint8_t>> ivf_blocks(const std::vector<uint8_t>& ivf) {
+    std::vector<std::vector<uint8_t>> out;
+    size_t off = 32;
+    while (off + 12 <= ivf.size()) {
+        const uint8_t* p = ivf.data() + off;
+        const uint32_t sz = static_cast<uint32_t>(p[0]) |
+                            (static_cast<uint32_t>(p[1]) << 8) |
+                            (static_cast<uint32_t>(p[2]) << 16) |
+                            (static_cast<uint32_t>(p[3]) << 24);
+        if (off + 12 + sz > ivf.size()) break;
+        out.emplace_back(ivf.data() + off + 12,
+                         ivf.data() + off + 12 + sz);
+        off += 12 + sz;
+    }
+    return out;
+}
+
+/* A stream shape outside the direct decode output face is a permanent
+ * verdict (TD-31): honest UNSUPPORTED, no frame delivered, and the path
+ * trail carries the engine detail plus the exhausted chain. A silent OK
+ * with zero frames is exactly the bug this pins. */
+void expect_shape_refusal(ucodec_decoder* d,
+                          const std::vector<uint8_t>& packet) {
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_decoder_decode(d, packet.data(),
+                                    static_cast<int>(packet.size()), 0));
+    EXPECT_TRUE(fs.frames.empty())
+        << "an out-of-face stream must not deliver frames";
+    const std::string why = ucodec_decoder_get_path_reason(d);
+    EXPECT_NE(std::string::npos,
+              why.find("outside the direct decode contract"))
+        << why;
+    EXPECT_NE(std::string::npos, why.find("chain-exhausted(")) << why;
+}
+
+ucodec_decoder* make_dec_hw(const char* codec) {
+    ucodec_dec_config c{};
+    c.codec = codec;
+    c.prefer_hw = 1;
+    c.allow_sw_fallback = 1;
+    c.max_consecutive_errors = 8;
+    c.output = UCODEC_OUTPUT_RAM;
+    ucodec_decoder* d = nullptr;
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    return d;
+}
+
+} // namespace
+
+/* libvpx decodes profile 1 (4:2:2/4:4:4) just fine, but the direct
+ * delivery face is I420 only: the engine used to answer OK with zero
+ * frames (a "healthy" session that can never deliver). It must say
+ * UNSUPPORTED instead - on the forced-SW tail and after any P1-4 hop. */
+TEST(DecoderRam, Vp9Profile1FailsHonestly) {
+    const std::string path = ::testing::TempDir() + "ucodec-td31-p1.ivf";
+    if (!ucodec_corpus::encode_vp9_ivf(path, 64, 64, 4, "g=4", false, false,
+                                       true)) {
+        GTEST_SKIP() << "vp9 SW encoder not in build";
+    }
+    std::vector<uint8_t> file;
+    ASSERT_TRUE(read_file(path, &file));
+    const auto blocks = ivf_blocks(file);
+    ASSERT_FALSE(blocks.empty());
+
+    ucodec_decoder* d = make_dec("vp9");
+    ASSERT_NE(nullptr, d);
+    expect_shape_refusal(d, blocks[0]);
+    ucodec_decoder_destroy(d);
+
+    /* Hardware preference: cuvid/VA refuse the profile on the packet
+     * (CUVIDEOFORMAT has no VP9 profile, VA supports 0/2 only) and the
+     * chain must land on the same terminal verdict, not a zero-frame
+     * OK. SW-only builds exercise the tail directly. */
+    d = make_dec_hw("vp9");
+    ASSERT_NE(nullptr, d);
+    expect_shape_refusal(d, blocks[0]);
+    ucodec_decoder_destroy(d);
+}
+
+/* The I420 delivery gate must not overreach: profile 2 (4:2:0 10-bit)
+ * is part of the public face and still delivers. */
+TEST(DecoderRam, Vp9TenBit420StillDelivers) {
+    const std::string path = ::testing::TempDir() + "ucodec-td31-p2.ivf";
+    if (!ucodec_corpus::encode_vp9_ivf(path, 64, 64, 3, "g=3", true)) {
+        GTEST_SKIP() << "vp9 SW encoder not in build";
+    }
+    std::vector<uint8_t> file;
+    ASSERT_TRUE(read_file(path, &file));
+    const auto blocks = ivf_blocks(file);
+    ASSERT_EQ(3u, blocks.size());
+
+    ucodec_decoder* d = make_dec("vp9");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(d, blocks[i].data(),
+                                        static_cast<int>(blocks[i].size()),
+                                        static_cast<int64_t>(i)))
+            << "frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+
+    ASSERT_EQ(3u, fs.frames.size());
+    for (const auto& f : fs.frames) {
+        EXPECT_EQ(UCODEC_FMT_YUV420P10, f.format);
+        EXPECT_EQ(64, f.width);
+        EXPECT_EQ(64, f.height);
+    }
+}
+
+/* dav1d decodes AV1 High profile (4:4:4) but the direct delivery face
+ * is I420 only. Frame threading releases the keyframe only after a few
+ * sends, so the test re-sends the same temporal unit until the engine
+ * must refuse; the verdict is sticky once seen. */
+TEST(DecoderRam, Av1FourFourFourFailsHonestly) {
+    const std::vector<uint8_t> frame(
+        testvec::av1_444_trial,
+        testvec::av1_444_trial + testvec::av1_444_trial_len);
+    auto expect_after_delay = [&frame](ucodec_decoder* d) {
+        ucodec_test::FrameSink fs;
+        ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+        ucodec_status st = UCODEC_OK;
+        int sends = 0;
+        for (; sends < 16; ++sends) {
+            st = ucodec_decoder_decode(d, frame.data(),
+                                       static_cast<int>(frame.size()), sends);
+            if (st != UCODEC_OK) break;
+        }
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, st)
+            << "no refusal within 16 sends";
+        EXPECT_LT(sends, 16);
+        EXPECT_TRUE(fs.frames.empty())
+            << "an out-of-face stream must not deliver frames";
+        const std::string why = ucodec_decoder_get_path_reason(d);
+        EXPECT_NE(std::string::npos,
+                  why.find("outside the direct decode contract"))
+            << why;
+        EXPECT_NE(std::string::npos, why.find("chain-exhausted(")) << why;
+        /* the verdict is permanent: the next send must not look OK */
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+                  ucodec_decoder_decode(d, frame.data(),
+                                        static_cast<int>(frame.size()),
+                                        1000));
+        EXPECT_TRUE(fs.frames.empty());
+    };
+
+    ucodec_decoder* d = make_dec("av1");
+    ASSERT_NE(nullptr, d);
+    expect_after_delay(d);
+    ucodec_decoder_destroy(d);
+
+    /* Hardware preference: an NVDEC AV1 engine refuses non-4:2:0 at
+     * the sequence callback or is not built; either way the session
+     * ends on the dav1d gate. */
+    d = make_dec_hw("av1");
+    ASSERT_NE(nullptr, d);
+    expect_after_delay(d);
+    ucodec_decoder_destroy(d);
+}
+
+/* H.264 High 4:4:4: OpenH264 decodes it, but the direct session's face
+ * is 8-bit 4:2:0. The SPS-header gate refuses the AU before OpenH264
+ * sees it; on hardware the shape refusal hops here first (VA/cuvid
+ * reject chroma_format_idc != 1). */
+TEST(DecoderRam, H264High444FailsHonestly) {
+    const std::string path = ::testing::TempDir() + "ucodec-td31-h444.264";
+    if (!ucodec_corpus::encode_x264(path, 64, 64, 4, "bframes=0:keyint=4",
+                                    nullptr, X264_CSP_I444)) {
+        GTEST_SKIP() << "x264 encoder unavailable";
+    }
+    std::vector<uint8_t> stream;
+    ASSERT_TRUE(read_file(path, &stream));
+    const auto aus = split_access_units_h264(stream);
+    ASSERT_FALSE(aus.empty());
+
+    ucodec_decoder* d = make_dec("h264");
+    ASSERT_NE(nullptr, d);
+    expect_shape_refusal(d, aus[0]);
+    ucodec_decoder_destroy(d);
+
+    /* The P1-4 chain leg: a hardware engine refuses the shape (cuvid's
+     * sequence callback can lag one access unit; the parser needs the
+     * next boundary), the hop lands on the software tail, and the
+     * tail's gate is the terminal verdict - not a silent zero-frame
+     * OK. */
+    d = make_dec_hw("h264");
+    ASSERT_NE(nullptr, d);
+    const ucodec_path initial = ucodec_decoder_get_path(d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+    ucodec_status st = UCODEC_OK;
+    size_t fed = 0;
+    for (; fed < aus.size() && st == UCODEC_OK; ++fed)
+        st = decode_au(d, aus[fed], static_cast<int64_t>(fed));
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, st)
+        << "the hardware chain must refuse within the stream";
+    EXPECT_LT(fed, aus.size());
+    EXPECT_TRUE(fs.frames.empty())
+        << "an out-of-face stream must not deliver frames";
+    const std::string why = ucodec_decoder_get_path_reason(d);
+    EXPECT_NE(std::string::npos,
+              why.find("outside the direct decode contract"))
+        << why;
+    EXPECT_NE(std::string::npos, why.find("chain-exhausted(")) << why;
+    if (initial == UCODEC_PATH_SW) {
+        EXPECT_EQ(std::string::npos, why.find("chain-continue("))
+            << "no hardware engine came up: the refusal is the SW tail's";
+    } else {
+        EXPECT_NE(std::string::npos, why.find("run-unsupported("))
+            << "the chain mode must record the hardware refusal";
+    }
+    ucodec_decoder_destroy(d);
+}
+
 /* Consecutive-error fallback: injection hook simulates a dying hw path.
  * On VAAPI machines (path==VAAPI) the machine must switch to SW; on
  * SW-only machines it must keep reporting errors without wedging. */

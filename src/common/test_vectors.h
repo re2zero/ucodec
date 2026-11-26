@@ -30,6 +30,10 @@ extern const unsigned char vp9_hw_trial[];
 extern const unsigned int vp9_hw_trial_len;
 extern const unsigned char av1_hw_trial[];
 extern const unsigned int av1_hw_trial_len;
+/* AV1 High profile (4:4:4) keyframe, 64x64: the out-of-face shape for
+ * the direct decode contract (dav1d delivers I420 only). TD-31 gate. */
+extern const unsigned char av1_444_trial[];
+extern const unsigned int av1_444_trial_len;
 
 } // namespace testvec
 } // namespace ucodec

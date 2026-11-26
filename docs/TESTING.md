@@ -142,7 +142,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-26 会话 33 实测）**
+**当前基线（2026-11-26 会话 34 实测）**
 
 - `build-all`：32/32 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
@@ -151,16 +151,19 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 - `build-nv` 串行：32/32（P600）；`RESOURCE_LOCK "gpu"` 保证 `-jN` 不并发
   压设备。无输出看门狗已落地：连续的静默 hw 会话会回退 SW 或 `HW_FAILED`，
   不再以“OK + 0 帧”假绿。P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会
-  因 `cuvidCreateDecoder` 会话创建失败而门禁失败（重跑即过），属设备负载，
-  非产品路径缺陷。P1-4 真机腿在 P600 跑 `cuvid -> openh264` 续链（逐像素
-  对纯软件参考）。
+  因 `cuvidCreateDecoder` 会话创建失败而门禁失败（本轮首跑一次，重跑通过），
+  属设备负载，非产品路径缺陷。P1-4 真机腿在 P600 跑 `cuvid -> openh264`
+  续链（逐像素对纯软件参考）。TD-31 交付面腿：VP9 Profile1 走
+  `cuvid -> vpx-vp9`、H.264 High444 走 `cuvid -> openh264`，均以
+  `chain-exhausted` 终态收口且 0 帧；VP9 Profile2 10-bit 仍正常交付。
 - Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`）：
   全量 ctest **32/32 无 SKIP**；`uc-test-va-direct` 24/28（4 项因未 staging
   vp9/hevc conformance 跳过；h264 参考腿 = OpenH264）。P1-4 真机腿在
-  `renderD129` 跑 `va -> openh264` 续链，含 dmabuf 输出拒绝软件跳。
-- ASan：`build-asan` 首跑 31/32（`soak_encode_av1` 失败），该项单跑 35 s
-  通过，其余 31 项通过——SVT 内存/时序形态，非产品路径；失败项复跑方为
-  定案。
+  `renderD129` 跑 `va -> openh264` 续链，含 dmabuf 输出拒绝软件跳。TD-31
+  交付面腿：`va -> vpx-vp9`（VP9 P1）与 `va -> openh264`（H.264 High444）
+  同样 `chain-exhausted`；`uc-test-decoder-ram` 32/32（含 4 个 TD-31 用例）。
+- ASan：全量 32/32 通过（本轮无复跑）；SVT 相关项在受限机器上仍属
+  内存/时序形态，失败项须单跑复核定案。
 
 ## 5. 边界验证清单（必须覆盖）
 
@@ -216,6 +219,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 | DMABUF 输出无 SW 跳 | ✅ | HW_FAILED/NO_DEVICE |
 | 连续错误/错误密度回退 | ✅ | 切换 reason/路径可见 |
 | 硬件首包 `UNSUPPORTED` | ✅ | 首帧前续链：前缀重放 + 同包重试下一引擎，成功时 `decode` 返回 OK、逐像素对纯软件参考；SW 尾/禁止 SW/DMABUF/首帧后四条边界保持 `UNSUPPORTED` 且不改变路径（P1-4） |
+| 交付面出形状（4:2:2/4:4:4） | ✅ | vpx/dav1d 的 I420 交付门（VP9 P1、AV1 High profile 4:4:4）、OpenH264 首个 SPS 门（High10/422/444、CAVLC444）、cuvid VP9 profile 门：运行期 `UNSUPPORTED` 且粘性、0 帧、reason 含形状；P1-4 续链落到这些引擎时终态 `chain-exhausted`（TD-31；SW 构建 + P600 + Intel 真机） |
 | “OK + 连续 0 帧”静默会话 | ✅ | 看门狗（64 包）回退/报错；reason 含 `no-output-watchdog=64` |
 | 编码器运行期硬件失败 | ✅ | 软件重建一次：未交付帧重提（新会话首帧 key）、已交付帧不重提（下一帧强制 IDR）、`dts` 跨会话严格递增（常量偏移）、DMABUF 输入不回退；禁止回退/重建失败原样报错。SW-only 机断言不误触发 |
 | 错误注入不误伤坏输入 | ✅ | 转换期 `INVALID_ARG` 不进健康计数 |

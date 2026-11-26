@@ -48,12 +48,6 @@ bool more_rbsp_data_in_pps(const H264Sps& sps) {
     return !((p == 66 || p == 77 || p == 88) && !sps.transform_bypass);
 }
 
-bool high_family_profile(int p) {
-    return p == 100 || p == 110 || p == 122 || p == 244 || p == 44 ||
-           p == 83 || p == 86 || p == 118 || p == 128 || p == 138 ||
-           p == 144;
-}
-
 /* One HRD parameter set body (skipped bit-exactly). */
 bool parse_hrd(BitReader* rb) {
     const uint32_t cpb_cnt = rb->ue();
@@ -172,7 +166,7 @@ bool H264ParamSets::put_sps(BitReader* rb) {
     std::memset(sps.scaling_matrix4, 16, sizeof(sps.scaling_matrix4));
     std::memset(sps.scaling_matrix8, 16, sizeof(sps.scaling_matrix8));
 
-    if (high_family_profile(sps.profile_idc)) {
+    if (h264_high_family_profile(sps.profile_idc)) {
         sps.chroma_format_idc = static_cast<int>(rb->ue());
         if (sps.chroma_format_idc > 3) return false;
         if (sps.chroma_format_idc == 3) {

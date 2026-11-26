@@ -276,6 +276,15 @@ reason 为 `no-output-watchdog=64 -> sw fallback`；不允许（或 DMABUF）
 `UNSUPPORTED` 终态，不重启会话；链尽同样保留原会话并返回 `UNSUPPORTED`。
 前缀超过 1 MiB / 64 包时拒绝续链。
 
+软件交付面形状门（TD-31）：公开输出面只覆盖 4:2:0 8/10-bit。`vpx-vp9`/
+`dav1d` 只交付 I420（VP9 Profile1/3、AV1 High profile 的 4:2:2/4:4:4 等
+在出帧点返回 `UNSUPPORTED`）；H.264 软件腿（OpenH264）在首个 SPS 拒绝
+High10/High422/High444/CAVLC444 及非 8-bit 4:2:0 的 high-family SPS；
+NVDEC 的 VP9 在首次 decode 按未压缩帧头拒绝 P1/P3。判定是**粘性**的：
+后续包与 `flush` 继续返回 `UNSUPPORTED`，不会出现“`OK` + 0 帧”的健康
+会话；P1-4 续链落到这些引擎时同样以 `chain-exhausted` 收口。需要
+I422/I444 输出属于公共格式面扩展（TECH-DEBT TD-05），当前不支持。
+
 ### PTS 语义
 
 - 输入 `pts` 随包传入，单位由调用方定（约定：**一个单位 = 一个显示帧
