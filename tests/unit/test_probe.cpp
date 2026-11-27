@@ -84,3 +84,66 @@ TEST(Probe, RepeatCallsStable) {
         EXPECT_EQ(a.codec_caps[i].nvdec, b.codec_caps[i].nvdec);
     }
 }
+
+/* P1-10: the node table is the per-node truth behind the default
+ * selection; every enumerated node carries the same codec row set. */
+TEST(Probe, NodeTableContract) {
+    int total = -1;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe_nodes(nullptr, 0, &total));
+    ASSERT_GE(total, 0);
+    ASSERT_LE(total, UCODEC_MAX_NODES * 64); /* sanity, no fixed cap */
+
+    std::vector<ucodec_node_caps> nodes(
+        static_cast<size_t>(total > 0 ? total : 1));
+    int again = -1;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe_nodes(nodes.data(), total, &again));
+    EXPECT_EQ(total, again);
+
+    ucodec_probe_result r{};
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
+    for (int i = 0; i < total; ++i) {
+        const ucodec_node_caps& n = nodes[static_cast<size_t>(i)];
+        EXPECT_GT(std::strlen(n.node), 0u);
+        EXPECT_EQ(0, std::strncmp(n.node, "/dev/dri/renderD", 16));
+        EXPECT_LT(std::strlen(n.node), sizeof(n.node));
+        EXPECT_EQ(r.n_codec_caps, n.n_codec_caps);
+        for (int j = 0; j < n.n_codec_caps; ++j) {
+            EXPECT_EQ(0, std::strcmp(n.codec_caps[j].codec,
+                                      r.codec_caps[j].codec));
+            if (!n.vaapi) {
+                EXPECT_EQ(0, n.codec_caps[j].vaapi_enc);
+                EXPECT_EQ(0, n.codec_caps[j].vaapi_dec);
+            }
+        }
+        if (n.vaapi) {
+            EXPECT_GT(std::strlen(n.driver), 0u);
+        } else {
+            EXPECT_EQ('\0', n.driver[0]);
+        }
+        if (i > 0) { /* ascending renderD order */
+            EXPECT_LT(std::strcmp(nodes[static_cast<size_t>(i - 1)].node,
+                                  n.node),
+                      0);
+        }
+    }
+}
+
+TEST(Probe, NodeTableCapacityAndArguments) {
+    int unused = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_probe_nodes(nullptr, 1, &unused));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_probe_nodes(nullptr, -1, &unused));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_probe_nodes(nullptr, 0, nullptr));
+
+    int total = 0;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe_nodes(nullptr, 0, &total));
+    if (total == 0) GTEST_SKIP() << "machine exposes no render node";
+    ucodec_node_caps one{};
+    int count = 0;
+    ASSERT_EQ(UCODEC_OK, ucodec_probe_nodes(&one, 1, &count));
+    EXPECT_EQ(total, count); /* total is reported, rows are capped */
+    EXPECT_GT(std::strlen(one.node), 0u);
+    EXPECT_GT(one.n_codec_caps, 0);
+}

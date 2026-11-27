@@ -8,6 +8,7 @@
 #ifndef UCODEC_TESTS_UNIT_CORPUS_GEN_H
 #define UCODEC_TESTS_UNIT_CORPUS_GEN_H
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -140,7 +141,7 @@ inline bool write_nal(FILE* f, const void* data, int size) {
 inline bool encode_x264(const std::string& path, int w, int h, int frames,
                         const std::string& params,
                         std::vector<int64_t>* au_pts = nullptr,
-                        int csp = X264_CSP_I420) {
+                        int csp = X264_CSP_I420, bool gray = false) {
     x264_param_t p;
     if (x264_param_default_preset(&p, "veryfast", nullptr) < 0) return false;
     for (const auto& kv : parse_params(params)) {
@@ -187,6 +188,16 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
             fill_yuv420(pic.img.plane[0], pic.img.plane[1], pic.img.plane[2],
                         w, h, i, pic.img.i_stride[0]);
         }
+        if (gray) {
+            /* neutral mid-gray texture: a decoded/imported gray frame must
+             * survive YUV->RGB as a neutral pixel (P1-9 NVDEC EGL gate) */
+            std::memset(pic.img.plane[0], 0x80,
+                        static_cast<size_t>(pic.img.i_stride[0]) * h);
+            std::memset(pic.img.plane[1], 0x80,
+                        static_cast<size_t>(pic.img.i_stride[1]) * (h / 2));
+            std::memset(pic.img.plane[2], 0x80,
+                        static_cast<size_t>(pic.img.i_stride[2]) * (h / 2));
+        }
         pic.i_pts = i;
         x264_nal_t* nal = nullptr;
         int nnal = 0;
@@ -221,7 +232,8 @@ inline bool encode_x264(const std::string& path, int w, int h, int frames,
 inline bool encode_x265(const std::string& path, int w, int h, int frames,
                         const std::string& params, int bit_depth = 8,
                         int csp = X265_CSP_I420,
-                        std::vector<int64_t>* au_pts = nullptr) {
+                        std::vector<int64_t>* au_pts = nullptr,
+                        bool gray = false) {
     const x265_api* api = x265_api_get(bit_depth);
     if (!api) return false;
     x265_param* p = api->param_alloc();
@@ -322,6 +334,26 @@ inline bool encode_x265(const std::string& path, int w, int h, int frames,
                     v16[r * (cstride / 2) + c] = static_cast<uint16_t>(
                         ((c * 7 + r * 3 + i * 5) & 0xff) << 2);
                 }
+        }
+        if (gray) {
+            if (bps == 1) {
+                std::memset(y.data(), 0x80,
+                            static_cast<size_t>(stride) * h);
+                std::memset(u.data(), 0x80,
+                            static_cast<size_t>(cstride) * ch);
+                std::memset(v.data(), 0x80,
+                            static_cast<size_t>(cstride) * ch);
+            } else {
+                auto* y16 = reinterpret_cast<uint16_t*>(y.data());
+                auto* u16 = reinterpret_cast<uint16_t*>(u.data());
+                auto* v16 = reinterpret_cast<uint16_t*>(v.data());
+                std::fill(y16, y16 + static_cast<size_t>(stride / 2) * h,
+                          static_cast<uint16_t>(512));
+                std::fill(u16, u16 + static_cast<size_t>(cstride / 2) * ch,
+                          static_cast<uint16_t>(512));
+                std::fill(v16, v16 + static_cast<size_t>(cstride / 2) * ch,
+                          static_cast<uint16_t>(512));
+            }
         }
         pic->planes[0] = y.data();
         pic->planes[1] = u.data();

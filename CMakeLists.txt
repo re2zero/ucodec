@@ -128,6 +128,29 @@ if(UCODEC_ENABLE_NVENC)
         src/hw/nv/nvenc_direct.cpp
         src/hw/nv/cuvid_direct.cpp
     )
+    # P1-9: NVDEC dma-buf output. Desktop NVIDIA cannot export CUDA
+    # allocations as dma-bufs (CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED is
+    # 0 on the fleet), so the engine allocates a linear dma-buf through
+    # GBM and maps it into CUDA through EGL
+    # (cuGraphicsEGLRegisterImage). Optional: a build without libgbm
+    # still compiles and answers UNSUPPORTED for DMABUF output, with the
+    # reason recorded.
+    pkg_check_modules(GBM_CORE QUIET gbm)
+    if(GBM_CORE_FOUND)
+        target_sources(ucodec PRIVATE src/hw/nv/nv_dmabuf.cpp)
+        target_compile_definitions(ucodec PRIVATE UCODEC_NV_DMABUF=1)
+        target_include_directories(ucodec PRIVATE
+            ${EGL_INCLUDE_DIRS} ${GBM_CORE_INCLUDE_DIRS})
+        target_link_libraries(ucodec PRIVATE
+            ${EGL_LIBRARIES} ${GBM_CORE_LIBRARIES})
+        target_link_directories(ucodec PRIVATE
+            ${EGL_LIBRARY_DIRS} ${GBM_CORE_LIBRARY_DIRS})
+        message(STATUS "ucodec: NVDEC dma-buf export enabled "
+                       "(gbm ${GBM_CORE_VERSION}, EGL device platform)")
+    else()
+        message(STATUS "ucodec: libgbm not found; NVDEC dma-buf output "
+                       "reports UNSUPPORTED")
+    endif()
     message(STATUS "ucodec: NVENC/NVDEC direct engines compiled in "
                    "(ffnvcodec headers: ${FFNV_INCLUDE_DIR})")
 endif()
@@ -310,8 +333,9 @@ install(FILES include/ucodec/ucodec.h include/ucodec/ucodec_egl.h
 )
 
 # The EGL helper runtime rides in the core runtime package (0.3.1): one
-# package carries every shipped .so, while the separate NEEDED set keeps
-# the core library free of EGL/GLESv2 at link time.
+# package carries every shipped .so. The helper keeps its own NEEDED set;
+# the core library links no EGL/GLESv2 unless the optional NVENC build
+# enables the P1-9 NVDEC dma-buf exporter (which needs EGL + gbm).
 install(TARGETS ucodec-egl EXPORT ucodecTargets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
             NAMELINK_COMPONENT dev

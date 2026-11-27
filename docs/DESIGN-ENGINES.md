@@ -29,7 +29,7 @@ src/parse/                  NAL/参数集/DPB/MP4->Annex-B 等共享码流服务
 |---|---|---|---|---|
 | `va` | PlatformHw | VAAPI | H.264 8-bit、HEVC Main / Main 10 8/10-bit | H.264 8-bit、HEVC Main/Main10、VP9 P0/P2 |
 | `nvenc` | VendorHw | NVENC | H.264 8-bit、HEVC 8/10-bit、AV1 8/10-bit | — |
-| `cuvid` | VendorHw | NVDEC | — | H.264/HEVC/VP9 8/10-bit；AV1 8/10-bit |
+| `cuvid` | VendorHw | NVDEC | — | H.264/HEVC/VP9 8/10-bit；AV1 8/10-bit；dmabuf 导出（P1-9） |
 | `x264` | Software | SW | H.264 8-bit | — |
 | `x265` | Software | SW | HEVC 8/10-bit | — |
 | `vpx-vp9` | Software | SW | VP9 Profile0/2 8/10-bit | VP9 8/10-bit |
@@ -204,8 +204,25 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   `cuvidParseVideoData` 返回 `CUDA_ERROR_*` 也先按形状判定
   `UNSUPPORTED`（RTX 5090 的 AV1 4:4:4 实测），P1-4 才能继续到 dav1d
   的诚实拒绝，而不是把契约拒绝误报成 `HW_FAILED`。
-- 无 DMA-BUF 导出（TD-20）；AV1 8/10-bit 已在 RTX 5090 对 dav1d
-  逐像素（TD-04）。
+- DMA-BUF 导出（P1-9，关闭 TD-20）：桌面 NVIDIA **不能**把 CUDA 分配
+  导出成 dma-buf——P600 与 RTX 5090（驱动 580）实测
+  `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=0`、
+  `cuMemGetHandleForAddressRange`（VMM/cuMemAlloc/cuvid 映射指针）均
+  `CUDA_ERROR_NOT_SUPPORTED`，`cuMemExportToShareableHandle` 的 POSIX
+  fd 指向 `/dev/nvidiactl`（CUDA IPC，不是 dma-buf）。可行的驱动形态
+  是反方向：GBM 分配**线性** dma-buf → `eglCreateImageKHR` →
+  `cuGraphicsEGLRegisterImage` → `cuGraphicsResourceGetMappedEglFrame`
+  拿到 plane 指针 → `cuMemcpy2D` 从 cuvid 映射面拷入（GPU→GPU，无
+  DtoH）。8-bit 直接分配线性 NV12；10-bit P010 用**双倍宽线性 NV12**
+  的同尺寸分配按 P010 解释（dma-buf 无格式语义，只有 stride/offset；
+  NVIDIA GBM 不提供 10-bit 格式）。公开描述符恒为
+  `DRM_FORMAT_MOD_LINEAR`、两平面，plane 1 offset 用 GBM 的填充值
+  （8-bit）或 `stride*coded_h`（P010）。构建期需要 EGL + gbm
+  （`UCODEC_NV_DMABUF`）；缺失或 EGL device 不可用时 create 失败并
+  记录原因，绝不降级成 RAM。P600 实测 H.264/HEVC 8-bit/VP9 NV12 与
+  HEVC Main10 P010 的 EGL 导入采样非黑，fd 回调内有效/回调后关闭。
+  实现：`src/hw/nv/nv_dmabuf.{h,cpp}`。
+- AV1 8/10-bit 已在 RTX 5090 对 dav1d 逐像素（TD-04）。
 
 ### 5.3 软件引擎
 
@@ -411,8 +428,10 @@ flush 循环调用直到某次不再出包（与 x264/x265 的 drain 同形状�
 | av1 | 0（无直调引擎） | 0（无直调引擎） | NVENC trial | NVDEC trial |
 
 位只在该引擎真机试用成功后置 1；0 = 未验证/不支持，不是猜测。
-`has_vaapi/has_nvenc/has_nvdec` 是各行位的 OR；`render_node` 是当前选中
-的 VAAPI 节点（first-wins，可用 `UCODEC_RENDER_NODE` 覆盖）。
+`has_vaapi/has_nvenc/has_nvdec` 是各行位的 OR。P1-10 起每个枚举节点都有
+自己的 VAAPI 试用行（`ucodec_probe_nodes()`）；进程级 `render_node` 是
+首个可用节点，会话可用 `ucodec_*_config.render_node` 钉住节点，空值则按
+目标 codec 的试用位自动选。`UCODEC_RENDER_NODE` 仍可收窄枚举（测试钩子）。
 
 ## 7. 硬件门槛债（未解锁不实现）
 

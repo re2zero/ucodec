@@ -38,7 +38,10 @@ x264/x265，组合二进制实质为 GPL-2+。计划中的 `UCODEC_ENABLE_GPL=OF
 回退链显式且全程留痕：`ucodec_probe` 每进程一次核验能力
 （逐 DRM 节点 `vaInitialize` + 试编/试解），会话按该 codec 的有序链
 （VA-API → NVENC → SW，按 codec 提供）逐跳创建，每跳写入
-`get_path_reason()`——绝不静默降级。
+`get_path_reason()`——绝不静默降级。`ucodec_probe_nodes()` 暴露每个
+节点自己的 codec 试用矩阵；`ucodec_enc_config.render_node` /
+`ucodec_dec_config.render_node` 可把会话钉到某个 VAAPI 节点（空 = 按
+codec 自动选最佳；显式节点不可用会如实记录并拒绝，不静默换 GPU）。
 
 ### 当前 codec 矩阵
 
@@ -92,7 +95,7 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # GBM/EGL 可用时 33 项；硬件腿诚实 SKIP
+cd build && ctest        # GBM/EGL 可用时 34 项；硬件腿诚实 SKIP
 ```
 
 门禁：默认 / NVENC+Werror / ASan 构建（测试数随构建形状变化）；
@@ -133,7 +136,11 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
   VAAPI（HEVC Main 10）与 NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；
   H.264 10-bit、12-bit、4:2:2/4:4:4、场编码解码不在当前契约。
 - VA-API VP9/AV1 编码与 VA-API AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
-- NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
+- NVDEC 的 DMA-BUF 输出走「线性 GBM 缓冲 + EGL 映射进 CUDA」：桌面
+  NVIDIA 不能把 CUDA 分配导出成 dma-buf
+  （`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=0`），解码面由 `cuMemcpy2D`
+  在 GPU 内拷贝，不经过主机内存；无 libgbm 的构建诚实返回
+  `UNSUPPORTED`。NVDEC 中途分辨率变化仍不支持。
 - 解码 PTS 按显示位交付；多帧包规则（VP9 超帧/show_existing、dav1d 多 TU、
   B 帧重排）均有测试钉死，语义见 API.md「PTS 语义」。
 - 编码器运行期回退会把失败的硬件会话重建到同一 codec 行的软件引擎

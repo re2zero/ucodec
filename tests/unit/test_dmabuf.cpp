@@ -7,7 +7,9 @@
  *   vector, fd alive inside the callback and dead right after, plane
  *   layout sane (NV12: 2 planes, stride >= width), fd count stable (no
  *   leak across frames);
- * - NVENC builds without VAAPI: nvdec hop refusal recorded in reason. */
+ * - NVENC builds without VAAPI: NVDEC serves DMABUF output through the
+ *   GBM/EGL-CUDA exporter when the machine provides it (P1-9), otherwise
+ *   the create fails loudly with HW_FAILED - never a RAM downgrade. */
 #include "test_util.h"
 
 #include <gtest/gtest.h>
@@ -111,7 +113,10 @@ TEST(DmabufOutput, NoHwChainFailsWithHonestCode) {
     ucodec_decoder* d = nullptr;
     const ucodec_status st = ucodec_decoder_create(&c, &d);
     if (st == UCODEC_OK) {
-        EXPECT_EQ(UCODEC_PATH_VAAPI, ucodec_decoder_get_path(d));
+        /* VAAPI or the P1-9 NVDEC exporter: both are hardware faces */
+        const ucodec_path p = ucodec_decoder_get_path(d);
+        EXPECT_TRUE(p == UCODEC_PATH_VAAPI || p == UCODEC_PATH_NVDEC)
+            << "path=" << static_cast<int>(p);
         ucodec_decoder_destroy(d);
         return;
     }
@@ -127,9 +132,9 @@ TEST(DmabufOutput, NoHwChainFailsWithHonestCode) {
     }
 }
 
-TEST(DmabufOutput, NvdecRefusalRecorded) {
+TEST(DmabufOutput, NvdecDmabufExportHonest) {
     if (!nvdec_available()) UC_SKIP_NO_HW("nv", "no NVDEC on this machine/build");
-    if (vaapi_available()) GTEST_SKIP() << "VAAPI answers first; nothing to refuse";
+    if (vaapi_available()) GTEST_SKIP() << "VAAPI answers first; NVDEC is not reached";
     ucodec_probe_result r;
     ASSERT_EQ(UCODEC_OK, ucodec_probe(&r));
     ASSERT_EQ(0, r.has_vaapi);
@@ -137,8 +142,21 @@ TEST(DmabufOutput, NvdecRefusalRecorded) {
 
     ucodec_dec_config c = dmabuf_cfg("h264");
     ucodec_decoder* d = nullptr;
-    ASSERT_EQ(UCODEC_ERR_HW_FAILED, ucodec_decoder_create(&c, &d))
+    const ucodec_status st = ucodec_decoder_create(&c, &d);
+    if (st == UCODEC_OK) {
+        /* P1-9: the desktop-NVIDIA export path (linear GBM buffer mapped
+         * into CUDA through EGL) is available on this machine. The
+         * pixel/fd contract gate lives in egl_import. */
+        ASSERT_NE(nullptr, d);
+        EXPECT_EQ(UCODEC_PATH_NVDEC, ucodec_decoder_get_path(d));
+        ucodec_decoder_destroy(d);
+        return;
+    }
+    /* No EGL device/GBM backend: the engine must fail loudly instead of
+     * serving a RAM session under a DMABUF request. */
+    EXPECT_EQ(UCODEC_ERR_HW_FAILED, st)
         << "reason trail: nvdec dmabuf refusal must surface as HW_FAILED";
+    EXPECT_EQ(nullptr, d);
 }
 
 TEST(DmabufOutput, ExportRoundtripOnVaapi) {

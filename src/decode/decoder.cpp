@@ -109,6 +109,7 @@ bool validate_dec_config(const ucodec_dec_config* c, DecConfig* out,
                                       ? c->max_consecutive_errors
                                       : 32;
     out->output = c->output;
+    if (c->render_node) out->render_node = c->render_node;
     if (out->output == UCODEC_OUTPUT_DMABUF && !out->prefer_hw) {
         *reason = "dmabuf output requires prefer_hw (software frames are "
                   "RAM-only)";
@@ -189,7 +190,15 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
         }
     }
 
-    const ucodec::ProbeDetail& probe = ucodec::probe_cached();
+    /* P1-10: resolve the per-session VAAPI node once; the chosen path is
+     * stored in the session config so thread-budget/engine rebuilds keep
+     * it. A refused explicit node stays in the config for the reason. */
+    ucodec::ProbeDetail probe =
+        ucodec::probe_for_session(cfg.render_node.c_str(), cfg.codec, false);
+    if (!probe.session_node_rejected && probe.pub.render_node[0])
+        cfg.render_node = probe.pub.render_node;
+    dec->cfg = cfg;
+
     const ucodec_codec_caps* caps = ucodec::find_caps(probe.pub, cfg.codec);
     if (!caps) {
         /* Unreachable for a validated canonical name (the matrix always

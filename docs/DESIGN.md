@@ -76,9 +76,11 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
 3. **RAM 统一底座**：软件/硬件 RAM 输出都填同一 `ucodec_frame`
    （format/linesize/plane 指针）。VAAPI/NVDEC 的 RAM 模式显式下载；不做
    隐藏转换。
-4. **DMA-BUF 显式**：`output=DMABUF` 只走能导出的硬件路径（当前仅
-   VAAPI 解码）；不做隐式下载，不伪造 SW 跳。编码输入 DMA-BUF 当前仅
-   VAAPI + NV12 + 单 object。
+4. **DMA-BUF 显式**：`output=DMABUF` 只走能导出的硬件路径（VAAPI 解码；
+   NVDEC 解码经 GBM 线性 dma-buf + EGL-CUDA interop，P1-9）；不做隐式
+   下载，不伪造 SW 跳。NVDEC 的导出是 GPU 侧 `cuMemcpy2D` 拷贝，RAM
+   回调不会触发；构建期无 EGL/gbm 时诚实失败，不降级。编码输入 DMA-BUF
+   当前仅 VAAPI + NV12 + 单 object。
 5. **错误语义**：无设备 `NO_DEVICE`；能力真实缺失 `UNSUPPORTED`；硬件
    路径失败且禁止回退 `HW_FAILED`；软件运行期失败 `SW_FAILED`；导入/导出
    失败 `DMABUF`；非法参数/句柄 `INVALID_ARG`。错误不跨 C 边界抛异常。
@@ -149,13 +151,18 @@ codec 行的软件引擎槽**重建一次**（P1-3）：
 `ucodec_probe` 每进程一次：
 
 1. 枚举 `/dev/dri/renderD*`（或 `UCODEC_RENDER_NODE`）；
-2. 逐节点 `vaInitialize`；第一个成功节点作为当前 VAAPI 节点；
-3. 对该节点逐 codec 做直调试编码/试解码（VA 引擎真实路径）；
+2. 逐节点 `vaInitialize`，对**每个**成功节点跑完整 codec 试用矩阵
+   （P1-10；节点能力独立保存，`ucodec_probe_nodes()` 可查）；
+3. 进程级结果取首个成功节点（历史 first-wins 行为，供无 codec 上下文
+   的调用者）；
 4. CUDA 试探独立运行（NVENC/NVDEC 构建）；
 5. 结果写入 `ucodec_probe_result.codec_caps[]`，位只在试用成功后置 1。
 
 `has_vaapi/has_nvenc/has_nvdec` 是路径级汇总；`render_node`/`va_driver`
-是当前选择。无设备/权限不足/驱动损坏都只是位 0，不崩溃。
+是进程级默认节点。会话创建时 `ucodec_*_config.render_node` 为空则按
+codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）；显式路径
+只在该节点尝试，拒绝原因记录节点名。无设备/权限不足/驱动损坏都只是
+位 0，不崩溃。
 
 ## 7. 构建与打包
 

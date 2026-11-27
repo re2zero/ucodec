@@ -41,6 +41,10 @@ struct DecConfig {
      * Engines without a thread knob never see a nonzero value: the
      * public setter answers UNSUPPORTED for them. */
     int threads = 0;
+    /* Per-session VAAPI render node (P1-10): empty = automatic choice.
+     * create resolves the request once and stores the chosen path here,
+     * so thread-budget rebuilds and diagnostics keep the same node. */
+    std::string render_node;
 };
 
 /* One decoder path implementation. `errors` reports how many consecutive

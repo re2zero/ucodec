@@ -122,6 +122,35 @@ typedef struct {
  * /dev/dri is missing or permissions are wrong: reports has_vaapi=0. */
 ucodec_status ucodec_probe(ucodec_probe_result* out);
 
+/* P1-10: every enumerated render node with its own per-codec trial bits.
+ * The default result above is the automatic choice for a codec-less
+ * session (first VAAPI-capable node); this table exposes what each node
+ * can actually do, so a caller can pin sessions with
+ * ucodec_*_config.render_node. Rows are ordered like the probe: node
+ * path ascending, codec rows in ucodec_probe_result.codec_caps order.
+ * A node whose vaInitialize failed keeps vaapi=0 and all-zero codec
+ * bits. Fills up to capacity rows and always stores the total in
+ * *count; out may be NULL only when capacity is 0. Cached with the
+ * probe, so the result is stable for the process lifetime. */
+#define UCODEC_MAX_NODES 8
+
+typedef struct {
+    char codec[UCODEC_CODEC_NAME_MAX]; /* canonical name                 */
+    int vaapi_enc;                     /* trial-encode verified on node  */
+    int vaapi_dec;                     /* trial-decode verified on node  */
+} ucodec_node_codec_caps;
+
+typedef struct {
+    char node[64];       /* /dev/dri/renderD* path                       */
+    char driver[64];     /* VA vendor string, "" when vaapi=0            */
+    int vaapi;           /* 1 if vaInitialize succeeded on this node     */
+    int n_codec_caps;    /* rows filled in codec_caps                   */
+    ucodec_node_codec_caps codec_caps[UCODEC_MAX_CODECS];
+} ucodec_node_caps;
+
+ucodec_status ucodec_probe_nodes(ucodec_node_caps* out, int capacity,
+                                 int* count);
+
 /* Human-readable last probe decision log (fallback reasons etc.). Returns
  * a NUL-terminated static string, valid until next ucodec_probe call. */
 const char* ucodec_probe_last_reason(void);
@@ -239,6 +268,17 @@ typedef struct {
      * no engine that could serve the requested depth exists on this
      * machine. */
     int bit_depth;
+    /* Render node selection (P1-10, additive): a specific
+     * "/dev/dri/renderD*" path pins the VAAPI session to that node
+     * (typically one row of ucodec_probe_nodes()). NULL/"" selects
+     * automatically: the first node whose VAAPI trial verified this
+     * codec's encode, else the first VAAPI-capable node. An explicit
+     * node that cannot serve the codec is never replaced silently by
+     * another GPU: the VAAPI hop records the node and is skipped, and
+     * the chain continues according to allow_sw_fallback. NVENC/NVDEC
+     * sessions ignore this field (they address the CUDA device, not a
+     * DRM render node). */
+    const char* render_node;
 } ucodec_enc_config;
 
 ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
@@ -504,6 +544,10 @@ typedef struct {
      * need). Copied at create: caller memory may die right after. */
     const uint8_t* extradata;
     int extradata_size;              /* > 0 together with extradata */
+    /* Per-session VAAPI render node (P1-10, additive); same semantics as
+     * ucodec_enc_config.render_node. Auto when NULL/"". NVDEC sessions
+     * ignore it. */
+    const char* render_node;
 } ucodec_dec_config;
 
 ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,

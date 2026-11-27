@@ -39,6 +39,36 @@ int main() {
                     i + 1 < r.n_codec_caps ? "," : "");
     }
     std::printf("  ],\n");
+    ucodec_node_caps nodes[UCODEC_MAX_NODES];
+    int n_nodes = 0;
+    ucodec_status nst =
+        ucodec_probe_nodes(nodes, UCODEC_MAX_NODES, &n_nodes);
+    if (nst != UCODEC_OK) {
+        std::fprintf(stderr, "ucodec_probe_nodes failed: %d\n",
+                     static_cast<int>(nst));
+        return 1;
+    }
+    const int shown = n_nodes < UCODEC_MAX_NODES ? n_nodes : UCODEC_MAX_NODES;
+    std::printf("  \"n_nodes\": %d,\n", n_nodes);
+    std::printf("  \"nodes\": [\n");
+    for (int i = 0; i < shown; ++i) {
+        const ucodec_node_caps* n = &nodes[i];
+        std::printf("    {\"node\": ");
+        jstr(n->node);
+        std::printf(", \"driver\": ");
+        jstr(n->driver);
+        std::printf(", \"vaapi\": %d, \"codecs\": [", n->vaapi);
+        for (int j = 0; j < n->n_codec_caps; ++j) {
+            std::printf("{\"codec\": ");
+            jstr(n->codec_caps[j].codec);
+            std::printf(", \"vaapi_enc\": %d, \"vaapi_dec\": %d}%s",
+                        n->codec_caps[j].vaapi_enc,
+                        n->codec_caps[j].vaapi_dec,
+                        j + 1 < n->n_codec_caps ? ", " : "");
+        }
+        std::printf("]}%s\n", i + 1 < shown ? "," : "");
+    }
+    std::printf("  ],\n");
     std::printf("  \"render_node\": ");
     jstr(r.render_node);
     std::printf(",\n  \"va_driver\": ");

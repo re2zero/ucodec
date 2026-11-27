@@ -23,6 +23,8 @@ EngineVerdict gate_va_enc(const ProbeDetail& p, const ucodec_codec_caps& caps,
     if (p.forced_hw_fail)
         return {EngineGate::NotSupported,
                 "hw-forced-fail: encode trial suppressed"};
+    if (p.session_node_rejected)
+        return {EngineGate::NotSupported, p.session_node_reason};
     if (!caps.vaapi_enc)
         return {EngineGate::NotSupported,
                 "vaapi " + codec + " encode not supported by driver (trial)"};
@@ -36,6 +38,8 @@ EngineVerdict gate_va_dec(const ProbeDetail& p, const ucodec_codec_caps& caps,
     if (p.forced_hw_fail)
         return {EngineGate::NotSupported,
                 "hw-forced-fail: decode trial suppressed"};
+    if (p.session_node_rejected)
+        return {EngineGate::NotSupported, p.session_node_reason};
     if (!caps.vaapi_dec)
         return {EngineGate::NotSupported,
                 "vaapi " + codec + " decode not supported by driver (trial)"};
@@ -72,12 +76,12 @@ std::unique_ptr<IEncoderImpl> va_enc_create(const char* id,
                                             std::string* reason,
                                             ucodec_status* status) {
     (void)id; /* the impl is the va engine: fixed identity */
+    const char* node =
+        cfg.render_node.empty() ? probe.pub.render_node : cfg.render_node.c_str();
     if (cfg.codec == "h264")
-        return create_vah264_encoder(cfg, probe.pub.render_node, reason,
-                                     status);
+        return create_vah264_encoder(cfg, node, reason, status);
     if (cfg.codec == "hevc")
-        return create_vahevc_encoder(cfg, probe.pub.render_node, reason,
-                                     status);
+        return create_vahevc_encoder(cfg, node, reason, status);
     if (reason)
         *reason = "no direct va encoder for " + cfg.codec;
     if (status) *status = UCODEC_ERR_UNSUPPORTED;
@@ -91,12 +95,14 @@ std::unique_ptr<IDecoderImpl> va_dec_create(const char* id,
                                             ucodec_status* status) {
     (void)id;
     (void)status; /* shape refusals surface from the first packet */
+    const char* node =
+        cfg.render_node.empty() ? probe.pub.render_node : cfg.render_node.c_str();
     if (cfg.codec == "h264")
-        return create_vah264_decoder(cfg, probe.pub.render_node, reason);
+        return create_vah264_decoder(cfg, node, reason);
     if (cfg.codec == "hevc")
-        return create_vahevc_decoder(cfg, probe.pub.render_node, reason);
+        return create_vahevc_decoder(cfg, node, reason);
     if (cfg.codec == "vp9")
-        return create_vavp9_decoder(cfg, probe.pub.render_node, reason);
+        return create_vavp9_decoder(cfg, node, reason);
     if (reason)
         *reason = "no direct va decoder for " + cfg.codec;
     return nullptr;

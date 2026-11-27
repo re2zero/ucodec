@@ -21,6 +21,7 @@
 #include "../../parse/bitreader.h"
 #include "../../parse/vp9_frame.h"
 #include "nv_dl.h"
+#include "nv_dmabuf.h"
 
 #include <cstring>
 #include <string>
@@ -100,6 +101,11 @@ public:
     ~CuvidDirect() override {
         if (api_) {
             nv::CtxGuard guard(*api_, ctx_);
+            /* the dma-buf exporter unregisters its CUDA-EGL resource:
+             * do it while the session context is current */
+#if defined(UCODEC_NV_DMABUF)
+            dmabuf_.reset();
+#endif
             if (parser_)
                 api_->cuvid->cuvidDestroyVideoParser(parser_);
             if (decoder_)
@@ -114,6 +120,7 @@ public:
         if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
         nv::CtxGuard guard(*api_, ctx_);
         err_pending_ = false;
+        display_failed_ = false;
         seq_rejected_ = false;
         active_cb_ = &cb;
 
@@ -138,6 +145,20 @@ public:
         }
         const CUresult parse_rc =
             api_->cuvid->cuvidParseVideoData(parser_, &pkt);
+        if (dmabuf_failed_) {
+            /* The sequence callback accepted the stream but the dma-buf
+             * export (GBM/EGL/CUDA interop) could not be set up: a
+             * device-path failure, not a stream-shape verdict. */
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_HW_FAILED;
+        }
+        if (display_failed_) {
+            /* A display callback could not deliver (map/copy failure);
+             * keep its detailed reason instead of the generic parse
+             * verdict below. */
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_HW_FAILED;
+        }
         if (seq_rejected_) {
             /* The sequence callback refused the stream shape; surface
              * the contract verdict instead of silently dropping packets
@@ -162,13 +183,13 @@ public:
     }
 
     ucodec_status flush(const FrameCb& cb) override {
+        /* the VP9 profile verdict is permanent for the session (TD-31) */
+        if (vp9_shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
         nv::CtxGuard guard(*api_, ctx_);
         err_pending_ = false;
+        display_failed_ = false;
         seq_rejected_ = false;
         active_cb_ = &cb;
-        /* a VP9 profile outside the face is a permanent stream verdict
-         * (TD-31): no packet of this stream can come back into it */
-        if (vp9_shape_unsupported_) return UCODEC_ERR_UNSUPPORTED;
         CUVIDSOURCEDATAPACKET pkt{};
         pkt.flags = CUVID_PKT_ENDOFSTREAM;
         if (api_->cuvid->cuvidParseVideoData(parser_, &pkt) != CUDA_SUCCESS) {
@@ -176,6 +197,8 @@ public:
             ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
         }
+        if (dmabuf_failed_) return UCODEC_ERR_HW_FAILED;
+        if (display_failed_) return UCODEC_ERR_HW_FAILED;
         if (seq_rejected_) return UCODEC_ERR_UNSUPPORTED;
         return UCODEC_OK;
     }
@@ -293,6 +316,27 @@ private:
             disp_w_ = coded_w_;
             disp_h_ = coded_h_;
         }
+        if (cfg_.output == UCODEC_OUTPUT_DMABUF) {
+#if defined(UCODEC_NV_DMABUF)
+            /* The export needs the coded size; the display crop rides on
+             * top of it exactly as the RAM path delivers it. */
+            dmabuf_ = std::make_unique<nv::DmabufExporter>();
+            std::string why;
+            if (!dmabuf_->init(api_->cu, coded_w_, coded_h_, bpp_, &why)) {
+                err_ = why.empty() ? "nvdec dmabuf export init failed" : why;
+                ULOG_WARN("cuvid-direct: %s", err_.c_str());
+                dmabuf_.reset();
+                dmabuf_failed_ = true;
+                return 0;
+            }
+#else
+            err_ = "nvdec dmabuf export not built (EGL/gbm missing at "
+                   "configure time)";
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            dmabuf_failed_ = true;
+            return 0;
+#endif
+        }
         return static_cast<int>(di.ulNumDecodeSurfaces);
     }
 
@@ -309,7 +353,9 @@ private:
 
     bool on_display(const CUVIDPARSERDISPINFO* disp) {
         if (!disp) return true; /* EOF notice: nothing to deliver */
-        if (!active_cb_ || !active_cb_->ram) return true;
+        if (!active_cb_) return true;
+        const bool want_dmabuf = cfg_.output == UCODEC_OUTPUT_DMABUF;
+        if (want_dmabuf ? !active_cb_->dmabuf : !active_cb_->ram) return true;
 
         CUVIDPROCPARAMS pp{};
         pp.progressive_frame = disp->progressive_frame;
@@ -322,7 +368,40 @@ private:
         if (mr != CUDA_SUCCESS) {
             err_ = "cuvidMapVideoFrame: " + nv::cu_err(mr);
             ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            display_failed_ = true;
             return false;
+        }
+        if (want_dmabuf) {
+#if defined(UCODEC_NV_DMABUF)
+            if (!dmabuf_) {
+                err_ = "nvdec dmabuf export was not initialized";
+                api_->cuvid->cuvidUnmapVideoFrame(decoder_, dev);
+                display_failed_ = true;
+                return false;
+            }
+            ucodec_dmabuf_frame out{};
+            std::string why;
+            /* GPU-side copy into the linear GBM/EGL dma-buf: no host
+             * download on this branch (DESIGN section 4 invariant). */
+            const bool copied = dmabuf_->copy_frame(
+                dev, pitch, disp_w_, disp_h_,
+                static_cast<int64_t>(disp->timestamp), &out, &why);
+            api_->cuvid->cuvidUnmapVideoFrame(decoder_, dev);
+            if (!copied) {
+                err_ = why.empty() ? "nvdec dmabuf copy failed" : why;
+                ULOG_WARN("cuvid-direct: %s", err_.c_str());
+                display_failed_ = true;
+                return false;
+            }
+            active_cb_->dmabuf(&out, active_cb_->user);
+            dmabuf_->release_frame();
+            return true;
+#else
+            api_->cuvid->cuvidUnmapVideoFrame(decoder_, dev);
+            err_ = "nvdec dmabuf export not built";
+            display_failed_ = true;
+            return false;
+#endif
         }
         /* One contiguous staging buffer, views into it - the download is
          * a single DtoH, no per-plane copy. The view dies with the next
@@ -334,6 +413,7 @@ private:
         if (r != CUDA_SUCCESS) {
             err_ = "cuMemcpyDtoH: " + nv::cu_err(r);
             ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            display_failed_ = true;
             return false;
         }
 
@@ -374,8 +454,17 @@ private:
     int disp_w_ = 0, disp_h_ = 0;
     int bpp_ = 8; /* sequence depth: 8 (NV12) or 10 (P016 -> P010 face) */
     std::vector<uint8_t> staging_;
+    /* P1-9 dma-buf output: GPU-side copy into a linear GBM/EGL buffer.
+     * Only one of the two delivery faces is active per session. */
+#if defined(UCODEC_NV_DMABUF)
+    std::unique_ptr<nv::DmabufExporter> dmabuf_;
+#endif
     bool err_pending_ = false;
-    bool seq_rejected_ = false; /* sequence callback refused the shape */
+    bool display_failed_ = false; /* on_display could not deliver */
+    bool seq_rejected_ = false; /* sequence callback refused the stream */
+    /* dma-buf export setup failed after the stream shape was accepted:
+     * a device-path failure (HW_FAILED), never a shape verdict. */
+    bool dmabuf_failed_ = false;
     /* VP9 P1/P3 verdict is permanent for the session (TD-31) */
     bool vp9_shape_unsupported_ = false;
     std::string err_;
@@ -386,10 +475,24 @@ private:
 std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
                                                    std::string* reason) {
     if (cfg.output == UCODEC_OUTPUT_DMABUF) {
+#if defined(UCODEC_NV_DMABUF)
+        /* Desktop NVIDIA has no CUDA dma-buf export: the session needs
+         * the EGL device/GBM backend (see nv_dmabuf.h) and answers
+         * NO_DEVICE-style HW failure with the recorded reason when the
+         * machine cannot provide it. */
+        std::string why;
+        if (!nv::dmabuf_export_available(&why)) {
+            if (reason)
+                *reason = "nvdec dmabuf output unavailable: " +
+                          (why.empty() ? std::string("unknown cause") : why);
+            return nullptr;
+        }
+#else
         if (reason)
-            *reason = "nvdec cannot export dmabuf yet (EGL-CUDA export "
-                      "planned as the E1 follow-up)";
+            *reason = "nvdec dmabuf output not built (EGL/gbm missing at "
+                      "configure time)";
         return nullptr;
+#endif
     }
     auto dec = std::make_unique<CuvidDirect>(cfg);
     if (dec->init(reason) != UCODEC_OK) return nullptr;

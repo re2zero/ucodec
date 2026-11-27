@@ -27,10 +27,8 @@
 | ID | 缺口 | 当前状态 | 目标 |
 |---|---|---|---|
 | TD-17 | GPL-free / 许可 | 默认硬链 x264/x265；无 `UCODEC_ENABLE_GPL=OFF`；parse 层 FFmpeg 派生 provenance 未审计 | 构建开关 + 依赖许可清单 + 法务结论 |
-| TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，其中公共 C 函数 24 个（EGL 库另有 2 个）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
+| TD-18 | ABI / 导出符号 | `libucodec.so` 动态导出约 175 个符号，其中公共 C 函数 25 个（EGL 库另有 2 个）；无 pkg-config | `-fvisibility=hidden` + version script + `ucodec.pc` |
 | TD-19 | fuzz / CI | 无 libFuzzer 目标、无 CI 配置 | 解析器 fuzz + 默认/ASan/编译门禁 |
-| TD-20 | NVDEC DMA-BUF 导出 | 仅 VAAPI 解码可导出；NVDEC 固定 DtoH 下载 | cuvid→cuMemCreate→EGL；P600 验证 |
-| TD-22 | 多 VAAPI 节点 first-wins | `render_node` 取首个可用节点；多 GPU 机器可能选到不具目标 profile 的节点 | 能力感知选节点（或每会话指定）；多节点测试/取证 |
 | TD-23 | 公共 API 参数校验缺口 | 非法 `output` 枚举未拒绝；解码无恶意超大 SPS 尺寸上限 | 枚举白名单校验；尺寸上限 + `UNSUPPORTED`；api_boundary 扩展 |
 | TD-24 | 打包冒烟（autopkgtest） | 只有 CPack/deb 内容与 `e2e_dev_config`，无安装后运行冒烟 | `debian/tests/` smoke：装包→probe→短回环 |
 | TD-28 | libde265 无视 `pic_output_flag` | `BUMPING_A_ericsson_1`：de265 1.0.16 输出全部 66 张解码图；直调 VA DPB 与 FFmpeg 原生解码器（`ffprobe -count_frames` 仲裁）均为 49（flag=1 的图片）。软件参考腿因此不能按“帧数一致”比较该向量 | 交叉验证测试已按 pts 逐图对比 + 钉 49（TESTING/本表在案）；上游修复前不把 de265 输出集合当权威；新 BUMPING 类向量需先仲裁 |

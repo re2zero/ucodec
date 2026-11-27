@@ -41,7 +41,11 @@ The fallback chain is explicit and always reported:
 `ucodec_probe` verifies capabilities once per process (per DRM node
 `vaInitialize` + trial encode/decode), sessions walk each codec's ordered
 chain (VA-API → NVENC → SW where offered) with every hop recorded in
-`get_path_reason()` — no silent degradation.
+`get_path_reason()` — no silent degradation. `ucodec_probe_nodes()`
+exposes every node's own codec trial matrix, and
+`ucodec_enc_config.render_node` / `ucodec_dec_config.render_node` pin a
+session to one VAAPI node (empty = automatic best node for that codec;
+an explicit unusable node is reported, never silently replaced).
 
 ### Current codec matrix
 
@@ -100,7 +104,7 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # 33 tests with GBM/EGL available; hardware legs SKIP honestly
+cd build && ctest        # 34 tests with GBM/EGL available; hardware legs SKIP honestly
 ```
 
 Gates: default / NVENC+Werror / ASan builds (test count follows the build
@@ -146,7 +150,11 @@ does not pre-announce a 1.x package name.
   interlaced decode are outside the current contract.
 - VA-API VP9/AV1 encode and VA-API AV1 decode have no direct engine
   (TECH-DEBT TD-01/02/03).
-- NVDEC has no DMA-BUF export; mid-stream resolution changes are not
+- NVDEC DMA-BUF output is built on a linear GBM buffer mapped into CUDA
+  through EGL (desktop NVIDIA cannot export CUDA memory as a dma-buf;
+  `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED` is 0). The decoded surface is
+  copied GPU-to-GPU, never through host memory. Builds without libgbm
+  answer `UNSUPPORTED` honestly. Mid-stream resolution changes are not
   supported on NVDEC.
 - Decoder PTS follows the display position; the multi-frame packet rules
   (VP9 superframes/show_existing, dav1d multi-TU, B-frame reorder) are

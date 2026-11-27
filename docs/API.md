@@ -23,6 +23,8 @@
 
 ```c
 ucodec_status ucodec_probe(ucodec_probe_result* out);
+ucodec_status ucodec_probe_nodes(ucodec_node_caps* out, int capacity,
+                                 int* count);
 const char* ucodec_probe_last_reason(void);
 ```
 
@@ -33,12 +35,35 @@ const char* ucodec_probe_last_reason(void);
 - `vaapi_enc/vaapi_dec`：直调 VAAPI 试编码/试解码。
 - `nvenc/nvdec`：仅 `UCODEC_ENABLE_NVENC=ON` 构建有意义；未启用恒 0。
 - `has_vaapi/has_nvenc/has_nvdec`：各行位的 OR。
-- `render_node`：当前选中的 `/dev/dri/renderD*`；`va_driver`：驱动串
-  （可能被 64 字节字段截断）。
+- `render_node`：自动选中的 `/dev/dri/renderD*`（首个 VAAPI 可用节点，
+  保持历史行为）；`va_driver`：驱动串（可能被 64 字节字段截断）。
 - `last_reason()`：人类可读决策链，静态存储，进程内有效。
 
+`ucodec_probe_nodes()`（P1-10）返回**每个**枚举节点的能力行：
+`node`/`driver`/`vaapi` 加上与 `codec_caps[]` 同序的
+`codec_caps[].vaapi_enc/vaapi_dec`。`capacity` 限制写入行数，`*count`
+始终返回节点总数；`out=NULL` 仅允许 `capacity=0`（只取数量）。每行
+`n_codec_caps` 与 probe 结果一致；`vaapi=0` 的行 codec 位全 0。
+命令行等价物：`ucodec-probe` 的 `nodes` 数组。
+
 环境覆盖：`UCODEC_RENDER_NODE`（路径或 `none`）、`UCODEC_FORCE_NO_HW=1`、
-`UCODEC_FORCE_HW_FAIL=1`。命令行等价物：`ucodec-probe`（JSON）。
+`UCODEC_FORCE_HW_FAIL=1`。`UCODEC_RENDER_NODE` 会收窄枚举结果，因此它
+也优先于每会话的 `render_node`（测试钩子语义）。
+
+### 每会话节点选择（P1-10）
+
+`ucodec_enc_config.render_node` / `ucodec_dec_config.render_node`（加性
+字段，尾部追加）把 VAAPI 会话钉到指定节点：
+
+- `NULL`/`""`：自动选——该 codec 试用位为 1 的第一个节点；没有这样的
+  节点时退回首个 VAAPI 可用节点（随后由 gate 按试用位决定是否创建）。
+- 显式路径：只在该节点上尝试。路径未枚举、`vaInitialize` 失败或该
+  codec 试用位为 0 时，VAAPI 跳被明确拒绝，`get_path_reason()` 记录
+  节点名与原因（如 `render-node(/dev/dri/renderD128) no VAAPI h264
+  encode (trial)`），随后按 `allow_sw_fallback` 继续/失败；**绝不静默
+  换到另一块 GPU**。
+- 成功时 reason 形状仍为 `hw-ok(<node>)`。
+- NVENC/NVDEC 会话忽略该字段（它们寻址 CUDA 设备，不是 DRM 节点）。
 
 ## encoder
 
@@ -76,6 +101,7 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 | `prefer_hw` | 1=先试硬件；0=直接软件 |
 | `allow_sw_fallback` | 0=禁止软件腿（不禁止 hw→hw）；运行期硬件失败时的软件重建也受它约束（见「运行期回退（P1-3）」） |
 | `bit_depth` | 0/8=8-bit（历史默认）；10=10-bit 会话（P1-5，加性字段）；其他值 `INVALID_ARG` |
+| `render_node` | P1-10 加性字段：`/dev/dri/renderD*` 钉住 VAAPI 节点；`NULL`/`""`=按 codec 自动选最佳；显式不可用节点不静默换 GPU（见「每会话节点选择」）；create 期拷贝 |
 
 ### 回调契约
 
@@ -402,6 +428,7 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
 | `output` | `UCODEC_OUTPUT_RAM` / `UCODEC_OUTPUT_DMABUF` |
 | `packet_format` | `UCODEC_PKTS_ANNEXB`（默认）/ `UCODEC_PKTS_LENGTH_PREFIXED` |
 | `extradata/size` | LP+h264/hevc 必填 avcC/hvcC；create 期拷贝 |
+| `render_node` | P1-10 加性字段：VAAPI 节点选择，语义同编码器；NVDEC 忽略；create 期拷贝 |
 
 非法 `output` 枚举值当前未显式拒绝（待修）；请只传上述两值。
 
@@ -418,8 +445,16 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
 ### 输出
 
 - RAM：`set_ram_cb`；帧只在回调内有效。
-- DMABUF：`set_dmabuf_cb`；当前仅 VAAPI 会话；`prefer_hw=0` 组合
-  `INVALID_ARG`；无 SW 跳；硬件链尽返回 `HW_FAILED`/`NO_DEVICE`。
+- DMABUF：`set_dmabuf_cb`；VAAPI 与 NVDEC 会话可交付；`prefer_hw=0`
+  组合 `INVALID_ARG`；无 SW 跳；硬件链尽返回 `HW_FAILED`/`NO_DEVICE`。
+  NVDEC 侧（P1-9）：桌面 NVIDIA 不能把 CUDA 分配导出成 dma-buf
+  （`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=0`，
+  `cuMemGetHandleForAddressRange` 返回 `NOT_SUPPORTED`），库改用
+  **线性 GBM dma-buf + EGLImage + CUDA-EGL interop**，解码面经
+  `cuMemcpy2D` 做 GPU 侧拷贝（无 DtoH），fd 仍只在回调内有效。
+  8-bit 交 NV12；10-bit 交 P010（双倍宽线性 NV12 的等价内存布局，
+  NVIDIA GBM 无 10-bit 格式）。该路径在构建期需要 EGL + gbm；缺失时
+  create 失败并记录原因，不会降级成 RAM 会话。
 - 8-bit 交付 NV12（硬件）/YUV420P（软件）；10-bit 交付 P010（硬件）/
   YUV420P10（软件）。
 - 给 DMABUF 会话设 RAM 回调（或反之）不报错但记 warn，回调不会触发。
@@ -558,7 +593,10 @@ YUV422P/YUV420P10=3、BGRA=1、未知=0。
 
 `ucodec_dmabuf_frame`：per-plane `fd[4]`、`plane_count`、`offset/stride`、
 整帧 `drm_format`（DRM_FORMAT_*）、`modifier`、显示宽高、pts。fd 只在
-回调内有效，调用方不得 close。
+回调内有效，调用方不得 close。VAAPI 导出可能带驱动 modifier（单层
+NV12 或 r600 的 R8+GR88 双 layer 已被展平）；NVDEC 导出恒为线性
+（`DRM_FORMAT_MOD_LINEAR`）两平面 NV12/P010，plane 1 的 offset 可能
+包含 GBM 的高度对齐填充，消费方必须使用描述符里的 offset/stride。
 
 ## EGL 辅助（独立 `.so`）
 

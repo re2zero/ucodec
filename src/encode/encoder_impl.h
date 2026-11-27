@@ -42,6 +42,10 @@ struct EncConfig {
      * create chain keeps the status of the software slot so the caller
      * sees "nothing can serve this shape" instead of a path failure. */
     int bit_depth = 8;
+    /* Per-session VAAPI render node (P1-10): empty = automatic choice.
+     * create resolves the request once and stores the chosen path here,
+     * so diagnostics and any later rebuild keep the same node. */
+    std::string render_node;
     /* Colour description (P1-6). The create API has no colour field
      * (ABI), so ucodec_encoder_set_color_info() fills this through the
      * engine's set_color_info() before the first picture. A P1-3

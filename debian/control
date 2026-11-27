@@ -10,6 +10,7 @@ Build-Depends:
  libdrm-dev,
  libegl-dev,
  libgles-dev,
+ libgbm-dev,
  libx264-dev,
  libx265-dev,
  libvpx-dev,
@@ -33,8 +34,9 @@ Description: Hardware-first video codec library for Linux (runtime)
  .
  This package provides the runtime library, the ucodec-probe capability
  discovery CLI and the zero-copy EGL dma-buf import helper
- (libucodec-egl.so, a separate .so so the core library does not link
- EGL/GLESv2).
+ (libucodec-egl.so, a separate .so so the core library links no
+ EGL/GLESv2, except in NVENC builds where the NVDEC dma-buf exporter
+ needs EGL + gbm).
 
 Package: libucodec-dev
 Section: libdevel

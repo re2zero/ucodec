@@ -55,9 +55,9 @@ ctest --test-dir build-asan --output-on-failure
 | 打包/ABI | CPack/deb、find_package、NEEDED | `e2e_dev_config` + 手工检查 |
 | 安全（待补） | 解析器 fuzz、恶意流 | TD-19 |
 
-## 4. 当前 ctest 清单（33 项）
+## 4. 当前 ctest 清单（34 项）
 
-> 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 32 项）。
+> 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 33 项）。
 > 注意两种不同的“跳过”形状：
 >
 > - **CTest SKIP**：仅 `e2e_decode_dmabuf_egl`（`SKIP_RETURN_CODE=77`），
@@ -71,7 +71,7 @@ ctest --test-dir build-asan --output-on-failure
 ### 4.1 GPU 串行与硬件门禁
 
 **GPU/soak 串行（ctest 资源锁）**：所有可能打开设备会话的测试——`probe`、
-`decoder_ram`、`nvenc_roundtrip`、`dmabuf_output`、`fallback_*`、
+`node_select`、`decoder_ram`、`nvenc_roundtrip`、`dmabuf_output`、`fallback_*`、
 `va_direct_crossval`、`nvenc_crossval`、`perf_encode_1080p`、`egl_import`，
 以及全部编码/解码类 `e2e_*` 与 `soak_encode`/`soak_ra`——都带
 `RESOURCE_LOCK "gpu"`。`ctest -jN` 因此不会同时驱动两个硬件会话（NVDEC
@@ -111,7 +111,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**软件编码调参（P1-7）**（`fields` 位掩码：零初始化 = 无请求且会话照常编码，填值不置位/置位无值/未知位 → `INVALID_ARG`；首帧前 preset/threads/lookahead/bframes 生效且回环帧数一致、未知 preset 不改形状、首帧后拒绝、LL 拒绝前视/B 帧、越界值与空 preset 拒绝、x265 重开参数对象、录屏档位 720p 帧池上限）；**线程预算（P1-7）**（x265 低延迟 `threads>1` → `INVALID_ARG` 且逐帧出包/dts==pts 保持；x265 `threads=200` 钳到 16 且会话不坏，SEI `frame-threads=` 断言；录屏默认 = x265 自动值且 ≤ 8；SVT-AV1 preset/threads 生效、`lookahead`/`bframes` → `UNSUPPORTED`、非法 preset → `INVALID_ARG`、录屏默认线程数严格少于显式 16；libvpx preset/threads/lookahead 生效、`lookahead=0` 逐帧出包、`bframes>0` → `UNSUPPORTED`）；**码率控制（P1-8）**（LL 四路 60 s 窗口平均 ±15%/峰值 ≤1.6x/最低窗 ≥0.6x、包数=帧数、`dts==pts`、整段可解、x264/x265/libvpx 逐调用出包；录屏 h264/hevc/vp9 `vbv_ms=500` 生效、dts 单调、平均 ±30%、整段可解；SVT-AV1 `vbv_ms` → `UNSUPPORTED` 且会话可用；`vbv_ms` 位掩码/越界（0/10001/-1）拒绝）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
 | 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k`；**运行期 `UNSUPPORTED` 续链**（注入：hw→下一引擎重试同包并逐像素对纯软件参考、参数集前缀重放、LP 会话重试转换后字节；SW 尾/禁止 SW/首帧后拒绝三条不续链边界）；**线程预算（P1-7）**（契约：越界/销毁后/首包后/仅 flush 后 → `INVALID_ARG`、同值幂等；OpenH264 与硬件会话 → `UNSUPPORTED` 且会话可用；libde265 预算 1/2/40(→32)/0 的 worker 数、默认 `min(cpu,4)`、会话预算优先于 `UCODEC_DEC_THREADS`、销毁后线程归零；任意预算下画面逐像素一致（libde265 在 `HeapFillScope` 下、dav1d、libvpx）；dav1d `threads=1` 当次调用内出帧；**libvpx 解码失败无 detail 不崩**） |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提；拆除仍编码中的会话前按 NVENC API 契约 EOS flush，ASan+RTX 5090 抓到的 `nvEncDestroyEncoder` 内驱动 SEGV）；**AV1 8/10-bit 回环**（创建位深 + 序列头 `high_bitdepth`/Main profile 断言 + dav1d 解码逐帧 PSNR；P010 与 YUV420P10 输入交替；RTX 5090）；无硬件 SKIP |
-| 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变）；**运行期形状拒绝不跳软件**（注入：路径不变、reason 含 `dmabuf output has no software hop`、触发包未被消费） |
+| 6 | `dmabuf_output` | unit | VAAPI / NVDEC | VA dmabuf 导出描述符/fd 生命周期；**NVDEC 导出（P1-9）**：EGL/GBM 可用时会话跑在 NVDEC，否则 create 诚实 `HW_FAILED`（不降级 RAM）；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变）；**运行期形状拒绝不跳软件**（注入：路径不变、reason 含 `dmabuf output has no software hop`、触发包未被消费） |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
 | 8 | `format_map` | unit | 无 | plane_count/格式映射 |
 | 9-12 | `fallback_hw_ok/no_hw/hw_fail/dmabuf_no_hw` | unit | 视形态 | 三态回退/禁止回退/DMABUF 无 SW |
@@ -121,7 +121,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环）；动态码率（h264/hevc 窗口跟随、无额外 IDR、VA VLD 回环）；**运行期回退**（h264/hevc LL 混合流 VA VLD 回环；h264 录屏 dts 偏移 +2，混合流逐像素对 OpenH264）；**跨 SPS 拼接**（h264 20 帧逐像素、hevc 同族）；**GOP 中 SPS 变化延迟重建**（无 IDR 锚点不丢帧、与无变化基线逐像素一致）；**周期 IDR+B 帧流**（keyint=5/bframes=3，SW 腿 20 帧唯一/显示序，VA 腿逐像素对 SW；TD-30，ffmpeg 6.1 仲裁） |
 | 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1）；**AV1 8/10-bit**（SVT 语料、逐 temporal unit 喂入；cuvid 交付 NV12/P010 对 dav1d 逐像素；序列头位深断言；RTX 5090；TD-04）；**越界色度**（4:2:2 10-bit 语料先按 SPS 断言 Main422-10，再要求硬件会话 `UNSUPPORTED`、0 帧） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
-| 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
+| 19 | `egl_import` | unit | EGL/GBM/VAAPI/NVDEC | dmabuf→EGL 纹理；**NVDEC NV12/P010 导出导入采样（P1-9）**：H.264/HEVC 8-bit/VP9 NV12、HEVC Main10 P010，逐帧导入 + 首帧非黑、fd 回调内有效/回调后关闭、RAM 回调不触发、50 帧 soak fd 不增长；无显示 SKIP |
 | 20 | `e2e_encode_ram` | e2e | 无 | 编码→容器→可播；帧数精确 |
 | 21 | `e2e_encode_ram_no_low_latency` | e2e | 无 | 录屏 B 帧形态 |
 | 22 | `e2e_decode_ram` | e2e | 无 | 解复用→解码→帧数/PTS |
@@ -136,6 +136,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 31 | `soak_ra` | soak | 无（GPU 机更强） | 2×60s RA 闭环；双门禁 |
 | 32 | `e2e_dev_config` | e2e | 无 | staged install + find_package 消费者 |
 | 33 | `color_info` | unit | 无 | P1-6：SDR 三要素/HDR10 的公共 API 契约与四 codec 编码→解码查询回环（详见 §4.2） |
+| 34 | `node_select` | unit | VAAPI（集成腿） | P1-10：节点枚举/选择契约（`ucodec_probe_nodes` 行序、cap 截断、参数校验）；纯选择规则（自动优先 codec 试用位→首个 VAAPI 节点；显式钉节点；未知路径/vaInitialize 失败/codec 不支持 → 具名拒绝；编码/解码位分离）；硬件集成（显式节点创建会话 reason 含 `hw-ok(<node>)`、显式不可用节点不静默换 GPU、缺 codec 节点带节点名回退 SW）；无 VAAPI 的集成腿 SKIP |
 
 `encoder_ram` 内含 `Av1InputRetentionBounded`（SVT-AV1 输入保留回归门禁）：600 帧
 warmup 后 1800 帧窗口 RSS 增长必须 ≤16 MiB；ASan 构建跳过断言（quarantine
@@ -170,16 +171,16 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 合成色度上约 31 dB（旧 32 dB 是 VBR 口径），而 10-bit 路径错误（错位移/
 平面混用/8-bit 截断）会落在 20 dB 以下。
 
-**当前基线（2026-11-27 会话 39/40/41 实测）**
+**当前基线（2026-11-28 会话 42 实测）**
 
-- `build-all`（Werror）：33/33 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
+- `build-all`（Werror）：34/34 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
   未编入时 `nvenc_*` 同样自跳过。`uc-test-color-info` 14/14；
   `uc-test-encoder-ram` 67/67；`uc-test-decoder-ram` 36/39（3 个
   `Inject*` 故障注入用例需要一个真实硬件会话；本机无 VAAPI 且 build-all
   未编 NVENC，因此自跳过）；`uc-test-api` 19/19。
-- `build-nv` 串行（P600，Werror）：33/33（同一 SKIP）；
+- `build-nv` 串行（P600，Werror）：34/34（同一 SKIP）；
   `uc-test-encoder-ram` 67/67、`uc-test-decoder-ram` 39/39、
   `uc-test-api` 19/19；`uc-test-nvenc` **18/20**（AV1 两例因无 AV1
   NVENC 诚实 SKIP：`Av1EightBitRoundtrip`/`Av1TenBitRoundtrip`），
@@ -188,7 +189,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   P1-6 的三个色彩用例（SDR h264/hevc 回环、HDR10 拒绝、注入运行期回退
   后续传段描述仍在）与 P1-7 的录屏/低延迟线程契约（见 §4.3）。
   `uc-test-crossval-nv` **5/7**（AV1 两例 SKIP，与 `nvenc` 同因）。
-- `build-nv` RTX 5090（`UCODEC_REQUIRE_HW=nv`，Werror）：33/33（同一
+- `build-nv` RTX 5090（`UCODEC_REQUIRE_HW=nv`，Werror）：34/34（同一
   SKIP）；`uc-test-nvenc` **20/20**；`uc-test-crossval-nv` **7/7**；
   `uc-test-encoder-ram` 67/67、`uc-test-decoder-ram` 39/39、
   `uc-test-api` 19/19、`uc-test-color-info` 14/14。**越界色度用例的语料
@@ -202,14 +203,14 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   SKIP）、RTX ASan 7/7。`RESOURCE_LOCK "gpu"` 保证 `-jN` 不并发压设备；
   P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会因
   `cuvidCreateDecoder` 会话创建失败而门禁失败（设备负载，非产品路径
-  缺陷；会话 37 首跑一次、复跑 33/33）。RTX 5090 的轮次更快
+  缺陷；会话 37 当时首跑一次、复跑 33/33）。RTX 5090 的轮次更快
   （~0.36 s/轮），churn 改为每轮销毁后的固定点采样、外部监视器 0.2 s
   采样；2 s 采样会与轮次相位混叠，把轮内 fd 17..64 的摆动误判为
   `fd drift 11 > 4`（90 s 手动长跑：内部 fd 64→64、RSS 平坦）。同一
   暖机/设备负载口径适用于 `soak_encode`：冷机首次全量时 NVENC 1080p
   会话池的爬坡可能落在 60 s churn 的基线窗内（134→241 MB）；同机暖机
   复跑为 266→137 MB，按设备负载规则以复跑定案。
-- ASan：本地 `build-asan` 全量 33/33 通过（LSan suppressions 见
+- ASan：本地 `build-asan` 全量 34/34 通过（LSan suppressions 见
   `tests/lsan-suppressions.txt`；x265 10-bit 的关闭期线程池泄漏属上游、已在
   抑制表；`color_info` 也纳入 suppression 环境）；`soak_encode_av1`
   本次全量通过（34.2 s），另两次单跑也过。该门的连续相 RSS 窗在历史
@@ -230,7 +231,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   ASan 影子内存布局下返回 `CUDA_ERROR_OUT_OF_MEMORY`）。
 - Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`，
   `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR` 指向 staged
-  向量）：全量 ctest **33/33 无 SKIP**；`uc-test-encoder-ram` 67/67；
+  向量）：全量 ctest **34/34 无 SKIP**；`uc-test-encoder-ram` 67/67；
   `uc-test-decoder-ram` 39/39、`uc-test-api` 19/19；
   `uc-test-va-direct` 34/34，含 `Main10EncodeRoundtrip`（VA HEVC Main10
   编码→VA VLD 解码 P010 + de265 软解 YUV420P10 双路逐平面 PSNR、SPS
@@ -337,6 +338,67 @@ ctest 只在该 ASan 变体设置）：消毒器 quarantine 保全已释放的 S
 包络上漂与引擎无关；fd/生命周期门禁与 LSan 退出检查保留，发布构建仍按
 48 MiB 严格判。`soak_encode`（h264）在 ASan 下保持 RSS 门禁（水平稳定）。
 
+### 4.4 P1-10 多节点选择证据（2026-11-28）
+
+真机环境：Intel 节点（10.8.15.62）恰好是**混合双 VAAPI 节点**，默认
+驱动下 `ucodec_probe_nodes()` 返回两行（节点/驱动能力均为试用实测）：
+
+| 节点 | 驱动 | h264 enc/dec | hevc enc/dec | vp9 dec |
+|---|---|---|---|---|
+| `/dev/dri/renderD128` | Mesa Gallium 24.3.0（AMD CAICOS） | 0 / 1 | 0 / 0 | 0 |
+| `/dev/dri/renderD129` | Intel iHD 24.2.2 | 1 / 1 | 1 / 1 | 1 |
+
+进程级 `render_node` 仍是历史 first-wins（`renderD128`），但 h264 编码
+会话自动选到 `renderD129`；显式钉节点与拒绝路径的日志证据：
+
+```text
+encoder: VAAPI h264 256x256 on /dev/dri/renderD129          # 显式/自动命中
+encoder: render-node(/dev/dri/renderD199) not enumerated    # 显式未知节点
+encoder: hw chain failed (fallback denied): render-node(/dev/dri/renderD199) not enumerated;
+encoder: render-node(/dev/dri/renderD128) no VAAPI h264 encode (trial)  # 缺 codec → SW
+```
+
+`node_select` 12 例：8 个纯规则（自动优先 codec 试用位、回退首个 VAAPI
+节点、显式钉节点、未知/vaInitialize 失败/codec 不支持三种具名拒绝、
+解码位与编码位分离）+ 4 个硬件集成（编码器/解码器显式节点创建
+`hw-ok(<node>)`、未知节点在 VAAPI 机不静默换 GPU、缺 codec 节点带节点名
+回退 SW、NVENC 机忽略 `render_node`）。Intel 默认驱动 12/12；Intel iHD
+11/12（AMD 节点在强制 iHD 下 vaInitialize 失败，缺 codec 回退腿诚实
+SKIP）；P600/RTX（无 VAAPI）9/12，两条显式 VAAPI 腿与缺 codec 腿 SKIP，
+其余契约与 NVENC 忽略行为通过。`probe` 新增 2 例（节点表行序/能力位/
+容量截断/参数校验）。
+
+变异体 4/4 KILLED：① 自动选择不再优先 codec 试用位（选到 renderD128，
+`AutoPrefersCodecCapableNode` 红）；② 忽略显式钉节点（5 例红）；③ 解码
+误用编码位（`DecodeUsesTheDecodeBit` 红）；④ VA gate 丢掉
+`session_node_rejected` 分支（reason 变成无节点的通用串，Intel
+`NodeWithoutCodecFallsBack...` 红）。
+
+### 4.5 P1-9 NVDEC dma-buf 证据（2026-11-28）
+
+**驱动能力先取证**：P600（Pascal，驱动 580）与 RTX 5090（Blackwell，驱动
+595）：`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED`（124）=0；
+`cuMemGetHandleForAddressRange`=`CUDA_ERROR_NOT_SUPPORTED`（801）；
+`cuMemExportToShareableHandle` 的 POSIX fd 解析为 `/dev/nvidiactl`
+（CUDA IPC，不是 dma-buf）。因此计划中的 CUDA 分配导出不可行，改用线性
+GBM dma-buf + EGL-CUDA interop（`DESIGN-ENGINES` §cuvid）。
+
+- 实现路径：GBM 线性 NV12（`DRM_FORMAT_MOD_LINEAR`）→
+  EGLImage（`EGL_LINUX_DMA_BUF_EXT`）→ `cuGraphicsEGLRegisterImage` →
+  `cuGraphicsResourceGetMappedEglFrame`（PITCH）→ `cuMemcpy2D`（Y 全高、
+  UV 半高，源为 cuvid mapped surface，GPU 侧无 DtoH）→
+  `cuCtxSynchronize` → dup fd 交付。10-bit 用 `2W × H` NV12 分配表达
+  P010（offset1 = stride×H）；GBM 无 10-bit 格式。gtest/ctest：P600 与
+  RTX 5090 上 `EglImport.NvdecDmabufNv12AndP010` 真跑：H.264/HEVC 8-bit/
+  VP9 NV12 与 HEVC Main10 P010 逐帧 EGL 导入、首帧中性灰、fd 回调后
+  EBADF、无 RAM 回调、50 帧 soak fd 不增长；RTX 单跑日志
+  `nv-dmabuf: 320x240 P010 export stride=768 offset1=184320`。
+- 首帧色度读到 0 的真 bug（绿屏）由缺 `cuCtxSynchronize` 引起；补上后
+  130/129/129 灰测通过。变异 3/3 KILLED：丢色度拷贝、不 dup 直接交付
+  BO fd、P010 丢双倍宽布局。
+- 构建期无 gbm 时：`dmabuf_output` 的 NVDEC 腿要求 create 返回
+  `HW_FAILED` 且不降级 RAM；`egl_import` 不生成。
+
 ## 5. 边界验证清单（必须覆盖）
 
 > “现状”列：✅ 已有测试；⚠️ 部分覆盖；❌ 尚无覆盖（对应 TECH-DEBT 的 TD 行）。
@@ -414,7 +476,7 @@ ctest 只在该 ASan 变体设置）：消毒器 quarantine 保全已释放的 S
 | 用例 | 现状 | 目标 |
 |---|---|---|
 | 无 /dev/dri、权限不足 | ✅ | probe 位 0，不崩 |
-| 多 VAAPI 节点 first-wins | ⚠️ | 能力感知/每会话节点（TD-22） |
+| 多 VAAPI 节点选择 | ✅ | `ucodec_probe_nodes` 每节点能力行；自动按 codec 试用位、显式 `render_node` 钉节点且具名拒绝（P1-10） |
 | r600 双 layer / iHD 单 layer | ✅ | 展平正确 |
 | P010 R16+GR1616 / 单层 P010 | ✅ | 两种导出都识别 |
 | 驱动缺 profile（Main10/P2/AV1） | ✅ | 首帧前按链继续到下一引擎（P1-4；注入腿在 P600/Intel 真机覆盖） |
@@ -456,9 +518,9 @@ ctest 只在该 ASan 变体设置）：消毒器 quarantine 保全已释放的 S
 | 机器 | 能力 | 覆盖 | 注意 |
 |---|---|---|---|
 | 本机 P600 | NVENC/NVDEC，无 VAAPI | NVENC/NVDEC 回退/交叉验证/soak；SW 全路径 | 天然无 VAAPI；GPU/soak 串行 |
-| 远程 RTX 5090（10.8.15.104） | NVENC/NVDEC H.264/HEVC/AV1（含 Main10），驱动 595.71.05，无 VAAPI | AV1 8/10-bit 编码回环、NVDEC 交叉验证、NVENC 10-bit、ASan+NV（`protect_shadow_gap=0`） | 无 VAAPI 驱动；EGL 腿 SKIP |
-| Intel iHD CML UHD630 | VAAPI 编解码，VP9/HEVC 10-bit 解码 | VA 直调、10-bit、dmabuf/EGL、VCE 编码 | 跨设备 EGL 需 `EGL_PLATFORM_DEVICE_EXT` |
-| AMD r600 CAICOS | VAAPI h264 解码；无 VCE/HEVC | VA 解码、dmabuf 导出/导入、SW 回退 | 无 10-bit/HEVC/VP9 硬解；EGL 跨设备限制 |
+| 远程 RTX 5090（10.8.15.104） | NVENC/NVDEC H.264/HEVC/AV1（含 Main10），驱动 595.71.05，无 VAAPI | AV1 8/10-bit 编码回环、NVDEC 交叉验证、NVENC 10-bit、NVDEC dma-buf/EGL、ASan+NV（`protect_shadow_gap=0`） | 无 VAAPI 驱动；NVDEC dmabuf EGL 腿在无显示环境下经 EGL device 平台真跑（P1-9） |
+| Intel iHD CML UHD630 | VAAPI 编解码，VP9/HEVC 10-bit 解码；与 AMD CAICOS 同机双 render 节点（D129/D128） | VA 直调、10-bit、dmabuf/EGL、VCE 编码、P1-10 多节点选择 | 跨设备 EGL 需 `EGL_PLATFORM_DEVICE_EXT`；每会话 `render_node` 可钉节点 |
+| AMD r600 CAICOS | VAAPI h264 解码；无 VCE/HEVC | VA 解码、dmabuf 导出/导入、SW 回退 | 与 iHD 同机（renderD128）；无 10-bit/HEVC/VP9 硬解；P1-10 缺 codec 回退取证 |
 
 远程节点使用前先确认 `vainfo`/`nvidia-smi` 与驱动版本，并记录到会话
 HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。

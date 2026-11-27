@@ -103,6 +103,7 @@ bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
     out->prefer_hw = c->prefer_hw != 0;
     out->allow_sw_fallback = c->allow_sw_fallback != 0;
     out->bit_depth = c->bit_depth == 10 ? 10 : 8;
+    if (c->render_node) out->render_node = c->render_node;
     return true;
 }
 
@@ -261,9 +262,17 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
 
     auto* enc = new (std::nothrow) ucodec_encoder();
     if (!enc) return UCODEC_ERR_INTERNAL;
+
+    /* P1-10: explicit render_node pins the VAAPI node; empty asks for
+     * the best node for this codec. The resolved path is stored in the
+     * session config so rebuilds keep it; refusals keep the requested
+     * path for the reason trail. */
+    ucodec::ProbeDetail probe =
+        ucodec::probe_for_session(cfg.render_node.c_str(), cfg.codec, true);
+    if (!probe.session_node_rejected && probe.pub.render_node[0])
+        cfg.render_node = probe.pub.render_node;
     enc->cfg = cfg;
 
-    const ucodec::ProbeDetail& probe = ucodec::probe_cached();
     const ucodec_codec_caps* caps = ucodec::find_caps(probe.pub, cfg.codec);
     if (!caps) {
         /* Unreachable for a validated canonical name (the matrix always

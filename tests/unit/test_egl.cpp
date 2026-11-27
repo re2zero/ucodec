@@ -13,8 +13,13 @@
 #include "ucodec/ucodec_egl.h"
 
 #include <drm/drm_fourcc.h>
+
+#ifndef EGL_CUDA_DEVICE_NV
+#define EGL_CUDA_DEVICE_NV 0x323A
+#endif
 #include <gbm.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -516,3 +521,350 @@ TEST(EglImport, DecodedDmabufP010AndNv12OnDecodeGpu) {
     expect_gray(p010.rgba, "P010 gray");
 }
 
+
+/* ---- P1-9: NVDEC dma-buf export (desktop NVIDIA) --------------------
+ * Desktop NVIDIA cannot export CUDA memory as dma-buf, so the engine
+ * allocates a linear GBM buffer and copies the decoded surface into it
+ * through EGL/CUDA interop. The gate imports every delivered frame on
+ * the EGL display bound to CUDA device 0, samples one pixel, and checks
+ * the callback-scope fd contract. */
+
+namespace {
+
+const ucodec_codec_caps* probe_caps(const ucodec_probe_result& r,
+                                    const char* codec) {
+    for (int i = 0; i < r.n_codec_caps; ++i)
+        if (std::strcmp(r.codec_caps[i].codec, codec) == 0)
+            return &r.codec_caps[i];
+    return nullptr;
+}
+
+/* EGL display bound to the CUDA device the NV engines use (device 0),
+ * independent of VAAPI (NVIDIA-only machines have no renderD VAAPI
+ * driver, so probe.render_node stays empty). */
+EGLDisplay display_for_cuda_device(int cuda_dev) {
+    auto query_devices = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(
+        eglGetProcAddress("eglQueryDevicesEXT"));
+    auto query_string = reinterpret_cast<PFNEGLQUERYDEVICESTRINGEXTPROC>(
+        eglGetProcAddress("eglQueryDeviceStringEXT"));
+    auto query_attrib = reinterpret_cast<PFNEGLQUERYDEVICEATTRIBEXTPROC>(
+        eglGetProcAddress("eglQueryDeviceAttribEXT"));
+    auto get_platform = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
+        eglGetProcAddress("eglGetPlatformDisplayEXT"));
+    if (!query_devices || !query_string || !query_attrib || !get_platform)
+        return EGL_NO_DISPLAY;
+    EGLDeviceEXT devices[16];
+    EGLint count = 0;
+    if (!query_devices(16, devices, &count) || count < 1)
+        return EGL_NO_DISPLAY;
+    for (EGLint i = 0; i < count; ++i) {
+        EGLAttrib dev = -1;
+        if (!query_attrib(devices[i], EGL_CUDA_DEVICE_NV, &dev) ||
+            dev != cuda_dev)
+            continue;
+        EGLDisplay dpy = get_platform(EGL_PLATFORM_DEVICE_EXT, devices[i],
+                                      nullptr);
+        if (dpy != EGL_NO_DISPLAY && eglInitialize(dpy, nullptr, nullptr))
+            return dpy;
+    }
+    return EGL_NO_DISPLAY;
+}
+
+struct NvDmabufStats {
+    SampleGl* gl = nullptr;
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    int frames = 0;
+    int import_fail = 0;
+    int ram_frames = 0;
+    uint32_t fourcc = 0;
+    int planes = 0;
+    std::vector<int> fds; /* every fd the callback saw */
+    /* The last fd must be closed once its callback returned, while the
+     * session is still alive (a delivered BO fd would stay open and a
+     * later destroy would mask the violation). */
+    bool last_fd_closed = false;
+    unsigned char rgba[4] = {0, 0, 0, 0};
+    ucodec_status decode_st = UCODEC_OK;
+    ucodec_path path = UCODEC_PATH_SW;
+    std::string reason;
+};
+
+void nv_dmabuf_cb(const ucodec_dmabuf_frame* f, void* user) {
+    auto* s = static_cast<NvDmabufStats*>(user);
+    ++s->frames;
+    s->fourcc = f->drm_format;
+    s->planes = f->plane_count;
+    s->fds.push_back(f->fd[0]);
+    /* callback scope owns the fd: it must be open while we are here */
+    if (::fcntl(f->fd[0], F_GETFD) < 0) ++s->import_fail;
+    GLuint tex = 0;
+    EGLImageKHR img = EGL_NO_IMAGE_KHR;
+    if (!ucodec_egl_create_texture_from_dmabuf(s->dpy, f, &tex, &img)) {
+        ++s->import_fail;
+        return;
+    }
+    if (s->frames == 1) s->gl->sample(tex, s->rgba);
+    ucodec_egl_destroy(s->dpy, tex, img);
+}
+
+void nv_ram_cb(const ucodec_frame*, void* user) {
+    ++static_cast<NvDmabufStats*>(user)->ram_frames;
+}
+
+/* Feed one Annex-B stream as a single chunk (the cuvid parser splits
+ * access units) through the public API with DMABUF output. */
+NvDmabufStats decode_nvdec_dmabuf(EGLDisplay dpy, SampleGl* gl,
+                                  const char* codec,
+                                  const std::vector<uint8_t>& stream) {
+    NvDmabufStats s;
+    s.gl = gl;
+    s.dpy = dpy;
+    ucodec_dec_config cfg{};
+    cfg.codec = codec;
+    cfg.prefer_hw = 1;
+    cfg.allow_sw_fallback = 0; /* demand the hardware face */
+    cfg.output = UCODEC_OUTPUT_DMABUF;
+    ucodec_decoder* dec = nullptr;
+    const ucodec_status st = ucodec_decoder_create(&cfg, &dec);
+    if (st != UCODEC_OK) {
+        s.decode_st = st;
+        s.reason = "decoder create failed";
+        return s;
+    }
+    s.path = ucodec_decoder_get_path(dec);
+    s.reason = ucodec_decoder_get_path_reason(dec);
+    if (s.path != UCODEC_PATH_NVDEC) {
+        ucodec_decoder_destroy(dec);
+        return s;
+    }
+    ucodec_decoder_set_dmabuf_cb(dec, nv_dmabuf_cb, &s);
+    /* a RAM callback on a dmabuf session must never fire */
+    ucodec_decoder_set_ram_cb(dec, nv_ram_cb, &s);
+    if (!stream.empty()) {
+        s.decode_st = ucodec_decoder_decode(
+            dec, stream.data(), static_cast<int>(stream.size()), 0);
+    }
+    if (s.decode_st == UCODEC_OK) s.decode_st = ucodec_decoder_flush(dec);
+    if (!s.fds.empty()) {
+        errno = 0;
+        s.last_fd_closed = ::fcntl(s.fds.back(), F_GETFD) == -1 &&
+                           errno == EBADF;
+    }
+    ucodec_decoder_destroy(dec);
+    return s;
+}
+
+std::vector<std::vector<uint8_t>> ivf_packets(
+    const std::vector<uint8_t>& ivf) {
+    std::vector<std::vector<uint8_t>> out;
+    size_t off = 32; /* IVF file header */
+    while (off + 12 <= ivf.size()) {
+        const uint32_t sz = static_cast<uint32_t>(ivf[off]) |
+                            (static_cast<uint32_t>(ivf[off + 1]) << 8) |
+                            (static_cast<uint32_t>(ivf[off + 2]) << 16) |
+                            (static_cast<uint32_t>(ivf[off + 3]) << 24);
+        if (off + 12 + sz > ivf.size()) break;
+        out.emplace_back(ivf.begin() + static_cast<long>(off + 12),
+                         ivf.begin() + static_cast<long>(off + 12 + sz));
+        off += 12 + sz;
+    }
+    return out;
+}
+
+std::string corpus_dir() {
+    static std::string dir = [] {
+        char tmp[] = "/tmp/uc-p1-9-XXXXXX";
+        if (!::mkdtemp(tmp)) return std::string();
+        ucodec_corpus::register_temp_dir(tmp);
+        return std::string(tmp);
+    }();
+    return dir;
+}
+
+} // namespace
+
+TEST(EglImport, NvdecDmabufNv12AndP010) {
+    ucodec_probe_result probe{};
+    ASSERT_EQ(UCODEC_OK, ucodec_probe(&probe));
+    const ucodec_codec_caps* h264 = probe_caps(probe, "h264");
+    const ucodec_codec_caps* hevc = probe_caps(probe, "hevc");
+    const ucodec_codec_caps* vp9 = probe_caps(probe, "vp9");
+    if (!h264 || !h264->nvdec)
+        UC_SKIP_NO_HW("nv", "no NVDEC h264 on this machine/build");
+
+    static EGLDisplay s_dpy = EGL_NO_DISPLAY;
+    if (s_dpy == EGL_NO_DISPLAY) s_dpy = display_for_cuda_device(0);
+    if (s_dpy == EGL_NO_DISPLAY)
+        UC_SKIP_NO_HW("nv", "no EGL device bound to CUDA device 0");
+    if (!egl_ext(s_dpy, "EGL_EXT_image_dma_buf_import"))
+        UC_SKIP_NO_HW("egl", "NVIDIA display lacks dma_buf import");
+
+    static SampleGl gl_ctx;
+    if (!gl_ctx.init(s_dpy))
+        UC_SKIP_NO_HW("egl", "no GLES2 context/FBO for sampling");
+
+    const std::string dir = corpus_dir();
+    if (dir.empty()) GTEST_SKIP() << "no temp dir";
+    const std::string h264_path = dir + "/p19.h264";
+    if (!ucodec_corpus::encode_x264(h264_path, 320, 240, 10,
+                                    "keyint=1:bframes=0", nullptr,
+                                    X264_CSP_I420, /*gray=*/true))
+        GTEST_SKIP() << "x264 encode unavailable";
+
+    /* Warm-up session: initializes the process-wide EGL/GBM backend so
+     * the fd measurement below sees session resources only. */
+    const NvDmabufStats warm = decode_nvdec_dmabuf(
+        s_dpy, &gl_ctx, "h264", read_all(h264_path));
+    if (warm.path != UCODEC_PATH_NVDEC) {
+        UC_SKIP_NO_HW("nv", "VAAPI wins over NVDEC on this machine ("
+                                << warm.reason << ")");
+    }
+    ASSERT_EQ(UCODEC_OK, warm.decode_st) << warm.reason;
+    ASSERT_GT(warm.frames, 0);
+    const int fds_before = open_fd_count();
+
+    /* NV12 8-bit: H.264 */
+    const NvDmabufStats h264_stats = decode_nvdec_dmabuf(
+        s_dpy, &gl_ctx, "h264", read_all(h264_path));
+    EXPECT_EQ(UCODEC_PATH_NVDEC, h264_stats.path) << h264_stats.reason;
+    EXPECT_EQ(UCODEC_OK, h264_stats.decode_st) << h264_stats.reason;
+    EXPECT_GE(h264_stats.frames, 10);
+    EXPECT_EQ(DRM_FORMAT_NV12, h264_stats.fourcc);
+    EXPECT_EQ(2, h264_stats.planes);
+    EXPECT_EQ(0, h264_stats.import_fail)
+        << "every NV12 frame must import on the decode GPU";
+    EXPECT_EQ(0, h264_stats.ram_frames)
+        << "a dmabuf session must not invoke the RAM callback";
+    EXPECT_TRUE(h264_stats.last_fd_closed)
+        << "the last delivered fd must be closed when the call returns";
+    expect_gray(h264_stats.rgba, "NVDEC NV12");
+    for (int fd : h264_stats.fds) {
+        errno = 0;
+        EXPECT_EQ(-1, ::fcntl(fd, F_GETFD))
+            << "fd " << fd << " must be closed after the callback";
+        EXPECT_EQ(EBADF, errno);
+    }
+    EXPECT_EQ(fds_before, open_fd_count()) << "no fd leak per session";
+
+    /* Soak: five repetitions of the IDR-only stream in one session
+     * (every AU starts with SPS/PPS/IDR) - 50 frames, stable fd count,
+     * every frame importable. */
+    {
+        const std::vector<uint8_t> one = read_all(h264_path);
+        std::vector<uint8_t> soak_stream;
+        soak_stream.reserve(one.size() * 5);
+        for (int i = 0; i < 5; ++i)
+            soak_stream.insert(soak_stream.end(), one.begin(), one.end());
+        const int fds_soak = open_fd_count();
+        const NvDmabufStats soak = decode_nvdec_dmabuf(
+            s_dpy, &gl_ctx, "h264", soak_stream);
+        EXPECT_EQ(UCODEC_OK, soak.decode_st) << soak.reason;
+        EXPECT_GE(soak.frames, 50);
+        EXPECT_EQ(0, soak.import_fail);
+        EXPECT_EQ(0, soak.ram_frames);
+        EXPECT_EQ(fds_soak, open_fd_count()) << "no fd growth under soak";
+    }
+
+    /* NV12 8-bit: HEVC */
+    if (hevc && hevc->nvdec) {
+        const std::string path = dir + "/p19.hevc8";
+        if (ucodec_corpus::encode_x265(path, 320, 240, 10,
+                                       "keyint=1:bframes=0", 8,
+                                       X265_CSP_I420, nullptr, true)) {
+            const NvDmabufStats s = decode_nvdec_dmabuf(
+                s_dpy, &gl_ctx, "hevc", read_all(path));
+            EXPECT_EQ(UCODEC_OK, s.decode_st) << s.reason;
+            EXPECT_GE(s.frames, 10);
+            EXPECT_EQ(DRM_FORMAT_NV12, s.fourcc);
+            EXPECT_EQ(2, s.planes);
+            EXPECT_EQ(0, s.import_fail);
+            EXPECT_EQ(0, s.ram_frames);
+            EXPECT_TRUE(s.last_fd_closed);
+            for (int fd : s.fds) {
+                errno = 0;
+                EXPECT_EQ(-1, ::fcntl(fd, F_GETFD)) << "fd " << fd;
+                EXPECT_EQ(EBADF, errno);
+            }
+            expect_gray(s.rgba, "NVDEC HEVC NV12");
+        }
+    }
+
+    /* NV12 8-bit: VP9 */
+    if (vp9 && vp9->nvdec) {
+        const std::string path = vp9_gray_ivf(false);
+        if (!path.empty()) {
+            /* one session, all IVF frames as separate packets */
+            const std::vector<uint8_t> ivf = read_all(path);
+            ucodec_dec_config cfg{};
+            cfg.codec = "vp9";
+            cfg.prefer_hw = 1;
+            cfg.allow_sw_fallback = 0;
+            cfg.output = UCODEC_OUTPUT_DMABUF;
+            ucodec_decoder* dec = nullptr;
+            const ucodec_status created = ucodec_decoder_create(&cfg, &dec);
+            ASSERT_EQ(UCODEC_OK, created);
+            if (created == UCODEC_OK) {
+                NvDmabufStats s;
+                s.gl = &gl_ctx;
+                s.dpy = s_dpy;
+                ucodec_decoder_set_dmabuf_cb(dec, nv_dmabuf_cb, &s);
+                ucodec_decoder_set_ram_cb(dec, nv_ram_cb, &s);
+                int64_t pts = 0;
+                for (const auto& pkt : ivf_packets(ivf)) {
+                    const ucodec_status st = ucodec_decoder_decode(
+                        dec, pkt.data(), static_cast<int>(pkt.size()), pts++);
+                    if (st != UCODEC_OK) {
+                        s.decode_st = st;
+                        break;
+                    }
+                }
+                if (s.decode_st == UCODEC_OK)
+                    s.decode_st = ucodec_decoder_flush(dec);
+                if (!s.fds.empty()) {
+                    errno = 0;
+                    s.last_fd_closed =
+                        ::fcntl(s.fds.back(), F_GETFD) == -1 && errno == EBADF;
+                }
+                ucodec_decoder_destroy(dec);
+                EXPECT_EQ(UCODEC_OK, s.decode_st) << s.reason;
+                EXPECT_GT(s.frames, 0);
+                EXPECT_EQ(DRM_FORMAT_NV12, s.fourcc);
+                EXPECT_EQ(2, s.planes);
+                EXPECT_EQ(0, s.import_fail);
+                EXPECT_EQ(0, s.ram_frames);
+                EXPECT_TRUE(s.last_fd_closed);
+                for (int fd : s.fds) {
+                    errno = 0;
+                    EXPECT_EQ(-1, ::fcntl(fd, F_GETFD)) << "fd " << fd;
+                    EXPECT_EQ(EBADF, errno);
+                }
+                expect_gray(s.rgba, "NVDEC VP9 NV12");
+            }
+        }
+    }
+
+    /* P010 10-bit: HEVC Main10 (x265 10-bit corpus) */
+    if (hevc && hevc->nvdec) {
+        const std::string path = dir + "/p19.hevc10";
+        if (ucodec_corpus::encode_x265(path, 320, 240, 10,
+                                       "keyint=1:bframes=0", 10,
+                                       X265_CSP_I420, nullptr, true)) {
+            const NvDmabufStats s = decode_nvdec_dmabuf(
+                s_dpy, &gl_ctx, "hevc", read_all(path));
+            EXPECT_EQ(UCODEC_OK, s.decode_st) << s.reason;
+            EXPECT_GE(s.frames, 10);
+            EXPECT_EQ(DRM_FORMAT_P010, s.fourcc)
+                << "NVDEC P016 surfaces must surface as DRM_FORMAT_P010";
+            EXPECT_EQ(2, s.planes);
+            EXPECT_EQ(0, s.import_fail);
+            EXPECT_EQ(0, s.ram_frames);
+            EXPECT_TRUE(s.last_fd_closed);
+            for (int fd : s.fds) {
+                errno = 0;
+                EXPECT_EQ(-1, ::fcntl(fd, F_GETFD)) << "fd " << fd;
+                EXPECT_EQ(EBADF, errno);
+            }
+            expect_gray(s.rgba, "NVDEC P010");
+        }
+    }
+}

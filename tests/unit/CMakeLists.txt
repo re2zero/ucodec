@@ -11,6 +11,7 @@ add_executable(uc-test-encoder-ram test_encoder_ram.cpp)
 add_executable(uc-test-decoder-ram test_decoder_ram.cpp)
 add_executable(uc-test-color-info test_color_info.cpp)
 add_executable(uc-test-nvenc test_nvenc.cpp)
+add_executable(uc-test-node-select test_node_select.cpp)
 # P1-5e reads the encoded HEVC SPS (profile/bit depth) with the host
 # parser, same as the va host tests.
 target_include_directories(uc-test-nvenc PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -76,11 +77,15 @@ target_compile_options(uc-test-va-vp9-host PRIVATE -Wno-unused-parameter)
 
 foreach(t uc-test-probe uc-test-api uc-test-encoder-ram uc-test-decoder-ram
          uc-test-nvenc uc-test-dmabuf uc-test-pkts uc-fallback-runner
-         uc-test-perf uc-test-color-info)
+         uc-test-perf uc-test-color-info uc-test-node-select)
     target_link_libraries(${t} PRIVATE ucodec GTest::gtest GTest::gtest_main)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_options(${t} PRIVATE -Wno-unused-parameter)
 endforeach()
+
+# node_select exercises the pure P1-10 rule and reads the trial streams
+# through the internal codec table.
+target_include_directories(uc-test-node-select PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
 # Packet-format tests read the src/ parse headers directly.
 target_include_directories(uc-test-pkts PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -132,6 +137,7 @@ add_test(NAME api_boundary COMMAND uc-test-api)
 add_test(NAME encoder_ram COMMAND uc-test-encoder-ram)
 add_test(NAME decoder_ram COMMAND uc-test-decoder-ram)
 add_test(NAME color_info COMMAND uc-test-color-info)
+add_test(NAME node_select COMMAND uc-test-node-select)
 add_test(NAME nvenc_roundtrip COMMAND uc-test-nvenc)
 add_test(NAME dmabuf_output COMMAND uc-test-dmabuf)
 add_test(NAME packet_formats COMMAND uc-test-pkts)
@@ -148,12 +154,13 @@ add_test(NAME nvenc_crossval COMMAND uc-test-crossval-nv)
 add_test(NAME perf_encode_1080p COMMAND uc-test-perf)
 
 set_tests_properties(
-    probe api_boundary encoder_ram decoder_ram color_info nvenc_roundtrip
-    dmabuf_output
+    probe api_boundary encoder_ram decoder_ram color_info node_select
+    nvenc_roundtrip dmabuf_output
     packet_formats
     fallback_hw_ok fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
     PROPERTIES LABELS "unit")
 set_tests_properties(perf_encode_1080p PROPERTIES LABELS "unit;perf")
+set_tests_properties(node_select PROPERTIES LABELS "unit")
 set_tests_properties(nvenc_roundtrip PROPERTIES LABELS "unit;nvenc")
 set_tests_properties(nvenc_crossval PROPERTIES LABELS "unit;nvenc")
 set_tests_properties(va_h264_host PROPERTIES LABELS "unit")
@@ -173,7 +180,7 @@ endif()
 # latch artifact (TESTING.md "GPU tests must be serial"), not a product
 # bug; a serial failure stays a real failure.
 set(_gpu_unit_tests
-    probe decoder_ram nvenc_roundtrip dmabuf_output
+    probe node_select decoder_ram nvenc_roundtrip dmabuf_output
     fallback_hw_ok fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
     va_direct_crossval nvenc_crossval perf_encode_1080p)
 set_tests_properties(${_gpu_unit_tests} PROPERTIES RESOURCE_LOCK gpu)
@@ -191,7 +198,8 @@ if(UCODEC_ENABLE_ASAN)
     set(_lsan_env
         "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/../lsan-suppressions.txt")
     foreach(t IN ITEMS probe api_boundary encoder_ram decoder_ram
-                     color_info nvenc_roundtrip nvenc_crossval dmabuf_output
+                     color_info node_select nvenc_roundtrip nvenc_crossval
+                     dmabuf_output
                      packet_formats fallback_hw_ok
                      fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
                      va_h264_host va_direct_crossval va_hevc_host
