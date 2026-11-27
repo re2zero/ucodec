@@ -6,6 +6,7 @@
 #include "test_util.h"
 
 #include "parse/bitreader.h"
+#include "parse/color_info.h"
 #include "parse/hevc_ps.h"
 
 #include <gtest/gtest.h>
@@ -1007,6 +1008,142 @@ TEST(Nvenc, HevcTenBitRoundtrip) {
     EXPECT_EQ(10, sps.bit_depth);
 
     const auto frames = decode_sw_frames("hevc", sink.packets);
+    ASSERT_EQ(static_cast<size_t>(kFrames), frames.size());
+    std::vector<int> seen(kFrames, 0);
+    for (const auto& f : frames) {
+        EXPECT_EQ(UCODEC_FMT_YUV420P10, f.format);
+        ASSERT_GE(f.pts, 0);
+        ASSERT_LT(f.pts, kFrames);
+        yuv.fill(static_cast<int>(f.pts));
+        const int cw = kWidth / 2, ch = kHeight / 2;
+        EXPECT_GT(psnr10(f.planes[0].data(), f.linesize[0], yuv.y.data(),
+                         kWidth * 2, kWidth, kHeight),
+                  32.0)
+            << "Y pts " << f.pts;
+        EXPECT_GT(psnr10(f.planes[1].data(), f.linesize[1], yuv.u.data(),
+                         cw * 2, cw, ch),
+                  32.0)
+            << "U pts " << f.pts;
+        EXPECT_GT(psnr10(f.planes[2].data(), f.linesize[2], yuv.v.data(),
+                         cw * 2, cw, ch),
+                  32.0)
+            << "V pts " << f.pts;
+        seen[static_cast<size_t>(f.pts)] = 1;
+    }
+    for (int i = 0; i < kFrames; ++i)
+        EXPECT_TRUE(seen[static_cast<size_t>(i)]) << "missing pts " << i;
+}
+
+/* ---------------- TD-32: AV1 on NVENC (Ada+) ----------------
+ *
+ * AV1 Main carries 8- and 10-bit behind one profile GUID; the depth is
+ * signalled only by the sequence header's colour_config bits. Two
+ * independent checks: the bitstream's own sequence header (profile 0,
+ * high_bitdepth) and a software decode (dav1d) that must deliver every
+ * pts back. The 8-bit leg is the baseline that proves the AV1 encode
+ * path itself; the 10-bit leg adds the P010/YUV420_10BIT input faces and
+ * per-plane PSNR. */
+TEST(Nvenc, Av1EightBitRoundtrip) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_enc_config c = enc_cfg("av1");
+    c.bitrate = 2000000;
+    ucodec_encoder* e = nullptr;
+    if (ucodec_encoder_create(&c, &e) != UCODEC_OK)
+        GTEST_SKIP() << "GPU has no av1 nvenc encoder";
+    if (ucodec_encoder_get_path(e) != UCODEC_PATH_NVENC) {
+        const std::string why = ucodec_encoder_get_path_reason(e);
+        ucodec_encoder_destroy(e);
+        GTEST_SKIP() << "nvenc slot not taken: " << why;
+    }
+
+    constexpr int kFrames = 8;
+    YuvFrame yuv;
+    yuv.alloc(320, 240);
+    PacketSink sink;
+    for (int i = 0; i < kFrames; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink))
+            << "frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    ASSERT_FALSE(sink.packets.empty());
+    EXPECT_EQ(1, sink.packets.front().key);
+
+    std::vector<uint8_t> stream;
+    for (const auto& p : sink.packets)
+        stream.insert(stream.end(), p.bytes.begin(), p.bytes.end());
+    ucodec::parse::Av1SequenceInfo seq;
+    ASSERT_TRUE(ucodec::parse::parse_av1_sequence_header_obu(
+        stream.data(), static_cast<int>(stream.size()), &seq))
+        << "encoded stream has no AV1 sequence header";
+    EXPECT_EQ(0, seq.seq_profile) << "AV1 Main profile";
+    EXPECT_EQ(8, seq.bit_depth) << "sequence header must declare 8-bit";
+
+    const auto frames = decode_sw_frames("av1", sink.packets);
+    ASSERT_EQ(static_cast<size_t>(kFrames), frames.size());
+    std::vector<int> seen(kFrames, 0);
+    for (const auto& f : frames) {
+        EXPECT_EQ(UCODEC_FMT_YUV420P, f.format);
+        ASSERT_GE(f.pts, 0);
+        ASSERT_LT(f.pts, kFrames);
+        seen[static_cast<size_t>(f.pts)] = 1;
+    }
+    for (int i = 0; i < kFrames; ++i)
+        EXPECT_TRUE(seen[static_cast<size_t>(i)]) << "missing pts " << i;
+}
+
+TEST(Nvenc, Av1TenBitRoundtrip) {
+    if (!nvenc_available()) UC_SKIP_NO_HW("nv", "no NVENC on this machine/build");
+    ucodec_enc_config c = enc_cfg("av1");
+    c.bit_depth = 10;
+    c.bitrate = 2000000;
+    ucodec_encoder* e = nullptr;
+    if (ucodec_encoder_create(&c, &e) != UCODEC_OK)
+        GTEST_SKIP() << "GPU has no 10-bit av1 nvenc encoder";
+    if (ucodec_encoder_get_path(e) != UCODEC_PATH_NVENC) {
+        const std::string why = ucodec_encoder_get_path_reason(e);
+        ucodec_encoder_destroy(e);
+        GTEST_SKIP() << "nvenc slot not taken: " << why;
+    }
+
+    constexpr int kFrames = 8;
+    constexpr int kWidth = 320, kHeight = 240;
+    Yuv10Frame yuv;
+    yuv.alloc(kWidth, kHeight);
+    P010Frame p010;
+    PacketSink sink;
+    for (int i = 0; i < kFrames; ++i) {
+        yuv.fill(i);
+        const ucodec_frame* f = &yuv.frame;
+        if (i % 2) {
+            p010.from(yuv);
+            f = &p010.frame;
+        }
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, f, PacketSink::cb, &sink))
+            << "frame " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    ASSERT_FALSE(sink.packets.empty());
+    EXPECT_EQ(1, sink.packets.front().key);
+
+    std::vector<uint8_t> stream;
+    for (const auto& p : sink.packets)
+        stream.insert(stream.end(), p.bytes.begin(), p.bytes.end());
+    ucodec::parse::Av1SequenceInfo seq;
+    ASSERT_TRUE(ucodec::parse::parse_av1_sequence_header_obu(
+        stream.data(), static_cast<int>(stream.size()), &seq))
+        << "encoded stream has no AV1 sequence header";
+    EXPECT_EQ(0, seq.seq_profile) << "AV1 Main profile";
+    EXPECT_EQ(10, seq.bit_depth) << "sequence header must declare 10-bit";
+
+    const auto frames = decode_sw_frames("av1", sink.packets);
     ASSERT_EQ(static_cast<size_t>(kFrames), frames.size());
     std::vector<int> seen(kFrames, 0);
     for (const auto& f : frames) {

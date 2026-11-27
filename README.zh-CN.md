@@ -47,7 +47,7 @@ x264/x265，组合二进制实质为 GPL-2+。计划中的 `UCODEC_ENABLE_GPL=OF
 | H.264 | VAAPI 8-bit、NVENC 8-bit、x264 8-bit | VAAPI 8-bit 渐进、NVDEC 8/10-bit、OpenH264 8-bit |
 | HEVC | VAAPI Main/Main10 8/10-bit、NVENC 8/10-bit、x265 8/10-bit | VAAPI Main/Main10 8/10-bit、NVDEC 8/10-bit、libde265 8/10-bit |
 | VP9 | libvpx Profile0/2 8/10-bit（NVENC 无 VP9 编码） | VAAPI P0 8-bit / P2 10-bit、NVDEC 8/10-bit、libvpx 8/10-bit |
-| AV1 | NVENC 8-bit（10-bit 已实现、待 Ada 实证 TD-32）、SVT-AV1 8/10-bit | NVDEC 8-bit、dav1d 8/10-bit |
+| AV1 | NVENC 8/10-bit、SVT-AV1 8/10-bit | NVDEC 8/10-bit、dav1d 8/10-bit |
 
 当前不支持：H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、
 VP9 P1/P3、AV1 P1/P2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。10-bit 编码由

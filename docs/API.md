@@ -108,8 +108,8 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
     链继续。
   - **NVENC（hevc/av1）**：HEVC Main/Main10 与 AV1 Main 8/10-bit；
     `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` 为 0 时 `UNSUPPORTED`
-    （P600 实测 HEVC 10-bit=1、H.264 10-bit=0、无 AV1 编码器；AV1
-    10-bit 路径已实现但未在 Ada 实证，TD-32）。
+    （P600 实测 HEVC 10-bit=1、H.264 10-bit=0、无 AV1 编码器；
+    RTX 5090 实测 AV1 Main 8/10-bit，TD-32 已关闭）。
   - x264 与 H.264 10-bit 不在契约：h264 的 10-bit 创建整体
     `UNSUPPORTED`。
 - 8-bit 会话拒绝 P010/YUV420P10；10-bit 会话拒绝 YUV420P/NV12。

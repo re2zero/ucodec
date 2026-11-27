@@ -34,8 +34,8 @@ Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP9/AV1 编解码公
 | HEVC 解码 | VAAPI Main/Main10 8/10-bit 4:2:0、NVDEC 8/10-bit | libde265 8/10-bit |
 | VP9 编码 | —（NVENC 无 VP9 编码） | libvpx Profile0/2 8/10-bit |
 | VP9 解码 | VAAPI Profile0 8-bit / Profile2 10-bit 4:2:0、NVDEC 8/10-bit | libvpx 8/10-bit |
-| AV1 编码 | NVENC 8-bit（10-bit 实现未实证，TD-32） | SVT-AV1 8/10-bit |
-| AV1 解码 | NVDEC 8-bit（10-bit 未实证） | dav1d 8/10-bit |
+| AV1 编码 | NVENC 8/10-bit | SVT-AV1 8/10-bit |
+| AV1 解码 | NVDEC 8/10-bit | dav1d 8/10-bit |
 
 不在当前能力面：H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、
 VP9 Profile1/3、AV1 Profile1/2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。

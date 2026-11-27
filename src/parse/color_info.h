@@ -32,6 +32,22 @@
 namespace ucodec {
 namespace parse {
 
+/* AV1 sequence-header facts the decoder tracker parses but does not
+ * report through ucodec_color_info: the signalled profile and depth.
+ * Exposed for diagnostics/tests that arbitrate a stream's declared depth
+ * independently of the decode output. */
+struct Av1SequenceInfo {
+    int seq_profile = 0;
+    int bit_depth = 8;
+    ucodec_color_info color{};
+};
+
+/* Parse the first OBU_SEQUENCE_HEADER of a low-overhead AV1 OBU stream
+ * (one elementary packet or a concatenation). Returns false when the
+ * stream carries none or the header overreads. */
+bool parse_av1_sequence_header_obu(const uint8_t* data, int size,
+                                   Av1SequenceInfo* out);
+
 class ColorInfoTracker {
 public:
     explicit ColorInfoTracker(const std::string& codec);

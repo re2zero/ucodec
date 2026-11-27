@@ -136,17 +136,22 @@ public:
             ULOG_WARN("cuvid-direct: %s", err_.c_str());
             return UCODEC_ERR_UNSUPPORTED;
         }
-        if (api_->cuvid->cuvidParseVideoData(parser_, &pkt) != CUDA_SUCCESS) {
+        const CUresult parse_rc =
+            api_->cuvid->cuvidParseVideoData(parser_, &pkt);
+        if (seq_rejected_) {
+            /* The sequence callback refused the stream shape; surface
+             * the contract verdict instead of silently dropping packets
+             * or blaming the driver. The parser answers success for
+             * most codecs and CUDA_ERROR_* for some sequence refusals
+             * (measured: AV1 4:4:4 on RTX 5090), so this check must come
+             * before the generic parse-failure branch. */
+            ULOG_WARN("cuvid-direct: %s", err_.c_str());
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        if (parse_rc != CUDA_SUCCESS) {
             err_ = "cuvidParseVideoData failed";
             ULOG_DEBUG("cuvid-direct: %s", err_.c_str());
             return UCODEC_ERR_HW_FAILED;
-        }
-        if (seq_rejected_) {
-            /* The sequence callback refused the stream shape; the
-             * parser still reports CUDA_SUCCESS, so surface the
-             * contract verdict instead of silently dropping packets. */
-            ULOG_WARN("cuvid-direct: %s", err_.c_str());
-            return UCODEC_ERR_UNSUPPORTED;
         }
         if (err_pending_) {
             err_ = "cuvidDecodePicture failed on this stream";

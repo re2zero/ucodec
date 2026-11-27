@@ -28,8 +28,8 @@ src/parse/                  NAL/参数集/DPB/MP4->Annex-B 等共享码流服务
 | id | kind | path | 编码 | 解码 |
 |---|---|---|---|---|
 | `va` | PlatformHw | VAAPI | H.264 8-bit、HEVC Main / Main 10 8/10-bit | H.264 8-bit、HEVC Main/Main10、VP9 P0/P2 |
-| `nvenc` | VendorHw | NVENC | H.264 8-bit、HEVC 8/10-bit、AV1 8-bit（AV1 10-bit 实现未实证，TD-32） | — |
-| `cuvid` | VendorHw | NVDEC | — | H.264/HEVC/VP9 8/10-bit；AV1 8-bit（10-bit 未实证） |
+| `nvenc` | VendorHw | NVENC | H.264 8-bit、HEVC 8/10-bit、AV1 8/10-bit | — |
+| `cuvid` | VendorHw | NVDEC | — | H.264/HEVC/VP9 8/10-bit；AV1 8/10-bit |
 | `x264` | Software | SW | H.264 8-bit | — |
 | `x265` | Software | SW | HEVC 8/10-bit | — |
 | `vpx-vp9` | Software | SW | VP9 Profile0/2 8/10-bit | VP9 8/10-bit |
@@ -174,7 +174,8 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   `pixelBitDepthMinus8=2`；AV1 Main profile + `inputPixelBitDepthMinus8=2`
   + `pixelBitDepthMinus8=2`。驱动
   `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` 为 0 → 创建期 `UNSUPPORTED`
-  （P600 实测 hevc=1、h264=0；Pascal 无 AV1 编码器）。输入缓冲为
+  （P600 实测 hevc=1、h264=0；Pascal 无 AV1 编码器；RTX 5090 实测
+  AV1 Main 8/10-bit 创建/码流/软解全通过）。输入缓冲为
   `NV_ENC_BUFFER_FORMAT_YUV420_10BIT`（nvEncodeAPI.h：MSB 10 bit，
   即 P010 布局）。
 - 无 VP9 编码、无 DMA-BUF 输入；H.264 10-bit 不在公开契约。
@@ -182,6 +183,9 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   低延迟无缓冲，重提失败帧即不丢帧；录屏 bf=3 最多丢一个重排窗口
   （P600 实测前缀连续、间隙 ≤ 重排深度）。NVENC 续传首包
   `pts-(frameIntervalP-1)` 不低于失败会话最后 dts，偏移通常为 0。
+  拆除仍编码中的会话前先按契约发 EOS 并等 bitstream 完成再释放缓冲
+  （nvEncodeAPI.h：destroy 前必须 flush；ASan+RTX 5090 实测未 flush 时
+  在 `nvEncDestroyEncoder` 内 SEGV）。
 
 解码：
 
@@ -196,7 +200,12 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
   实证输出 0..N-1）。**不要**改成 decode 期按 `CurrPicIdx` 建档：parser
   会把一个 AU 推迟到下一包才 decode，映射会整体错位到后继 PTS。
 - 固定 `ulMaxNumDecodeSurfaces=16`；中途分辨率变化不重建。
-- 无 DMA-BUF 导出；10-bit AV1 未在 fleet 实证。
+- 序列回调拒绝形状（chroma ≠ 4:2:0、位深 ∉ {8,10}）时，即使
+  `cuvidParseVideoData` 返回 `CUDA_ERROR_*` 也先按形状判定
+  `UNSUPPORTED`（RTX 5090 的 AV1 4:4:4 实测），P1-4 才能继续到 dav1d
+  的诚实拒绝，而不是把契约拒绝误报成 `HW_FAILED`。
+- 无 DMA-BUF 导出（TD-20）；AV1 8/10-bit 已在 RTX 5090 对 dav1d
+  逐像素（TD-04）。
 
 ### 5.3 软件引擎
 
@@ -313,7 +322,6 @@ LL 仍 `dts==pts`。
 | TD-01 | VAAPI VP9 编码 | `vainfo` 出现 `VAProfileVP9Profile0` + `EncSlice` |
 | TD-02 | VAAPI AV1 编码 | `VAProfileAV1Profile0` + `EncSlice` |
 | TD-03 | VAAPI AV1 解码 | `VAProfileAV1Profile0` + `VLD` |
-| TD-04 | AV1 10-bit NVDEC | RTX 30/40 或同代 NVDEC |
 | TD-05 | 12-bit/4:2:2/4:4:4 公开面 | 对应硬件 + 可分发内容 |
 | TD-06 | I010-only VAAPI 驱动 | fleet 出现仅 I010 的驱动 |
 

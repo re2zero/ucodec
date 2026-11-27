@@ -23,8 +23,9 @@
 | 形态 | 配置 | 用途 |
 |---|---|---|
 | `build-all` | `UCODEC_WERROR=ON`，NVENC=OFF | 默认门禁；软件全路径 + VAAPI 已有硬件时 |
-| `build-nv` | `UCODEC_WERROR=ON`，`UCODEC_ENABLE_NVENC=ON` | NVENC/NVDEC 门禁（P600） |
+| `build-nv` | `UCODEC_WERROR=ON`，`UCODEC_ENABLE_NVENC=ON` | NVENC/NVDEC 门禁（P600 / RTX 5090） |
 | `build-asan` | `UCODEC_ENABLE_ASAN=ON`，Debug | 内存/句柄/fd 生命周期 |
+| `build-asan-nv`（RTX） | `UCODEC_ENABLE_ASAN=ON`，`UCODEC_ENABLE_NVENC=ON`，Debug | NV 真机 ASan；运行时需 `ASAN_OPTIONS=protect_shadow_gap=0`（否则 `cuInit` 报 `CUDA_ERROR_OUT_OF_MEMORY`） |
 | `build-nogpl`（待落地） | `UCODEC_ENABLE_GPL=OFF` | GPL-free 产物（TD-17） |
 
 ```bash
@@ -109,7 +110,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe`/`set_bitrate` = `UNSUPPORTED`；`set_bitrate` 越界（0/负/2^31/INT64_MAX）与销毁后句柄 → `INVALID_ARG` |
 | 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
 | 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k`；**运行期 `UNSUPPORTED` 续链**（注入：hw→下一引擎重试同包并逐像素对纯软件参考、参数集前缀重放、LP 会话重试转换后字节；SW 尾/禁止 SW/首帧后拒绝三条不续链边界） |
-| 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提）；无硬件 SKIP |
+| 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提；拆除仍编码中的会话前按 NVENC API 契约 EOS flush，ASan+RTX 5090 抓到的 `nvEncDestroyEncoder` 内驱动 SEGV）；**AV1 8/10-bit 回环**（创建位深 + 序列头 `high_bitdepth`/Main profile 断言 + dav1d 解码逐帧 PSNR；P010 与 YUV420P10 输入交替；RTX 5090）；无硬件 SKIP |
 | 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变）；**运行期形状拒绝不跳软件**（注入：路径不变、reason 含 `dmabuf output has no software hop`、触发包未被消费） |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
 | 8 | `format_map` | unit | 无 | plane_count/格式映射 |
@@ -118,7 +119,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
 | 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料（altref 用 2-pass 才真出隐藏 ARF 子帧） |
 | 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环）；动态码率（h264/hevc 窗口跟随、无额外 IDR、VA VLD 回环）；**运行期回退**（h264/hevc LL 混合流 VA VLD 回环；h264 录屏 dts 偏移 +2，混合流逐像素对 OpenH264）；**跨 SPS 拼接**（h264 20 帧逐像素、hevc 同族）；**GOP 中 SPS 变化延迟重建**（无 IDR 锚点不丢帧、与无变化基线逐像素一致）；**周期 IDR+B 帧流**（keyint=5/bframes=3，SW 腿 20 帧唯一/显示序，VA 腿逐像素对 SW；TD-30，ffmpeg 6.1 仲裁） |
-| 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1） |
+| 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1）；**AV1 8/10-bit**（SVT 语料、逐 temporal unit 喂入；cuvid 交付 NV12/P010 对 dav1d 逐像素；序列头位深断言；RTX 5090；TD-04） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
 | 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
 | 20 | `e2e_encode_ram` | e2e | 无 | 编码→容器→可播；帧数精确 |
@@ -141,32 +142,52 @@ warmup 后 1800 帧窗口 RSS 增长必须 ≤16 MiB；ASan 构建跳过断言�
 保留已释放缓冲），只保留编码/生命周期检查。10-bit 腿由同文件的
 `HevcTenBit*` / `Av1TenBit*` / `Vp9TenBit*` / `TenBit*` 覆盖（编码→软解
 回环 + PSNR、P010 输入、位深不匹配拒绝、不支持位深的创建状态）；
-`uc-test-va-direct` 的 `Main10EncodeRoundtrip`（Intel VA 真机）与
-`uc-test-nvenc` 的 `HevcTenBitRoundtrip`（P600）覆盖硬件 10-bit 腿，
-均从码流解析 SPS 断言 `profile_idc=2` / `bit_depth=10`。`soak_encode_av1` 只跑连续相：
+`uc-test-va-direct` 的 `Main10EncodeRoundtrip`（Intel VA 真机）、
+`uc-test-nvenc` 的 `HevcTenBitRoundtrip`（P600）与 `Av1TenBitRoundtrip`
+（RTX 5090）覆盖硬件 10-bit 腿，均从码流解析断言（HEVC SPS
+`profile_idc=2` / `bit_depth=10`；AV1 序列头 `seq_profile=0` /
+`bit_depth=10`）并软解回环；`uc-test-crossval-nv` 的
+`Av1TenBitDecodePixelExact`（RTX 5090）把 AV1 Main10 的 NVDEC P010
+交付面对 dav1d 逐像素钉住（TD-04）。`soak_encode_av1` 只跑连续相：
 libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释放的池，churn
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-27 会话 37 实测）**
+**当前基线（2026-11-27 会话 38 实测）**
 
 - `build-all`（Werror）：33/33 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
   未编入时 `nvenc_*` 同样自跳过。`uc-test-color-info` 14/14；
   `uc-test-encoder-ram` 44/44。
-- `build-nv` 串行：33/33（P600，同一 SKIP）；`uc-test-encoder-ram` 44/44；
-  `uc-test-nvenc` 18/18，含 `HevcTenBitRoundtrip`（HEVC Main10
-  NVENC→de265 软解，SPS `profile_idc=2`/`bit_depth=10` 断言，P010 与
-  YUV420P10 输入交替）与 P1-6 的三个色彩用例（SDR h264/hevc 回环、
-  HDR10 拒绝、注入运行期回退后续传段描述仍在）。`RESOURCE_LOCK "gpu"`
+- `build-nv` 串行：33/33（P600 与 RTX 5090，同一 SKIP）；
+  `uc-test-encoder-ram` 44/44；`uc-test-nvenc` **20/20**
+  （P600：AV1 两例因无 AV1 NVENC 诚实 SKIP；RTX 5090：20/20 全跑），
+  含 `HevcTenBitRoundtrip`（HEVC Main10 NVENC→de265 软解，SPS
+  `profile_idc=2`/`bit_depth=10` 断言，P010 与 YUV420P10 输入交替）、
+  `Av1EightBitRoundtrip` / `Av1TenBitRoundtrip`（AV1 Main 序列头位深
+  + dav1d 解码逐帧 PSNR）与 P1-6 的三个色彩用例（SDR h264/hevc 回环、
+  HDR10 拒绝、注入运行期回退后续传段描述仍在）。`uc-test-crossval-nv`
+  **7/7**（RTX 5090；P600 上 AV1 两例 SKIP），新增
+  `Av1TenBitDecodePixelExact` / `Av1EightBitDecodePixelExact`
+  （cuvid 对 dav1d 逐像素，P010/NV12 交付面）。`RESOURCE_LOCK "gpu"`
   保证 `-jN` 不并发压设备；P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相
   会因 `cuvidCreateDecoder` 会话创建失败而门禁失败（设备负载，非产品路径
-  缺陷；本会话首跑一次、复跑 33/33）。
-- ASan：全量 33/33 通过（LSan suppressions 见 `tests/lsan-suppressions.txt`；
-  x265 10-bit 的关闭期线程池泄漏属上游、已在抑制表；`color_info` 也纳入
-  suppression 环境）。`soak_encode_av1` 的连续相 RSS 窗在历史会话中偶发
-  临界抖动（SVT-AV1 1.7 分配器缓存），单测/全量重跑均过。
+  缺陷；会话 37 首跑一次、复跑 33/33）。RTX 5090 的轮次更快
+  （~0.36 s/轮），churn 改为每轮销毁后的固定点采样、外部监视器 0.2 s
+  采样；2 s 采样会与轮次相位混叠，把轮内 fd 17..64 的摆动误判为
+  `fd drift 11 > 4`（90 s 手动长跑：内部 fd 64→64、RSS 平坦）。同一
+  暖机/设备负载口径适用于 `soak_encode`：冷机首次全量时 NVENC 1080p
+  会话池的爬坡可能落在 60 s churn 的基线窗内（134→241 MB）；同机暖机
+  复跑为 266→137 MB，按设备负载规则以复跑定案。
+- ASan：本地 `build-asan` 全量 33/33 通过（LSan suppressions 见
+  `tests/lsan-suppressions.txt`；x265 10-bit 的关闭期线程池泄漏属上游、已在
+  抑制表；`color_info` 也纳入 suppression 环境）。RTX 5090 的
+  `build-asan-nv` 在 `ASAN_OPTIONS=protect_shadow_gap=0` 下
+  `nvenc_roundtrip` 20/20、`nvenc_crossval` 7/7、`decoder_ram` 32/32
+  通过（无该选项时 CUDA `cuInit` 在 ASan 影子内存布局下返回
+  `CUDA_ERROR_OUT_OF_MEMORY`）。`soak_encode_av1` 的连续相 RSS 窗在历史
+  会话中偶发临界抖动（SVT-AV1 1.7 分配器缓存），单测/全量重跑均过。
 - Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`，
   `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR` 指向 staged
   向量）：全量 ctest **33/33 无 SKIP**；`uc-test-encoder-ram` 44/44；
@@ -328,6 +349,7 @@ AV1 的数值同时验证了两处易错点：OBU 内 R,G,B 顺序（API 的 G,B
 | 机器 | 能力 | 覆盖 | 注意 |
 |---|---|---|---|
 | 本机 P600 | NVENC/NVDEC，无 VAAPI | NVENC/NVDEC 回退/交叉验证/soak；SW 全路径 | 天然无 VAAPI；GPU/soak 串行 |
+| 远程 RTX 5090（10.8.15.104） | NVENC/NVDEC H.264/HEVC/AV1（含 Main10），驱动 595.71.05，无 VAAPI | AV1 8/10-bit 编码回环、NVDEC 交叉验证、NVENC 10-bit、ASan+NV（`protect_shadow_gap=0`） | 无 VAAPI 驱动；EGL 腿 SKIP |
 | Intel iHD CML UHD630 | VAAPI 编解码，VP9/HEVC 10-bit 解码 | VA 直调、10-bit、dmabuf/EGL、VCE 编码 | 跨设备 EGL 需 `EGL_PLATFORM_DEVICE_EXT` |
 | AMD r600 CAICOS | VAAPI h264 解码；无 VCE/HEVC | VA 解码、dmabuf 导出/导入、SW 回退 | 无 10-bit/HEVC/VP9 硬解；EGL 跨设备限制 |
 

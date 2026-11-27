@@ -173,11 +173,13 @@ bool read_leb128(const uint8_t* p, int size, int* pos, uint64_t* out) {
 }
 
 /* AV1 sequence header (5.5.1/5.5.2) up to colour_config - the fields
- * after it do not affect the colour description. */
-bool parse_av1_sequence_header(const uint8_t* p, int size,
-                               ucodec_color_info* c) {
+ * after it do not affect the colour description. Reports the signalled
+ * profile/depth alongside the colour fields. */
+bool parse_av1_sequence_header_payload(const uint8_t* p, int size,
+                                       Av1SequenceInfo* out) {
     BitReader rb(p, size);
     const int seq_profile = static_cast<int>(rb.u(3));
+    out->seq_profile = seq_profile;
     rb.u1(); /* still_picture */
     const bool reduced = rb.u1() != 0;
     if (reduced) {
@@ -255,6 +257,7 @@ bool parse_av1_sequence_header(const uint8_t* p, int size,
     const bool high_bitdepth = rb.u1() != 0;
     bool twelve_bit = false;
     if (seq_profile == 2 && high_bitdepth) twelve_bit = rb.u1() != 0;
+    out->bit_depth = high_bitdepth ? (twelve_bit ? 12 : 10) : 8;
     const bool mono_chrome = seq_profile == 1 ? false : (rb.u1() != 0);
     int primaries = kUnspecified, transfer = kUnspecified;
     int matrix = kUnspecified;
@@ -287,7 +290,44 @@ bool parse_av1_sequence_header(const uint8_t* p, int size,
         if (subsampling_x && subsampling_y) rb.u(2); /* chroma_sample_pos */
     }
     if (rb.overread()) return false;
-    set_description(c, primaries, transfer, matrix, range);
+    set_description(&out->color, primaries, transfer, matrix, range);
+    return true;
+}
+
+/* OBU framing of a low-overhead AV1 stream (5.3): split payloads out of
+ * one packet or a concatenation of temporal units. The visitor sees the
+ * payload only; a malformed header stops the walk. */
+template <typename Fn>
+bool for_each_av1_obu(const uint8_t* data, int size, Fn&& fn) {
+    int i = 0;
+    while (i < size) {
+        BitReader rb(data + i, size - i);
+        if (rb.u1() != 0) return false; /* obu_forbidden_bit */
+        const int type = static_cast<int>(rb.u(4));
+        const bool extension = rb.u1() != 0;
+        const bool has_size = rb.u1() != 0;
+        rb.u1(); /* obu_reserved_1bit */
+        int header = 1;
+        if (extension) {
+            rb.u(3); /* temporal_id */
+            rb.u(2); /* spatial_id */
+            rb.u(3); /* reserved */
+            ++header;
+        }
+        int payload = size - i - header;
+        if (has_size) {
+            int pos = i + header;
+            uint64_t sz = 0;
+            if (!read_leb128(data, size, &pos, &sz)) return false;
+            if (sz > static_cast<uint64_t>(size - pos)) return false;
+            header = pos - i;
+            payload = static_cast<int>(sz);
+        }
+        if (payload < 0 || i + header + payload > size) return false;
+        fn(type, data + i + header, payload);
+        i += header + payload;
+        if (!has_size) return true; /* one trailing OBU without size: done */
+    }
     return true;
 }
 
@@ -347,6 +387,19 @@ bool parse_av1_metadata(const uint8_t* p, int size, ucodec_color_info* c) {
 }
 
 } // namespace
+
+bool parse_av1_sequence_header_obu(const uint8_t* data, int size,
+                                   Av1SequenceInfo* out) {
+    if (!data || size <= 0 || !out) return false;
+    bool found = false;
+    for_each_av1_obu(data, size,
+                     [&](int type, const uint8_t* p, int n) {
+                         if (!found && type == 1)
+                             found = parse_av1_sequence_header_payload(
+                                 p, n, out);
+                     });
+    return found;
+}
 
 ColorInfoTracker::ColorInfoTracker(const std::string& codec) : codec_(codec) {
     reset();
@@ -512,40 +565,17 @@ void ColorInfoTracker::feed_vp9(const uint8_t* data, int size) {
 }
 
 void ColorInfoTracker::feed_av1(const uint8_t* data, int size) {
-    int i = 0;
-    while (i < size) {
-        BitReader rb(data + i, size - i);
-        if (rb.u1() != 0) return; /* obu_forbidden_bit */
-        const int type = static_cast<int>(rb.u(4));
-        const bool extension = rb.u1() != 0;
-        const bool has_size = rb.u1() != 0;
-        rb.u1(); /* obu_reserved_1bit */
-        int header = 1;
-        if (extension) {
-            rb.u(3); /* temporal_id */
-            rb.u(2); /* spatial_id */
-            rb.u(3); /* reserved */
-            ++header;
-        }
-        int payload = size - i - header;
-        if (has_size) {
-            int pos = i + header;
-            uint64_t sz = 0;
-            if (!read_leb128(data, size, &pos, &sz)) return;
-            if (sz > static_cast<uint64_t>(size - pos)) return;
-            header = pos - i;
-            payload = static_cast<int>(sz);
-        }
-        if (payload < 0 || i + header + payload > size) return;
-        const uint8_t* p = data + i + header;
+    for_each_av1_obu(data, size, [this](int type, const uint8_t* p, int n) {
         if (type == 1) { /* OBU_SEQUENCE_HEADER */
-            if (parse_av1_sequence_header(p, payload, &info_)) has_info_ = true;
+            Av1SequenceInfo seq;
+            if (parse_av1_sequence_header_payload(p, n, &seq)) {
+                info_ = seq.color;
+                has_info_ = true;
+            }
         } else if (type == 5) { /* OBU_METADATA */
-            if (parse_av1_metadata(p, payload, &info_)) has_info_ = true;
+            if (parse_av1_metadata(p, n, &info_)) has_info_ = true;
         }
-        i += header + payload;
-        if (!has_size) return; /* one trailing OBU without size: done */
-    }
+    });
 }
 
 } // namespace parse

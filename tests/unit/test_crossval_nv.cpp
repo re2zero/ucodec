@@ -7,6 +7,8 @@
 #include "corpus_gen.h"
 #include "crossval_util.h"
 
+#include "parse/color_info.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdlib>
@@ -116,6 +118,75 @@ PtsDecode decode_with_pts(const char* codec, bool prefer_hw,
     return out;
 }
 
+/* TD-04 corpus: the software SVT-AV1 encoder (a build dependency), one
+ * public-API packet per temporal unit. Each packet is a low-overhead OBU
+ * unit (temporal delimiter + optional sequence header + frame OBU), so
+ * both direct engines see the same container AU shape and every picture
+ * keeps its own PTS. */
+std::vector<Packet> av1_packets(int depth) {
+    ucodec_enc_config c{};
+    c.codec = "av1";
+    c.width = 320;
+    c.height = 240;
+    c.fps = 30;
+    c.bitrate = 2000000;
+    c.low_latency = 1;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    c.bit_depth = depth;
+    ucodec_encoder* e = nullptr;
+    if (ucodec_encoder_create(&c, &e) != UCODEC_OK) return {};
+    PacketSink sink;
+    bool ok = true;
+    if (depth == 10) {
+        Yuv10Frame yuv;
+        yuv.alloc(c.width, c.height);
+        for (int i = 0; i < 8 && ok; ++i) {
+            yuv.fill(i);
+            ok = ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                           &sink) == UCODEC_OK;
+        }
+    } else {
+        YuvFrame yuv;
+        yuv.alloc(c.width, c.height);
+        for (int i = 0; i < 8 && ok; ++i) {
+            yuv.fill(i);
+            ok = ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                           &sink) == UCODEC_OK;
+        }
+    }
+    if (ok)
+        ok = ucodec_encoder_flush(e, PacketSink::cb, &sink) == UCODEC_OK;
+    ucodec_encoder_destroy(e);
+    return ok ? std::move(sink.packets) : std::vector<Packet>{};
+}
+
+/* Feed one packet per direct-engine decode call (the packet shape the
+ * AV1 encoder emits). */
+std::vector<FrameSink::Frame> decode_packets_with(
+    const char* engine_id, const char* codec,
+    const std::vector<Packet>& packets) {
+    const ucodec::EngineDesc* ed = ucodec::find_engine(engine_id);
+    if (!ed || !ed->create_decoder) return {};
+    ucodec::DecConfig cfg;
+    cfg.codec = codec;
+    std::string reason;
+    auto dec = ed->create_decoder(ed->id, cfg, ucodec::probe_cached(),
+                                  &reason, nullptr);
+    if (!dec) return {};
+    FrameSink sink;
+    ucodec::FrameCb cb{};
+    cb.ram = FrameSink::cb;
+    cb.user = &sink;
+    for (const auto& p : packets) {
+        if (dec->decode(p.bytes.data(), static_cast<int>(p.bytes.size()),
+                        p.pts, cb) != UCODEC_OK)
+            return {};
+    }
+    if (dec->flush(cb) != UCODEC_OK) return {};
+    return sink.frames;
+}
+
 /* P0-3a acceptance: a reordered stream (bframes=3) fed in decode order
  * with display PTS must come back in display order carrying each
  * picture's own PTS (0..N-1), pixel-identical to the software
@@ -189,6 +260,67 @@ TEST(CuvidCrossval, Vp9Profile2DecodePixelExact) {
     EXPECT_EQ(UCODEC_FMT_P010, direct.front().format)
         << "10-bit NVDEC must deliver the P010 public face";
     compare_frames(direct, ref, "vp9p2");
+}
+
+/* TD-04: AV1 through direct cuvid vs dav1d, pixel-exact. The corpus is
+ * SW-encoded (SVT-AV1) so the evidence does not depend on an AV1 NVENC
+ * encoder being present; the bitstream's sequence header is asserted
+ * before the decode legs run. Main10 is the TD-04 shape; the 8-bit leg
+ * pins the same path on its historic face. */
+TEST(CuvidCrossval, Av1TenBitDecodePixelExact) {
+    if (!nvdec_available("av1"))
+        UC_SKIP_NO_HW("nv", "no NVDEC av1 on this machine/build");
+    const auto packets = av1_packets(10);
+    if (packets.empty()) GTEST_SKIP() << "SVT-AV1 10-bit encode unavailable";
+
+    std::vector<uint8_t> stream;
+    for (const auto& p : packets)
+        stream.insert(stream.end(), p.bytes.begin(), p.bytes.end());
+    ucodec::parse::Av1SequenceInfo seq;
+    ASSERT_TRUE(ucodec::parse::parse_av1_sequence_header_obu(
+        stream.data(), static_cast<int>(stream.size()), &seq))
+        << "corpus has no AV1 sequence header";
+    EXPECT_EQ(0, seq.seq_profile) << "corpus must be AV1 Main profile";
+    EXPECT_EQ(10, seq.bit_depth) << "corpus must declare 10-bit";
+
+    const auto direct = decode_packets_with("cuvid", "av1", packets);
+    const auto ref = decode_packets_with("dav1d", "av1", packets);
+    if (direct.empty())
+        UC_SKIP_NO_HW("nv", "direct NVDEC has no AV1 Main10 session on "
+                             "this machine/driver");
+    ASSERT_FALSE(ref.empty()) << "software av1 reference missing";
+    ASSERT_FALSE(direct.front().format == UCODEC_FMT_NONE);
+    EXPECT_EQ(UCODEC_FMT_P010, direct.front().format)
+        << "10-bit NVDEC must deliver the P010 public face";
+    compare_frames(direct, ref, "av1-10");
+}
+
+TEST(CuvidCrossval, Av1EightBitDecodePixelExact) {
+    if (!nvdec_available("av1"))
+        UC_SKIP_NO_HW("nv", "no NVDEC av1 on this machine/build");
+    const auto packets = av1_packets(8);
+    if (packets.empty()) GTEST_SKIP() << "SVT-AV1 8-bit encode unavailable";
+
+    std::vector<uint8_t> stream;
+    for (const auto& p : packets)
+        stream.insert(stream.end(), p.bytes.begin(), p.bytes.end());
+    ucodec::parse::Av1SequenceInfo seq;
+    ASSERT_TRUE(ucodec::parse::parse_av1_sequence_header_obu(
+        stream.data(), static_cast<int>(stream.size()), &seq))
+        << "corpus has no AV1 sequence header";
+    EXPECT_EQ(0, seq.seq_profile) << "corpus must be AV1 Main profile";
+    EXPECT_EQ(8, seq.bit_depth) << "corpus must declare 8-bit";
+
+    const auto direct = decode_packets_with("cuvid", "av1", packets);
+    const auto ref = decode_packets_with("dav1d", "av1", packets);
+    if (direct.empty())
+        UC_SKIP_NO_HW("nv", "direct NVDEC has no AV1 8-bit session on "
+                             "this machine/driver");
+    ASSERT_FALSE(ref.empty()) << "software av1 reference missing";
+    ASSERT_FALSE(direct.front().format == UCODEC_FMT_NONE);
+    EXPECT_EQ(UCODEC_FMT_NV12, direct.front().format)
+        << "8-bit NVDEC must deliver the NV12 public face";
+    compare_frames(direct, ref, "av1-8");
 }
 
 /* Out-of-contract chroma must surface UCODEC_ERR_UNSUPPORTED through the

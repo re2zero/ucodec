@@ -50,7 +50,7 @@ chain (VA-API → NVENC → SW where offered) with every hop recorded in
 | H.264 | VAAPI 8-bit, NVENC 8-bit, x264 8-bit | VAAPI 8-bit progressive, NVDEC 8/10-bit, OpenH264 8-bit |
 | HEVC | VAAPI Main/Main10 8/10-bit, NVENC 8/10-bit, x265 8/10-bit | VAAPI Main/Main10 8/10-bit, NVDEC 8/10-bit, libde265 8/10-bit |
 | VP9 | libvpx Profile0/2 8/10-bit (no NVENC VP9 encode) | VAAPI P0 8-bit / P2 10-bit, NVDEC 8/10-bit, libvpx 8/10-bit |
-| AV1 | NVENC 8-bit (10-bit implemented, unverified - TD-32), SVT-AV1 8/10-bit | NVDEC 8-bit, dav1d 8/10-bit |
+| AV1 | NVENC 8/10-bit, SVT-AV1 8/10-bit | NVDEC 8/10-bit, dav1d 8/10-bit |
 
 Not supported: H.264 10-bit, 12-bit, 4:2:2/4:4:4,
 interlaced, VP9 P1/P3, AV1 P1/P2, VA-API VP9/AV1 encode, VA-API AV1 decode.

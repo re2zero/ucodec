@@ -215,16 +215,26 @@ struct SelfMonitor {
     std::vector<int> fds;
     std::vector<int64_t> rss;
 
+    /* One /proc/self sample. The periodic thread uses it for the
+     * continuous phase; churn calls it at a fixed lifecycle point after
+     * each round's teardown (see run_churn) so the fd count does not
+     * alias the round phase - on a fast host a round can finish in
+     * ~0.36 s while the timer samples every 2 s, and the driver opens
+     * per-session fds in between. */
+    void sample() {
+        const int f = count_fds();
+        const int64_t r = read_rss_kb();
+        if (f >= 0 && r >= 0) {
+            fds.push_back(f);
+            rss.push_back(r);
+        }
+    }
+
     void start() {
         on = true;
         th = std::thread([this] {
             while (on) {
-                const int f = count_fds();
-                const int64_t r = read_rss_kb();
-                if (f >= 0 && r >= 0) {
-                    fds.push_back(f);
-                    rss.push_back(r);
-                }
+                sample();
                 std::this_thread::sleep_for(
                     std::chrono::seconds(kSamplePeriodSecs));
             }
@@ -878,8 +888,11 @@ int run_loop(const Args& a) {
 /* ------------------------------------------------------------------ */
 
 int run_churn(const Args& a) {
+    /* Deterministic sampling: one sample after every round's teardown
+     * (see the loop tail), not the 2 s timer - the latter aliases the
+     * round phase on fast hosts (RTX 5090: ~0.36 s/round, fd count
+     * swinging 17..64 within a round). */
     SelfMonitor mon;
-    mon.start();
 
     OutputMode out = resolve_output(a);
     EglOffscreen egl;
@@ -989,6 +1002,7 @@ int run_churn(const Args& a) {
         ucodec_encoder_destroy(enc);
         ucodec_decoder_destroy(dec);
         ++rounds;
+        mon.sample(); /* same lifecycle point every round */
     } while (rounds == 1 || std::chrono::steady_clock::now() < deadline);
 
     mon.stop();

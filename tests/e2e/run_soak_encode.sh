@@ -10,7 +10,7 @@
 #     driver handles, registry slots) show up here, not in phase 1
 #
 # Both phases are monitored externally: fd count + VmRSS sampled from
-# /proc/<pid> every 2s. Gates (per phase):
+# /proc/<pid> (2 s cadence; churn uses 0.2 s, see MON_SLEEP). Gates (per phase):
 #   fd:  max(last quarter) <= max(middle half) + 4
 #   RSS: max(last quarter) <= max(middle half) + 48 MiB
 #   phase exit code 0; continuous output decodable, exact frame count
@@ -39,6 +39,11 @@ SKIP_CHURN="${UCODEC_SOAK_SKIP_CHURN:-0}"
 FPS=30
 FD_TOL=4            # fds: per-session resources must return to baseline
 RSS_TOL_KB=49152    # 48 MiB: absorbs allocator jitter, catches monotonic growth
+# External /proc sampling cadence. Churn densifies it: an NVENC round on a
+# fast host (RTX 5090) can finish in ~0.23 s and per-session fds/RSS swing
+# (19..43 fds) within a round; 2 s aliases the phase and the max-window
+# gate compares different phases instead of the round-invariant level.
+MON_SLEEP=2
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -59,7 +64,7 @@ monitor() {
         rss=$(awk '/^VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null) || break
         [[ -n "$fds" && -n "$rss" ]] || break
         echo "$fds ${rss:-0}" >> "$log"
-        sleep 2
+        sleep "${MON_SLEEP:-2}"
     done
 }
 
@@ -116,6 +121,7 @@ echo "soak: phase 2/2 session churn ${SECS}s (leak hunting)"
 if [[ "$SKIP_CHURN" == "1" ]]; then
     echo "soak: churn phase skipped (UCODEC_SOAK_SKIP_CHURN=1)"
 else
+    MON_SLEEP=0.2
     run_phase "$WORK/churn.log" "$BIN" --churn-secs "$SECS" -w "$WIDTH" -h "$HEIGHT" \
         -f "$FPS" -c "$CODEC" --no-low-latency
     analyze "$WORK/churn.log" churn

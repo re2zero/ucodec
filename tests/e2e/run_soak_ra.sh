@@ -32,6 +32,11 @@ SECS="${UCODEC_RA_SECS:-60}"
 FPS=30
 FD_TOL=4
 RSS_TOL_KB=49152    # 48 MiB
+# External /proc sampling cadence. Churn densifies it: a round on a fast
+# host (RTX 5090) can finish in ~0.36 s and the driver's per-session fds
+# swing 17..64 inside a round; 2 s aliases the phase and the max-window
+# gate sees noise instead of the round-invariant level.
+MON_SLEEP=2
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -53,7 +58,7 @@ monitor() {
         rss=$(awk '/^VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null) || break
         [[ -n "$fds" && -n "$rss" ]] || break
         echo "$fds ${rss:-0}" >> "$log"
-        sleep 2
+        sleep "${MON_SLEEP:-2}"
     done
 }
 
@@ -112,6 +117,7 @@ internal_ok "$WORK/cont.json" continuous
 analyze "$WORK/cont.log" continuous
 
 echo "E2E-7 phase 2/2: RA round churn ${SECS}s (leak hunting, both ends)"
+MON_SLEEP=0.2
 run_phase "$WORK/churn.log" "$WORK/churn.json" "$BIN" --churn-secs "$SECS" \
     --dmabuf --egl -w 1920 -h 1080 -f "$FPS"
 internal_ok "$WORK/churn.json" churn

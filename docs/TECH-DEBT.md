@@ -16,10 +16,8 @@
 | TD-01 | VAAPI VP9 编码 | `vp9` 编码链 `{"nvenc","vpx-vp9"}`；VAAPI enc 位 0 | Intel Gen9+ iHD 或 AMD VCN，出现 `VAProfileVP9Profile0` / `VAEntrypointEncSlice` | 640x360 / 1080p / 256x256 回环帧数+pts；libvpx 解码回环 PSNR；关键帧/RC；dmabuf 输入；e2e_encode/record；Werror/ASan |
 | TD-02 | VAAPI AV1 编码 | `av1` 编码链 `{"nvenc","svt-av1"}`；VAAPI enc 位 0 | Intel DG2/Arc 或 AMD RDNA3+（VCN4），出现 `VAProfileAV1Profile0` / `VAEntrypointEncSlice` | 同 TD-01，解码回环用 dav1d；8-bit 先行，10-bit 单独立项 |
 | TD-03 | VAAPI AV1 解码 | `av1` 解码链 `{"cuvid","dav1d"}`；VAAPI dec 位 0 | Intel DG2/Arc 或 AMD RDNA2+（VCN3），出现 `VAProfileAV1Profile0` / `VAEntrypointVLD` | AV1 conformance 向量对 dav1d 逐像素（8/10-bit）；P010 dmabuf/EGL；e2e_decode；Werror/ASan |
-| TD-04 | AV1 10-bit NVDEC 实证 | 直调 cuvid 已按 P016→`UCODEC_FMT_P010` 实现，fleet 无 AV1 NVDEC 硬件，未实证 | RTX 30/40 或同代 NVDEC（`nvidia-smi` 支持 AV1 decode） | `uc-test-crossval-nv` 增 AV1 Main10 语料；cuvid vs dav1d 逐像素 |
 | TD-05 | 12-bit / 4:2:2 / 4:4:4 公开面 | 公共格式枚举与直调引擎契约只覆盖 4:2:0 8/10-bit；越界形状诚实 `UNSUPPORTED` | 具备 12-bit 或 4:2:2/4:4:4 编解码单元的硬件 + 可分发测试内容 | 先定公共格式面，再逐引擎扩契约与测试 |
 | TD-06 | I010-only VAAPI 驱动交付 | 直调 VA 解码按 P010 surface 交付；仅暴露 I010 的驱动形态未在 fleet 出现 | 仅支持 I010 的 VAAPI 驱动/硬件 | 按驱动实际 surface fourcc 增加交付分支与 EGL 导入腿；先取证再改 |
-| TD-32 | NVENC AV1 10-bit 编码实证 | 直调 nvenc 已按 AV1 Main profile + `inputPixelBitDepthMinus8=2` / `pixelBitDepthMinus8=2` 实现、由驱动 `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` 门控；fleet（P600）无 AV1 编码器，未实证 | RTX 40 / Ada 或同代 NVENC（`nvidia-smi` 报告 AV1 encode） | `uc-test-nvenc` 增 AV1 10-bit 回环（创建位深 + 码流位深断言 + dav1d 解码 PSNR）；Werror/ASan |
 
 ## 2. 非硬件门槛缺口（当前已知）
 

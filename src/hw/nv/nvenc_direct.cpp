@@ -210,6 +210,26 @@ public:
     void close_encoder() {
         if (!api_ || !encoder_) return;
         nv::CtxGuard guard(*api_, ctx_);
+        /* NVENC contract (nvEncodeAPI.h, NvEncDestroyEncoder): flush
+         * the encoder before freeing any resources. The runtime fallback
+         * tears a live session down mid-stream, so pictures may still be
+         * in flight; without EOS the driver is asked to free bitstreams
+         * that it is still writing (measured: SEGV inside libnvcuvid at
+         * nvEncDestroyEncoder on RTX 5090 under ASan). Outputs are
+         * dropped - the stream resumes at a key picture on the fresh
+         * session. A failed session may never complete; the teardown is
+         * best effort and proceeds either way. */
+        if (!pending_.empty()) {
+            NV_ENC_PIC_PARAMS eos{};
+            eos.version = NV_ENC_PIC_PARAMS_VER;
+            eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+            funcs_.nvEncEncodePicture(encoder_, &eos);
+            while (!pending_.empty()) {
+                ready_.push_back(pending_.front());
+                pending_.pop_front();
+            }
+            drain(nullptr, nullptr);
+        }
         for (const Slot& s : ring_) {
             if (s.bitstream)
                 funcs_.nvEncDestroyBitstreamBuffer(encoder_, s.bitstream);
