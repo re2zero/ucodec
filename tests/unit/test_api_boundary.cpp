@@ -4,12 +4,14 @@
  * Everything must return UCODEC_ERR_INVALID_ARG - never segfault. */
 #include "test_util.h"
 
+#include "decode/decoder_impl.h"
 #include "encode/encoder_impl.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <thread>
 
 using namespace ucodec_test;
@@ -161,6 +163,59 @@ TEST(ApiBoundary, EncoderImplDefaultKeyframeRequestIsUnsupported) {
 TEST(ApiBoundary, EncoderImplDefaultSetBitrateIsUnsupported) {
     StubEncoderImpl impl;
     EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, impl.set_bitrate(800000));
+}
+
+/* P1-7: the same inherited contract for the per-session thread knobs. A
+ * future engine slot that implements neither answers UNSUPPORTED, never
+ * a silent no-op. */
+TEST(ApiBoundary, EncoderImplDefaultSwTuningIsUnsupported) {
+    StubEncoderImpl impl;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              impl.set_sw_tuning(ucodec::SwTuning{}));
+}
+
+namespace {
+class StubDecoderImpl final : public ucodec::IDecoderImpl {
+public:
+    ucodec_status decode(const uint8_t*, int, int64_t,
+                         const ucodec::FrameCb&) override {
+        return UCODEC_OK;
+    }
+    ucodec_status flush(const ucodec::FrameCb&) override {
+        return UCODEC_OK;
+    }
+    ucodec_path path() const override { return UCODEC_PATH_SW; }
+    const char* engine_id() const override { return "stub"; }
+    const std::string& last_error() const override { return err_; }
+
+private:
+    std::string err_;
+};
+} // namespace
+
+TEST(ApiBoundary, DecoderImplDefaultThreadKnobIsUnsupported) {
+    StubDecoderImpl impl;
+    EXPECT_FALSE(impl.supports_threads());
+}
+
+TEST(ApiBoundary, DecoderSetThreadsHandleAndRangeChecks) {
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(nullptr, 2));
+
+    ucodec_dec_config c = good_dec();
+    ucodec_decoder* d = nullptr;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
+    ASSERT_NE(nullptr, d);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(d, -1));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(d, 257));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_decoder_set_threads(d, INT32_MAX));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(d, -256));
+    /* good_dec() is an h264 session (OpenH264): the range is checked
+     * first, then the engine answers for its missing knob - also for the
+     * "keep the default" value. */
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, ucodec_decoder_set_threads(d, 0));
+    ucodec_decoder_destroy(d);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(d, 2));
 }
 
 TEST(ApiBoundary, EncoderSetBitrateHandleAndRangeChecks) {

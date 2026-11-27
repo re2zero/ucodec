@@ -40,6 +40,7 @@
 #include "../common/codec_table.h"
 #include "../common/uc_log.h"
 #include "../parse/vp9_frame.h"
+#include "sw_profile.h"
 
 #include <vpx/vpx_encoder.h>
 #include <vpx/vpx_decoder.h>
@@ -64,6 +65,20 @@ int vpx_threads() {
     if (n > 0) return n;
     long cpus = ::sysconf(_SC_NPROCESSORS_ONLN);
     return cpus > 0 ? static_cast<int>(cpus) : 1;
+}
+
+/* libvpx's error detail is optional: vpx_codec_error_detail() answers
+ * NULL when the failure carries no extra text, and concatenating that
+ * into a std::string is strlen(NULL) - a decode failure without detail
+ * crashed the whole process (caught by AddressSanitizer, P1-7). Fall
+ * back to the error code name so a library failure is always a status,
+ * never a crash. */
+std::string vpx_status_text(vpx_codec_ctx_t& ctx) {
+    const char* detail = vpx_codec_error_detail(&ctx);
+    if (detail && *detail) return detail;
+    /* vpx_codec_error() is the context's error descriptor string. */
+    const char* text = vpx_codec_error(&ctx);
+    return text && *text ? text : "libvpx error";
 }
 
 /* ---------------- encoder ---------------- */
@@ -133,7 +148,7 @@ public:
                                    : 0) != VPX_CODEC_OK) {
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         std::string("vpx_codec_enc_init: ") +
-                            vpx_codec_error_detail(&encoder_));
+                            vpx_status_text(encoder_));
         }
         vpx_codec_control(&encoder_, VP8E_SET_CPUUSED, cpu_used_);
         /* P1-6: VP9's colour_config carries the 3-bit color_space enum
@@ -148,7 +163,7 @@ public:
                 vpx_codec_destroy(&encoder_);
                 return fail(reason, UCODEC_ERR_UNSUPPORTED, why);
             }
-            if (!apply_color_controls(cs, cfg_.color.range)) {
+            if (!apply_color_controls(&encoder_, cs, cfg_.color.range)) {
                 vpx_codec_destroy(&encoder_);
                 return fail(reason, UCODEC_ERR_SW_FAILED, err_);
             }
@@ -178,11 +193,77 @@ public:
                                    : 0) != VPX_CODEC_OK) {
             return fail(nullptr, UCODEC_ERR_SW_FAILED,
                         std::string("vpx_codec_enc_init(color reopen): ") +
-                            vpx_codec_error_detail(&encoder_));
+                            vpx_status_text(encoder_));
         }
         vpx_codec_control(&encoder_, VP8E_SET_CPUUSED, cpu_used_);
-        if (!apply_color_controls(cs, info.range))
+        if (!apply_color_controls(&encoder_, cs, info.range))
             return fail(nullptr, UCODEC_ERR_SW_FAILED, err_);
+        return UCODEC_OK;
+    }
+
+    /* P1-7: the VP9 encoder's real knobs. threads is libvpx's g_threads
+     * (row/tile parallelism; bit-exact for every count: 1/4/16 threads
+     * produce identical output on 1080p/4K content, measured
+     * 2026-11-27), preset is the decimal VP8E_SET_CPUUSED speed
+     * "0".."8" (VP9 has no named presets), and lookahead is
+     * g_lag_in_frames. VP9 has no consecutive-B-frame knob: a positive
+     * bframes count is refused whole (0 is vacuously true - VP9 never
+     * reorders). The
+     * thread count and the lag are fixed at vpx_codec_enc_init, so the
+     * session is reopened; no picture was coded (public contract) and
+     * the queued keyframe requests live in this object. */
+    ucodec_status set_sw_tuning(const SwTuning& tuning) override {
+        /* VP9 never reorders (no consecutive B pictures on any profile),
+         * so "0 B-frames" is vacuously true; a positive count is a knob
+         * libvpx does not have. */
+        if (tuning.bframes > 0) {
+            err_ = "vp9 has no bframes knob (no consecutive B frames)";
+            ULOG_INFO("vpx-direct: %s", err_.c_str());
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        int cpu = -1;
+        if (!tuning.preset.empty() &&
+            (!sw::parse_decimal(tuning.preset, &cpu) ||
+             cpu > sw::kVpxMaxCpuUsed)) {
+            err_ = "vp9 preset is cpu-used 0.." +
+                   std::to_string(sw::kVpxMaxCpuUsed);
+            ULOG_WARN("vpx-direct: %s", err_.c_str());
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        /* Refused values leave the session untouched: the replacement is
+         * built completely (same flags as init) before the old encoder
+         * is dropped. The colour_config lives in the libvpx session, so
+         * it is applied to the replacement as well. */
+        vpx_codec_enc_cfg_t next = enccfg_;
+        if (tuning.threads > 0) next.g_threads = tuning.threads;
+        if (tuning.lookahead >= 0) next.g_lag_in_frames = tuning.lookahead;
+        const int next_cpu = cpu >= 0 ? cpu : cpu_used_;
+        vpx_codec_ctx_t reopened{};
+        const vpx_codec_err_t err =
+            vpx_codec_enc_init(&reopened, vpx_codec_vp9_cx(), &next,
+                               cfg_.bit_depth == 10
+                                   ? VPX_CODEC_USE_HIGHBITDEPTH
+                                   : 0);
+        if (err != VPX_CODEC_OK) {
+            const char* detail = vpx_codec_error_detail(&reopened);
+            err_ = std::string("vpx tuning rejected by vpx_codec_enc_init: ") +
+                   (detail && *detail ? detail
+                                      : vpx_codec_err_to_string(err));
+            vpx_codec_destroy(&reopened);
+            ULOG_WARN("vpx-direct: %s", err_.c_str());
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        vpx_codec_control(&reopened, VP8E_SET_CPUUSED, next_cpu);
+        if (cfg_.has_color &&
+            !apply_color_controls(&reopened, color_space_, cfg_.color.range)) {
+            vpx_codec_destroy(&reopened);
+            return fail(nullptr, UCODEC_ERR_SW_FAILED, err_);
+        }
+        vpx_codec_destroy(&encoder_);
+        encoder_ = reopened;
+        enccfg_ = next;
+        cpu_used_ = next_cpu;
+        cfg_.sw_tuning = tuning;
         return UCODEC_OK;
     }
 
@@ -255,8 +336,7 @@ public:
         const long flags = force_key ? VPX_EFLAG_FORCE_KF : 0;
         if (vpx_codec_encode(&encoder_, &img, static_cast<int64_t>(frame->pts),
                              1, flags, deadline_) != VPX_CODEC_OK) {
-            err_ = std::string("vpx_codec_encode: ") +
-                   vpx_codec_error_detail(&encoder_);
+            err_ = std::string("vpx_codec_encode: ") + vpx_status_text(encoder_);
             ULOG_DEBUG("vpx-direct: %s", err_.c_str());
             return UCODEC_ERR_SW_FAILED;
         }
@@ -331,13 +411,14 @@ private:
         return -1;
     }
 
-    bool apply_color_controls(int color_space, int range) {
-        if (vpx_codec_control(&encoder_, VP9E_SET_COLOR_SPACE, color_space) !=
+    bool apply_color_controls(vpx_codec_ctx_t* ctx, int color_space,
+                              int range) {
+        if (vpx_codec_control(ctx, VP9E_SET_COLOR_SPACE, color_space) !=
             VPX_CODEC_OK) {
             err_ = "VP9E_SET_COLOR_SPACE failed";
             return false;
         }
-        if (vpx_codec_control(&encoder_, VP9E_SET_COLOR_RANGE, range) !=
+        if (vpx_codec_control(ctx, VP9E_SET_COLOR_RANGE, range) !=
             VPX_CODEC_OK) {
             err_ = "VP9E_SET_COLOR_RANGE failed";
             return false;
@@ -443,7 +524,7 @@ public:
             return UCODEC_ERR_UNSUPPORTED;
         }
         vpx_codec_dec_cfg_t deccfg{};
-        deccfg.threads = static_cast<unsigned int>(vpx_threads());
+        deccfg.threads = static_cast<unsigned int>(dec_threads());
         if (vpx_codec_dec_init(&decoder_, vpx_codec_vp9_dx(), &deccfg, 0) !=
             VPX_CODEC_OK) {
             err_ = "vpx_codec_dec_init failed";
@@ -454,6 +535,13 @@ public:
     }
 
     ~VpxVp9Decoder() override { vpx_codec_destroy(&decoder_); }
+
+    /* P1-7: libvpx's decoder threads only parallelise tiles inside one
+     * picture, so every count yields the same frames at the same call
+     * (1/2/4/8/16 threads hash identically and deliver the first frame
+     * in the call that fed it, measured 2026-11-27 on 2/4/8-tile
+     * 720p/1080p/4K streams). */
+    bool supports_threads() const override { return true; }
 
     ucodec_status decode(const uint8_t* data, int size, int64_t pts,
                          const FrameCb& cb) override {
@@ -506,12 +594,19 @@ public:
     const std::string& last_error() const override { return err_; }
 
 private:
+    /* P1-7: the session budget (ucodec_decoder_set_threads) replaces
+     * the wrapper's thread resolution; 0 keeps it. libvpx clamps the
+     * count itself to what the stream's tiles can use. */
+    int dec_threads() const {
+        return cfg_.threads > 0 ? cfg_.threads : vpx_threads();
+    }
+
     ucodec_status feed_and_drain(const uint8_t* data, unsigned int size,
                                  const FrameCb& cb) {
         if (vpx_codec_decode(&decoder_, data, size, nullptr, 0) !=
             VPX_CODEC_OK) {
             err_ = std::string("vpx_codec_decode: ") +
-                   vpx_codec_error_detail(&decoder_);
+                   vpx_status_text(decoder_);
             ULOG_DEBUG("vpx-direct: %s", err_.c_str());
             return UCODEC_ERR_SW_FAILED;
         }

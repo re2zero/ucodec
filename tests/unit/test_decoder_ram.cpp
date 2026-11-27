@@ -14,10 +14,12 @@
 using namespace ucodec_test;
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1717,5 +1719,348 @@ TEST(DecoderRam, HevcTenBit420HvccCreateAccepted) {
     ucodec_decoder* d = nullptr;
     ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d));
     ASSERT_NE(nullptr, d);
+    ucodec_decoder_destroy(d);
+}
+
+/* ---------------- P1-7: per-session decoder threads ---------------- */
+
+namespace {
+
+/* Feed every low-latency packet (one picture each) and drain. */
+void feed_ll_packets(ucodec_decoder* d,
+                     const std::vector<ucodec_test::Packet>& packets,
+                     ucodec_test::FrameSink* fs) {
+    ucodec_decoder_set_ram_cb(d, ucodec_test::FrameSink::cb, fs);
+    for (size_t i = 0; i < packets.size(); ++i) {
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, packets[i].bytes.data(),
+                                                   static_cast<int>(
+                                                       packets[i].bytes.size()),
+                                                   static_cast<int64_t>(i)))
+            << "packet " << i;
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+}
+
+/* Visible samples only. FrameSink copies whole strides, and the stride
+ * padding past the picture width is not picture data: dav1d's picture
+ * buffers are aligned to 128 and the bytes past the width depend on the
+ * thread layout that produced them. */
+void expect_same_visible_samples(
+    const ucodec_test::FrameSink::Frame& a,
+    const ucodec_test::FrameSink::Frame& b, const char* what) {
+    EXPECT_EQ(b.pts, a.pts) << what << ": pts";
+    EXPECT_EQ(b.format, a.format) << what << ": format";
+    EXPECT_EQ(b.width, a.width) << what << ": width";
+    EXPECT_EQ(b.height, a.height) << what << ": height";
+    if (b.width != a.width || b.height != a.height || b.format != a.format)
+        return;
+    const int planes = ucodec_format_plane_count(a.format);
+    const int sample = (a.format == UCODEC_FMT_YUV420P10 ||
+                        a.format == UCODEC_FMT_P010) ? 2 : 1;
+    for (int p = 0; p < planes && p < 4; ++p) {
+        ASSERT_EQ(b.linesize[p], a.linesize[p]) << what << ": plane " << p;
+        const int w = (p == 0 ? a.width : a.width / 2) * sample;
+        const int h = p == 0 ? a.height : a.height / 2;
+        ASSERT_GE(a.linesize[p], w) << what << ": plane " << p;
+        for (int y = 0; y < h; ++y) {
+            EXPECT_EQ(0, std::memcmp(a.planes[p].data() +
+                                         static_cast<size_t>(y) * a.linesize[p],
+                                     b.planes[p].data() +
+                                         static_cast<size_t>(y) * b.linesize[p],
+                                     static_cast<size_t>(w)))
+                << what << ": plane " << p << " row " << y
+                << " must hold identical samples";
+        }
+    }
+}
+
+void expect_same_visible_frames(const ucodec_test::FrameSink& got,
+                                const ucodec_test::FrameSink& ref,
+                                const char* what) {
+    ASSERT_EQ(ref.frames.size(), got.frames.size()) << what;
+    for (size_t i = 0; i < ref.frames.size(); ++i)
+        expect_same_visible_samples(got.frames[i], ref.frames[i], what);
+}
+
+/* An HEVC stream with a B-pyramid (non-reference B pictures: where the
+ * libde265 uninitialized read lives) and WPP entry points, as copied
+ * access units in decode order. */
+bool hevc_bpyramid_aus(std::vector<std::vector<uint8_t>>* aus) {
+    char tmp[] = "/tmp/uc-p17-hevc-XXXXXX";
+    if (!::mkdtemp(tmp)) return false;
+    ucodec_corpus::register_temp_dir(tmp);
+    const std::string path = std::string(tmp) + "/bpyramid.265";
+    if (!ucodec_corpus::encode_x265(path, 128, 96, 40,
+                                    "keyint=20:min-keyint=20:scenecut=0:"
+                                    "bframes=3:b-pyramid=1:wpp=1",
+                                    8)) {
+        return false;
+    }
+    std::vector<uint8_t> stream;
+    if (!read_file(path, &stream)) return false;
+    *aus = split_access_units(stream);
+    return !aus->empty();
+}
+
+void decode_aus_with_budget(
+    const std::vector<std::vector<uint8_t>>& aus, int threads,
+    ucodec_test::FrameSink* fs) {
+    ucodec_decoder* d = make_dec("hevc");
+    ASSERT_NE(nullptr, d);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, threads));
+    ucodec_decoder_set_ram_cb(d, ucodec_test::FrameSink::cb, fs);
+    for (size_t i = 0; i < aus.size(); ++i)
+        ASSERT_EQ(UCODEC_OK, decode_au(d, aus[i], static_cast<int64_t>(i)))
+            << "AU " << i;
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    ucodec_decoder_destroy(d);
+}
+
+} // namespace
+
+/* The budget is validated, engine-open-scoped and idempotent: range and
+ * handle errors are INVALID_ARG, a session that already consumed a
+ * packet (or a flush) can no longer change it, and the rebuilt session
+ * decodes like a fresh one. */
+TEST(DecoderRam, ThreadBudgetContract) {
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(nullptr, 2));
+
+    ucodec_decoder* d = make_dec("hevc");
+    ASSERT_NE(nullptr, d);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(d, -1));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(d, 257));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_decoder_set_threads(d, INT32_MAX));
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, 0)); /* the default */
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, 4));
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, 4)); /* idempotent */
+
+    const auto pkts = encode_packets("hevc", 8);
+    ASSERT_EQ(8u, pkts.size());
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, ucodec_test::FrameSink::cb, &fs);
+    for (size_t i = 0; i < pkts.size(); ++i) {
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, pkts[i].bytes.data(),
+                                                   static_cast<int>(
+                                                       pkts[i].bytes.size()),
+                                                   static_cast<int64_t>(i)));
+        /* the budget is an open property: refused once feeding started */
+        EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+                  ucodec_decoder_set_threads(d, static_cast<int>(i) + 2));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    EXPECT_EQ(pkts.size(), fs.frames.size());
+    ucodec_decoder_destroy(d);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(d, 2));
+
+    /* A flush alone starts the session too. */
+    ucodec_decoder* f = make_dec("hevc");
+    ASSERT_NE(nullptr, f);
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(f));
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_set_threads(f, 2));
+    ucodec_decoder_destroy(f);
+}
+
+/* Engines without a decoder thread knob keep the honest answer and a
+ * fully usable session: OpenH264 here (its 2.3.1 threaded decode is
+ * not reproducible, see src/sw/openh264_decoder.cpp), hardware engines
+ * on machines that have them. */
+TEST(DecoderRam, ThreadBudgetRefusedOnEnginesWithoutKnob) {
+    const auto pkts = encode_packets("h264", 6);
+    ASSERT_EQ(6u, pkts.size());
+
+    ucodec_decoder* sw = make_dec("h264");
+    ASSERT_NE(nullptr, sw);
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, ucodec_decoder_set_threads(sw, 4));
+    ucodec_test::FrameSink sw_fs;
+    feed_ll_packets(sw, pkts, &sw_fs);
+    EXPECT_EQ(pkts.size(), sw_fs.frames.size());
+    ucodec_decoder_destroy(sw);
+
+    /* prefer_hw=1 follows the machine: a hardware session has no
+     * library-side threads (UNSUPPORTED); without hardware the chain
+     * lands on libde265, where the budget applies. */
+    ucodec_decoder* hw = make_dec_hw("hevc");
+    ASSERT_NE(nullptr, hw);
+    const bool on_hardware = ucodec_decoder_get_path(hw) != UCODEC_PATH_SW;
+    const ucodec_status st = ucodec_decoder_set_threads(hw, 4);
+    if (on_hardware) {
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, st);
+    } else {
+        EXPECT_EQ(UCODEC_OK, st);
+    }
+    ucodec_decoder_destroy(hw);
+}
+
+/* libde265 opens its worker pool when the engine starts, so the budget
+ * is observable as threads: 1 = no workers, n = n workers, capped at
+ * libde265's own maximum of 32. A session without a budget runs
+ * min(cpu, 4) workers (the throughput knee). The session budget
+ * replaces the UCODEC_DEC_THREADS process override; 0 falls back to it. */
+TEST(DecoderRam, HevcThreadBudgetStartsTheRequestedWorkers) {
+    ScopedEnvUnset env("UCODEC_DEC_THREADS");
+    const int base = task_count();
+    ASSERT_GE(base, 1);
+
+    ucodec_decoder* d = make_dec("hevc");
+    ASSERT_NE(nullptr, d);
+    const int engine_default = task_count() - base;
+    unsigned cores = std::thread::hardware_concurrency();
+    if (cores == 0) cores = 1;
+    EXPECT_EQ(static_cast<int>(std::min<unsigned>(cores, 4u)),
+              engine_default)
+        << "the default budget is min(cpu, 4) workers";
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, 1));
+    EXPECT_TRUE(wait_for_task_count(base)) << "budget 1 runs without workers";
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, 2));
+    EXPECT_TRUE(wait_for_task_count(base + 2))
+        << "budget n starts n workers";
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, 40));
+    EXPECT_TRUE(wait_for_task_count(base + 32))
+        << "libde265 caps the pool at 32";
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, 0));
+    EXPECT_TRUE(wait_for_task_count(base + engine_default))
+        << "budget 0 restores the engine default";
+    ucodec_decoder_destroy(d);
+    EXPECT_TRUE(wait_for_task_count(base)) << "destroy joins the worker pool";
+
+    /* The process override still applies when the session says nothing,
+     * and the session budget wins over it. */
+    ::setenv("UCODEC_DEC_THREADS", "3", 1);
+    ucodec_decoder* e = make_dec("hevc");
+    ASSERT_NE(nullptr, e);
+    EXPECT_TRUE(wait_for_task_count(base + 3)) << "UCODEC_DEC_THREADS override";
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(e, 2));
+    EXPECT_TRUE(wait_for_task_count(base + 2)) << "the session budget wins";
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_set_threads(e, 0));
+    EXPECT_TRUE(wait_for_task_count(base + 3)) << "0 falls back to the override";
+    ucodec_decoder_destroy(e);
+}
+
+/* Every budget decodes the same pictures: worker threads parallelise
+ * libde265, they never change its output. Both sessions run with the
+ * deterministic heap (HeapFillScope) because libde265 1.0.16 reads
+ * uninitialized memory in B pictures and a worker pool makes those
+ * recycled bytes vary run to run - that upstream read is not what this
+ * test is about. */
+TEST(DecoderRam, HevcThreadBudgetDoesNotChangePictures) {
+    std::vector<std::vector<uint8_t>> aus;
+    ASSERT_TRUE(hevc_bpyramid_aus(&aus)) << "x265 8-bit encoder unavailable";
+    ucodec_test::HeapFillScope fill(255);
+    ucodec_test::FrameSink one, four, dflt;
+    decode_aus_with_budget(aus, 1, &one);
+    decode_aus_with_budget(aus, 4, &four);
+    decode_aus_with_budget(aus, 0, &dflt);
+    ASSERT_EQ(aus.size(), one.frames.size());
+    expect_same_frames(four, one, "4 workers");
+    expect_same_frames(dflt, one, "default budget");
+}
+
+/* dav1d frame threads buffer pictures while they work; budget 1 decodes
+ * inside the call that fed the packet - the latency-free shape for a
+ * low-delay stream - and dav1d starts exactly n threads for n >= 1. */
+TEST(DecoderRam, Av1ThreadBudgetSingleThreadDeliversInCall) {
+    const auto pkts = encode_packets("av1", 12);
+    if (pkts.empty()) GTEST_SKIP() << "av1 SW encoder not in build";
+    const int base = task_count();
+    ucodec_test::FrameSink ref;
+    for (int budget : {1, 2, 4, 0}) {
+        SCOPED_TRACE("budget " + std::to_string(budget));
+        ucodec_decoder* d = make_dec("av1");
+        ASSERT_NE(nullptr, d);
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, budget));
+        if (base > 0 && budget > 0) {
+            /* dav1d opens its threads with the context: n_threads = 1
+             * is the calling thread alone, n >= 2 starts n threads. */
+            EXPECT_TRUE(wait_for_task_count(
+                base + (budget == 1 ? 0 : budget)))
+                << "budget " << budget;
+        }
+        ucodec_test::FrameSink fs;
+        ucodec_decoder_set_ram_cb(d, ucodec_test::FrameSink::cb, &fs);
+        for (size_t i = 0; i < pkts.size(); ++i) {
+            ASSERT_EQ(UCODEC_OK,
+                      ucodec_decoder_decode(d, pkts[i].bytes.data(),
+                                            static_cast<int>(
+                                                pkts[i].bytes.size()),
+                                            static_cast<int64_t>(i)))
+                << "budget " << budget << " packet " << i;
+            if (budget == 1) {
+                EXPECT_EQ(i + 1, fs.frames.size())
+                    << "budget 1 decodes inside the feeding call";
+            }
+        }
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+        EXPECT_EQ(pkts.size(), fs.frames.size()) << "budget " << budget;
+        if (ref.frames.empty()) {
+            ref = std::move(fs);
+        } else {
+            expect_same_visible_frames(fs, ref, "dav1d thread budget");
+        }
+        ucodec_decoder_destroy(d);
+    }
+    if (base > 0) {
+        EXPECT_TRUE(wait_for_task_count(base));
+    }
+}
+
+/* libvpx only parallelises tiles inside one picture, so every budget
+ * yields the same frames in the same call. Its workers start with the
+ * first picture and follow the stream's tiles (a 320x240 picture is one
+ * tile: one worker whatever the budget), so the observable contract is
+ * the bound itself: the calling thread included, libvpx never runs on
+ * more threads than the budget asks for, and destroy releases them. */
+TEST(DecoderRam, Vp9ThreadBudgetKeepsPicturesAndStaysBounded) {
+    const auto pkts = encode_packets("vp9", 10);
+    if (pkts.empty()) GTEST_SKIP() << "vp9 SW encoder not in build";
+    const int base = task_count();
+    ucodec_test::FrameSink ref;
+    for (int budget : {1, 2, 4}) {
+        SCOPED_TRACE("budget " + std::to_string(budget));
+        ucodec_decoder* d = make_dec("vp9");
+        ASSERT_NE(nullptr, d);
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_set_threads(d, budget));
+        ucodec_test::FrameSink fs;
+        feed_ll_packets(d, pkts, &fs);
+        EXPECT_EQ(pkts.size(), fs.frames.size());
+        if (base > 0 && task_count() > 0) {
+            EXPECT_LE(task_count() - base + 1, budget)
+                << "threads including the calling thread";
+        }
+        if (ref.frames.empty()) {
+            ref = std::move(fs);
+        } else {
+            expect_same_visible_frames(fs, ref, "libvpx thread budget");
+        }
+        ucodec_decoder_destroy(d);
+        if (base > 0) {
+            EXPECT_TRUE(wait_for_task_count(base)) << "destroy joins workers";
+        }
+    }
+}
+
+/* A packet libvpx rejects without an error detail (an inter frame with no
+ * key frame in front of it) must answer UCODEC_ERR_SW_FAILED: the engine
+ * used to concatenate vpx_codec_error_detail()'s NULL into its error
+ * string and crash the process. */
+TEST(DecoderRam, Vp9UndecodablePacketFailsWithoutCrash) {
+    const auto pkts = encode_packets("vp9", 4);
+    if (pkts.empty()) GTEST_SKIP() << "vp9 SW encoder not in build";
+    ASSERT_GE(pkts.size(), 4u);
+    ucodec_decoder* d = make_dec("vp9");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, ucodec_test::FrameSink::cb, &fs);
+    EXPECT_EQ(UCODEC_ERR_SW_FAILED,
+              ucodec_decoder_decode(d, pkts[3].bytes.data(),
+                                    static_cast<int>(pkts[3].bytes.size()),
+                                    3));
+    EXPECT_EQ(0u, fs.frames.size());
+    /* the session stays usable: the key frame still decodes */
+    ASSERT_EQ(UCODEC_OK, ucodec_decoder_decode(d, pkts[0].bytes.data(),
+                                               static_cast<int>(
+                                                   pkts[0].bytes.size()),
+                                               0));
+    EXPECT_FALSE(fs.frames.empty());
     ucodec_decoder_destroy(d);
 }

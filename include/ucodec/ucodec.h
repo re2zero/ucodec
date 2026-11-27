@@ -371,34 +371,54 @@ ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
 /* Per-session tuning for the direct software encoders. Every field is
  * optional; the sentinel value keeps the session's profile default:
  *
- *   preset    - engine preset name (x264/x265: "ultrafast" ..
- *               "placebo"); NULL keeps the profile preset.
- *   threads   - frame threads, 1..256; 0 keeps the engine default.
+ *   preset    - the engine's preset name: x264/x265 "ultrafast" ..
+ *               "placebo"; SVT-AV1 its enc_mode "0".."13"; libvpx VP9
+ *               its cpu-used speed "0".."8". NULL keeps the profile
+ *               preset. Engines without a preset knob refuse a preset.
+ *   threads   - frame threads / logical processors, an upper bound:
+ *               1..256; 0 keeps the engine default. An engine caps the
+ *               count at its own maximum (x264 128, x265 16) instead of
+ *               refusing.
  *   lookahead - rate-control lookahead in frames, 0..250; -1 keeps the
  *               default, 0 disables the lookahead (no frame pool held).
  *   bframes   - consecutive B-frames, 0..16; -1 keeps the default.
  *
- * The recording profile (low_latency=0) is memory-bounded by default:
- * the software engines hold rc-lookahead at 10 frames and cap their
- * frame threads by a frame-pool budget, because a 4K x264 `medium`
- * session otherwise allocates ~3 GB of frame buffers (40-frame
- * lookahead plus auto threads = 24 frame threads on a 16-core
- * machine). A tuning call overrides those defaults per session.
+ * Engines: x264 and x265 implement all four knobs. SVT-AV1 implements
+ * preset and threads only; libvpx VP9 implements preset, threads and
+ * lookahead. A request containing a knob the engine does not have
+ * answers UCODEC_ERR_UNSUPPORTED and applies nothing - SVT-AV1's
+ * lookahead cannot be cut below its mini-GOP without changing the
+ * prediction structure, and neither it nor VP9 has a consecutive-B-
+ * frame knob (on a low_latency session, lookahead 0 / bframes 0 is
+ * vacuous and accepted).
  *
- * low_latency=1 sessions keep their contract (no B-frames, dts == pts):
- * asking for lookahead > 0 or bframes > 0 is refused with
- * UCODEC_ERR_INVALID_ARG (the zerolatency tune already disables both).
+ * The recording profile (low_latency=0) is memory-bounded by default:
+ * the software engines hold rc-lookahead at 10 frames (x264) and cap
+ * their frame threads by a frame-pool budget, because a 4K x264
+ * `medium` session otherwise allocates ~3 GB of frame buffers (40-frame
+ * lookahead plus auto threads = 24 frame threads on a 16-core
+ * machine). x265 starts from its own automatic frame-thread count
+ * capped by the same budget, and SVT-AV1 gets at most 4 logical
+ * processors. A tuning call overrides those defaults per session.
+ *
+ * low_latency=1 sessions keep their contract (no B-frames, one packet
+ * per submitted picture, dts == pts): asking for lookahead > 0 or
+ * bframes > 0 is refused with UCODEC_ERR_INVALID_ARG (the zerolatency
+ * tune already disables both). So is threads > 1 on x265: x265 frame
+ * threads pipeline pictures, so that budget would hold the current
+ * picture back. x264 (sliced threads under zerolatency), SVT-AV1 and
+ * libvpx stay latency-free at any count.
  *
  * The call must happen before the first picture is submitted: a preset
  * or lookahead change reopens the library session, which is only
  * lossless while nothing has been coded. Afterwards INVALID_ARG,
- * nothing changes. Out-of-range values and unknown presets are
- * INVALID_ARG. The tuning is implemented by the direct software
- * engines (x264, x265); hardware sessions and engines without these
- * knobs answer UCODEC_ERR_UNSUPPORTED and apply nothing. Accepted
- * values are kept in the session and carried into a P1-3 software
- * rebuild. Session APIs are single-threaded: do not call this
- * concurrently with encode/destroy. */
+ * nothing changes. Out-of-range values and presets the engine does not
+ * know are INVALID_ARG. The tuning is implemented by the direct software
+ * engines (x264, x265, SVT-AV1, libvpx VP9); hardware sessions answer
+ * UCODEC_ERR_UNSUPPORTED and apply nothing, as does a request for a
+ * knob the engine lacks. Accepted values are kept in the session and
+ * carried into a P1-3 software rebuild. Session APIs are single-
+ * threaded: do not call this concurrently with encode/destroy. */
 typedef struct {
     const char* preset;
     int threads;
@@ -496,6 +516,43 @@ const char* ucodec_decoder_get_path_reason(ucodec_decoder* dec);
  * Fails INVALID_ARG for NULL/destroyed handles or a NULL out pointer. */
 ucodec_status ucodec_decoder_get_color_info(ucodec_decoder* dec,
                                             ucodec_color_info* out);
+
+/* Bound the decoder's thread usage for this session (P1-7, additive).
+ * `threads` is an upper bound on the worker threads the software
+ * engine spawns (engines keep a few bookkeeping threads of their own):
+ *   0  keep the engine default - libde265: min(cpu, 4) worker threads
+ *      (P1-7; it used to decode in the calling thread); dav1d and
+ *      libvpx: one thread per logical CPU. The UCODEC_DEC_THREADS
+ *      process override still applies to libde265 sessions that say
+ *      nothing here.
+ *   1  single-threaded - the picture is decoded inside the call that
+ *      fed it, nothing is buffered behind worker threads (the lowest-
+ *      latency shape),
+ *   n  at most n threads; an engine that cannot use that many applies
+ *      its own ceiling (libde265 starts at most 32 workers) rather than
+ *      refusing. 256 is the widest engine ceiling (dav1d).
+ * The thread count never changes the decoded pictures: every count
+ * yields the same frames, pixel for pixel, on every supported engine.
+ *
+ * The budget belongs to the session's active engine: a hardware
+ * session answers UNSUPPORTED and keeps nothing, so a session that only
+ * later falls back to software runs the software engine's default. Use
+ * prefer_hw=0 when the budget matters (lowest-latency software decode).
+ *
+ * Implemented by the software decoders that own a thread knob:
+ * libde265 (worker threads), dav1d (its n_threads; frame threads
+ * buffer up to a few pictures, so 1 is the latency-free choice) and
+ * libvpx VP9 (tile threads, no added latency). Hardware sessions
+ * (VAAPI / NVDEC) and OpenH264 have no decoder thread knob here and
+ * answer UCODEC_ERR_UNSUPPORTED; nothing changes on that session.
+ *
+ * The call must happen before the first packet is fed: engines open
+ * their thread pools when they start, so the session's engine is
+ * rebuilt with the new budget, which is lossless only while nothing
+ * was decoded. Afterwards UCODEC_ERR_INVALID_ARG. INVALID_ARG also for
+ * NULL/destroyed handles or a value outside 0..256. Session APIs are
+ * single-threaded: do not call this concurrently with decode/destroy. */
+ucodec_status ucodec_decoder_set_threads(ucodec_decoder* dec, int threads);
 
 void ucodec_decoder_destroy(ucodec_decoder* dec);
 

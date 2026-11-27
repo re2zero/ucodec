@@ -51,6 +51,14 @@ public:
         }
         dav1d_default_settings(&settings_);
         settings_.all_layers = 0; /* wrapper option default (n6.1) */
+        /* P1-7 thread budget: dav1d's n_threads is the whole count (1 =
+         * single-threaded, the picture is decoded inside the send call);
+         * dav1d splits n >= 2 into frame and tile threads itself and
+         * buffers up to dav1d_get_frame_delay() pictures while frame
+         * threads work (16 threads: 4). 0 keeps dav1d's default (one
+         * thread per logical CPU). dav1d_open refuses counts above
+         * DAV1D_MAX_THREADS (256), which is also the public ceiling. */
+        if (cfg_.threads > 0) settings_.n_threads = cfg_.threads;
         if (dav1d_open(&ctx_, &settings_) < 0) {
             err_ = "dav1d_open failed";
             if (reason) *reason = err_;
@@ -58,6 +66,11 @@ public:
         }
         return UCODEC_OK;
     }
+
+    /* P1-7: every thread count yields the same picture stream (1/2/4/8/
+     * 16/auto threads and max_frame_delay 0/1 hash identically on 2- and
+     * 4-tile 720p/1080p/4K streams, measured 2026-11-27). */
+    bool supports_threads() const override { return true; }
 
     ~Dav1dDecoder() override {
         if (ctx_) dav1d_close(&ctx_);

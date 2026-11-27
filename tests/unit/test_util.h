@@ -10,11 +10,75 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <dirent.h>
 #include <functional>
 #include <gtest/gtest.h>
+#include <thread>
 #include <vector>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 namespace ucodec_test {
+
+/* -------- deterministic heap for libde265 references -------- */
+
+/* libde265 1.0.16 reads uninitialized heap in a few B-picture paths
+ * (temporal MV prediction when the collocated picture is intra). A
+ * fresh process hands it zero pages; once other code has allocated and
+ * freed memory in the same process - or libde265 runs a worker pool,
+ * whose timing decides which recycled bytes a picture sees - the
+ * recycled bytes change that reconstruction (measured: three non-
+ * reference B frames per GOP in the E5b corpus; with 4 workers two runs
+ * of one 720p stream differed in 4 frames). Zero-filling new
+ * allocations makes the decode deterministic and bit-identical to
+ * FFmpeg's native decoder, without touching the engine under test.
+ * glibc-only; other libcs keep native behavior. */
+struct HeapFillScope {
+    int saved = 0;
+#ifdef __GLIBC__
+    explicit HeapFillScope(int fill) {
+        const char* env = ::getenv("MALLOC_PERTURB_");
+        saved = env ? std::atoi(env) : 0;
+        ::mallopt(M_PERTURB, fill); /* 255 => allocated bytes are 0x00 */
+    }
+    ~HeapFillScope() { ::mallopt(M_PERTURB, saved); }
+#else
+    explicit HeapFillScope(int) {}
+#endif
+};
+
+/* -------- threads of this process -------- */
+
+/* /proc/self/task entry count on Linux (-1 where /proc is not
+ * available): the observable effect of a thread budget on engines that
+ * open their pool eagerly (libde265, dav1d, x265, SVT-AV1). */
+inline int task_count() {
+    int n = -1;
+    if (DIR* d = ::opendir("/proc/self/task")) {
+        n = 0;
+        while (::readdir(d)) ++n;
+        ::closedir(d);
+        n -= 2; /* "." and ".." */
+    }
+    return n;
+}
+
+/* Thread counts settle asynchronously: for a scheduler tick after a
+ * context is destroyed (or created) /proc/self/task may still list a
+ * thread on its way out (measured once in 40 runs), so the thread-budget
+ * tests poll briefly instead of sampling once. */
+inline bool wait_for_task_count(int expected, int timeout_ms = 2000) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        if (task_count() == expected) return true;
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
 
 /* -------- packet collector -------- */
 struct Packet {

@@ -53,6 +53,49 @@ inline int recording_frame_threads(int width, int height, int autoThreads = 0)
     return threads;
 }
 
+/* ---- Per-session thread budgets (ucodec_encoder_set_sw_tuning /
+ * ucodec_decoder_set_threads) --------------------------------------
+ *
+ * A budget is an upper bound. Engines that cannot use the requested
+ * count apply their own ceiling instead of refusing, so a caller can
+ * pass one process-wide number to every engine. */
+
+/* x264's internal X264_THREAD_MAX (not in the public header): x264
+ * clips a larger i_threads silently at open. */
+constexpr int kX264MaxFrameThreads = 128;
+/* X265_MAX_FRAME_THREADS: unlike x264, x265's encoder_open() FAILS for
+ * a larger frameNumThreads (measured 2026-11-27: 16 opens, 17 and 64
+ * return NULL), so the cap must be applied here. */
+constexpr int kX265MaxFrameThreads = 16;
+
+/* SVT-AV1 recording sessions never give the encoder more than this many
+ * logical processors. SVT's memory steps up with every group of four
+ * while its throughput does not follow: 1080p preset 6, moving content,
+ * interleaved A/B on a 16-core desktop - 16 logical processors 12.9 fps
+ * / 2.54 GB peak, 4 logical processors 12.3 fps / 1.44 GB (4K: 1.5 fps
+ * / 6.4 GB vs 2.0 fps / 3.6 GB). Low-latency sessions are unaffected:
+ * they hold at most a few hundred MB and keep SVT's automatic choice. */
+constexpr int kSvtRecordingMaxLogicalProcessors = 4;
+
+/* The preset vocabularies of the engines whose preset is a number:
+ * SVT-AV1 enc_mode (0 = slowest .. 13 = fastest) and libvpx VP9
+ * VP8E_SET_CPUUSED (0 = slowest .. 8 = fastest). */
+constexpr int kSvtMaxEncMode = 13;
+constexpr int kVpxMaxCpuUsed = 8;
+
+/* Strict decimal parser for the numeric preset vocabularies above:
+ * digits only, no sign, no trailing characters. */
+inline bool parse_decimal(const std::string& text, int* out) {
+    if (text.empty() || text.size() > 3) return false;
+    int value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (c - '0');
+    }
+    *out = value;
+    return true;
+}
+
 } // namespace sw
 } // namespace ucodec
 

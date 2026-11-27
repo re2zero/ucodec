@@ -212,11 +212,11 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 | 引擎 | 输入/输出 | 备注 |
 |---|---|---|
 | x264 | YUV420P/NV12 → Annex-B | ABR，无 VBV；bf=0/3 由会话决定 |
-| x265 | YUV420P / YUV420P10 / P010 → Annex-B | 8/10-bit（P1-5a）：10-bit 由 `x265_api_get(10)` 选 multilib API、`internalBitDepth=10`，输入为 planar 16-bit（10 bit 在低位）；P010（高位、UV 交织）在引擎内 `>>6` + 解交织；无 10-bit API 的库 → `UNSUPPORTED`。默认 `frameNumThreads=1`；ABR，无 VBV |
+| x265 | YUV420P / YUV420P10 / P010 → Annex-B | 8/10-bit（P1-5a）：10-bit 由 `x265_api_get(10)` 选 multilib API、`internalBitDepth=10`，输入为 planar 16-bit（10 bit 在低位）；P010（高位、UV 交织）在引擎内 `>>6` + 解交织；无 10-bit API 的库 → `UNSUPPORTED`。帧线程：低延迟 1，录屏 = x265 自动值再被帧池预算封顶（P1-7，见 5.5）；ABR，无 VBV |
 | vpx-vp9 | YUV420P / YUV420P10 / P010 → 裸帧 | 8/10-bit 编码（P1-5c）：10-bit 走 Profile 2（`g_profile=2` 必须显式设置——libvpx 默认 profile 0 在 `enc_init` 直接拒绝高比特深，实测报 “Codec high bit-depth not supported in profile < 2”）、`g_bit_depth=VPX_BITS_10`、`VPX_CODEC_USE_HIGHBITDEPTH`、`VPX_IMG_FMT_I42016`；输入为 planar 16-bit 低位，P010 引擎内 `>>6` + 解交织；链接库无 `CONFIG_VP9_HIGHBITDEPTH` → `UNSUPPORTED`。解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k`；交付面 I420 8/10-bit，I422/I444 → `UNSUPPORTED`（粘性，TD-31） |
 | dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局/位深 → `UNSUPPORTED` 终态（粘性，TD-31）；`EAGAIN` 按 dav1d.h 的 send→get→retry 循环处理（引用不丢、不泄漏）；一包多帧同时间戳时首帧包 PTS、后续 +1 |
 | OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；SPS 形状门：High10/High422/High444/CAVLC444 及非 8-bit 4:2:0 的 high-family SPS 在首个 SPS 即 `UNSUPPORTED`（粘性，TD-31）；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（解码序喂入时按显示序排列、不递增）；flush 先 EOS 再排空重排尾部；**每个 IDR 处同样 EOS+FlushFrame 排空**（2.3.1 重排队列按裸 POC lsb 排序且无序列边界重置，周期 IDR 的 lsb 复用会丢 GOP 尾帧/重复画面，TD-30） |
-| libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝 |
+| libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝；默认 `min(cpu, 4)` 个 worker 线程（P1-7，见 5.5） |
 | SVT-AV1 | YUV420P / YUV420P10 / P010 → low-overhead OBU | 8/10-bit（P1-5b）：`encoder_bit_depth=10`、输入 `EB_TEN_BIT`（planar 16-bit 低位）；P010 在引擎内转换。**`EbSvtIOFormat` 的 stride 单位是采样数**（1.7 的 `copy_input_buffer` 按 uint16_t 行偏移；FFmpeg libsvtav1 对 10-bit 除 2），按字节传会隔行取样。`send_picture` 内部同步拷贝输入，引擎不保留帧（RSS 不随帧数增长）；零帧会话的 flush 快速返回（1.7 的 EOS 路径在该形状永不就绪） |
 
 10-bit 编码（P1-5）的公共契约：`ucodec_enc_config.bit_depth`（0/8=8-bit，
@@ -299,6 +299,68 @@ LL 仍 `dts==pts`。
   `primaries/transfer/matrix=2` 是显式 unspecified。未调用 setter 时引擎
   不写任何色彩字段；VA 只是在驱动支持时把 RAW_DATA 加进配置掩码，未提交
   就不产生输出字节。
+
+### 5.5 线程预算与录屏形状（P1-7）
+
+公共面：编码器 `ucodec_encoder_set_sw_tuning()`（preset / threads /
+lookahead / bframes）与解码器 `ucodec_decoder_set_threads()`，均为加性
+API、首帧/首包前调用。`threads` 是**上限**：引擎用不满时按自己的上限
+钳制（x264 128、x265 16、libde265 32 个 worker、dav1d 256）而不是拒绝。
+公共层只做范围校验与时机校验，旋钮是否存在由引擎回答（没有 →
+`UNSUPPORTED`，什么都不改）。
+
+| 引擎 | 编码映射 | 默认（未指定预算） | 过程变量 |
+|---|---|---|---|
+| x264 | `i_threads` | 录屏：帧池预算反推（`sw_profile.h`）；低延迟：auto（zerolatency = sliced 线程） | `UCODEC_ENC_THREADS` |
+| x265 | `frameNumThreads` | 录屏：`0`（x265 自动值）在 open 后读回，超过帧池预算则按预算重开；低延迟：1 | `UCODEC_ENC_THREADS` |
+| SVT-AV1 | `logical_processors` | 录屏：`min(cpu, 4)`；低延迟：0（SVT 自定） | `UCODEC_ENC_THREADS` |
+| libvpx VP9 | `g_threads` | CPU 数 | `UCODEC_ENC_THREADS` |
+| libde265 | `de265_start_worker_threads()` | `min(cpu, 4)` | `UCODEC_DEC_THREADS` |
+| dav1d | `Dav1dSettings.n_threads` | 0（每 CPU 一线程） | — |
+| libvpx VP9 解码 | `vpx_codec_dec_cfg_t.threads` | CPU 数 | `UCODEC_ENC_THREADS`（历史） |
+| OpenH264 | 无（见下） | 调用线程内解码 | — |
+
+会话预算优先于过程变量，过程变量优先于默认。
+
+**实测（16 核 / P600 桌面，2026-11-27）**：
+
+- **x265 帧线程**。交错 A/B（16 核桌面在用，移动画面）：录屏 1080p
+  （medium）1 → 4 帧线程 = 41.6 → 62.3 fps（1.50×），峰值 415 → 490 MB；
+  4K = 11.5 → 16.1 fps（1.40×），1356 → 1640 MB；16 核上 x265 的自动值
+  恰为 4。
+  **低延迟上帧线程 >1 破坏“逐帧出包”**：1080p 零延迟会话 2 个帧线程时
+  240 帧里 0 帧在自己的调用内交付（157 fps 对 111），所以 x265 低延迟
+  会话对 `threads>1` 回 `INVALID_ARG`。x265 的 `encoder_open` 对
+  `frameNumThreads>16` 返回 NULL——第一版 setter 先关掉可用编码器再重开，
+  失败后会话每次 encode 都失败；现在先钳到 16。
+- **SVT-AV1 逻辑处理器**。录屏内存按每 4 个处理器成阶上跳、吞吐不随
+  之增长（交错 A/B，移动画面）：1080p preset 6 峰值 RSS 16 → 2.54 GB、
+  4 → 1.44 GB，fps 12.9 → 12.3；4K 6.4 GB → 3.6 GB，1.5 → 2.0 fps。
+  线程数本身也很可观：320x240 录屏会话
+  4 个处理器约 170 个 OS 线程，16 个约 350。低延迟档位内存小（1080p
+  243 MB / 91 fps，4K 584 MB / 43 fps），保持 SVT 自动值。
+  `look_ahead_distance` 低于 mini-GOP 会改变编码形状（1080p preset 6：
+  默认/32/40 帧 23 fps，≤20 帧 13 fps 且码流不同），不作为旋钮暴露。
+- **libvpx VP9**：`g_threads` 不改变输出（1/4/16 线程码流字节相同）、
+  内存不随线程增长（1080p 288 → 307 MB），吞吐在 4 饱和；默认不变。
+- **libde265 worker**（交错 A/B）：1080p WPP + B 帧流 0 worker →
+  58 fps，4 → 118；4K 19 → 36；libde265 自己把上限钳在 32。堆确定
+  （`MALLOC_PERTURB_`）时 0/1/2/4/8 worker 的输出哈希一致并与 FFmpeg
+  原生解码器逐像素相同——worker 线程逐位精确。但 libde265 1.0.16 读未
+  初始化堆（B 帧时域 MV 预测），worker 一开，被回收的字节随时序变化，
+  这个上游读就从“每个进程形状一次”变成“逐次运行不同”（TD-35）。
+- **dav1d**：1/2/4/8/16/auto 线程与 `max_frame_delay` 0/1 的输出哈希
+  一致；帧线程带来吞吐（交错 A/B，1080p 4 tile：1 线程 140 fps，auto
+  254 fps；4K 36 → 61）但缓冲最多 `dav1d_get_frame_delay()` 张图（16 线程为 4），纯 tile
+  线程（`max_frame_delay=1`）反而比单线程慢。库不替调用方改 dav1d 的
+  帧延迟：默认保持引擎默认，`threads=1` 是“当次调用内出帧”的保证。
+- **libvpx 解码**：tile 级并行，任意线程数下首帧都在喂入它的调用内交付；
+  worker 数由流的 tile 数决定（320x240 单 tile：预算 2 与 4 都只起 1 个）。
+- **OpenH264 2.3.1**：`DECODER_OPTION_NUM_OF_THREADS` 只能在
+  `Initialize()` 之前设置，之后调用 `SetOption` 直接 SIGSEGV；线程解码的
+  输出不可复现（720p 8-slice 流：4 线程两次运行有 3 帧的 Y 平面成块
+  不同，最大差 120；与单线程输出每帧都不同；单线程逐次运行逐字节稳定）。
+  逐像素交叉验证会随机红，所以该引擎没有线程旋钮（TD-33）。
 
 ## 6. 能力矩阵（probe 位含义）
 

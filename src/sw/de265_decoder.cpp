@@ -27,8 +27,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ucodec {
@@ -250,12 +252,29 @@ public:
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         "de265_new_decoder failed");
         }
-        if (const char* t = ::getenv("UCODEC_DEC_THREADS")) {
-            const int threads = std::atoi(t);
-            if (threads > 0) de265_start_worker_threads(ctx_, threads);
+        /* P1-7 thread budget (see worker_threads()): 1 = no workers, the
+         * whole decode runs in the calling thread. */
+        const int workers = worker_threads();
+        if (workers > 0) {
+            const de265_error werr =
+                de265_start_worker_threads(ctx_, workers);
+            /* libde265 answers a warning for "limited to the maximum"
+             * and for streams without WPP (nothing to parallelise);
+             * de265_isOK accepts warnings, only a hard error fails. */
+            if (!de265_isOK(werr)) {
+                return fail(reason, UCODEC_ERR_SW_FAILED,
+                            std::string("de265_start_worker_threads: ") +
+                                de265_get_error_text(werr));
+            }
         }
         return UCODEC_OK;
     }
+
+    /* P1-7: every thread count is the same picture stream - with the
+     * heap made deterministic (MALLOC_PERTURB_), 0/1/2/4/8 workers hash
+     * identically and match FFmpeg's native decoder frame for frame
+     * (720p/1080p WPP + B-pyramid streams, measured 2026-11-27). */
+    bool supports_threads() const override { return true; }
 
     ~De265Decoder() override {
         if (ctx_) de265_free_decoder(ctx_);
@@ -368,6 +387,39 @@ public:
 private:
     static constexpr de265_PTS DE265_PTS_NONE =
         std::numeric_limits<de265_PTS>::min();
+
+    /* Worker threads for this session. The session budget
+     * (ucodec_decoder_set_threads) wins over the historic
+     * UCODEC_DEC_THREADS process override; both are capped at libde265's
+     * own maximum (it starts 32 workers and warns above that, measured:
+     * requests of 40/100/256 all land on 32). Budget 1 means no workers:
+     * libde265 decodes in the calling thread unless
+     * de265_start_worker_threads() is called. */
+    int worker_threads() const {
+        if (cfg_.threads == 1) return 0;
+        if (cfg_.threads >= 2) return std::min(cfg_.threads, kMaxWorkers);
+        if (const char* t = ::getenv("UCODEC_DEC_THREADS")) {
+            const int threads = std::atoi(t);
+            if (threads > 0) return std::min(threads, kMaxWorkers);
+        }
+        return default_workers();
+    }
+
+    /* libde265's worker ceiling (de265.h: it limits the count itself). */
+    static constexpr int kMaxWorkers = 32;
+    /* Workers for a session without a budget: min(cpu, 4). 4 is the
+     * throughput knee on every measured shape (interleaved A/B on a
+     * 16-core desktop, 1080p WPP + B frames: 0 workers 58 fps, 4 ->
+     * 118; 4K: 19 -> 36). The decode is bit-exact for every count, so
+     * the default only trades cores for speed; the one caveat is the
+     * upstream uninitialized read (docs/TECH-DEBT.md TD-35). */
+    static constexpr int kDefaultMaxWorkers = 4;
+    static int default_workers() {
+        unsigned cores = std::thread::hardware_concurrency();
+        if (cores == 0) cores = 1;
+        return static_cast<int>(
+            std::min<unsigned>(cores, kDefaultMaxWorkers));
+    }
 
     ucodec_status drain_decode(const FrameCb& cb) {
         int more = 1;

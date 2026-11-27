@@ -31,6 +31,16 @@ struct DecConfig {
      * codec's elementary form. */
     bool length_prefixed = false;
     std::vector<uint8_t> extradata; /* avcC/hvcC copy, when required */
+    /* Per-session thread budget (P1-7), filled by
+     * ucodec_decoder_set_threads() before the first packet: 0 keeps the
+     * engine default, 1 is single-threaded, n is an upper bound on the
+     * worker threads the engine spawns. Engines open their thread pools
+     * at init, so the setter rebuilds the active engine through the
+     * registry with this value; a later engine rebuilt for the same
+     * session (chain continuation, error fallback) opens with it too.
+     * Engines without a thread knob never see a nonzero value: the
+     * public setter answers UNSUPPORTED for them. */
+    int threads = 0;
 };
 
 /* One decoder path implementation. `errors` reports how many consecutive
@@ -46,6 +56,12 @@ public:
      * this session fills; software impls report the injected id. */
     virtual const char* engine_id() const = 0;
     virtual const std::string& last_error() const = 0;
+    /* P1-7: whether the engine has a decoder thread knob (reads
+     * DecConfig::threads at init). The honest default is "no knob":
+     * hardware engines and software engines whose threaded decode is
+     * not reproducible answer UNSUPPORTED from
+     * ucodec_decoder_set_threads() and keep their session as it is. */
+    virtual bool supports_threads() const { return false; }
 };
 
 /* Every chain slot is a direct engine; no libavcodec adapter exists.

@@ -179,36 +179,73 @@ SOVERSION 0）；`bps` 取 1..2147483647 bits/s（每个引擎的 RC 字段都�
 ### 软件编码调参（P1-7）
 
 `ucodec_encoder_set_sw_tuning(enc, const ucodec_sw_tuning*)` 是加性 API
-（不改已有结构/签名，SOVERSION 0），给直调软件编码器（x264/x265）一个
-**按会话**覆盖编码档位与内存形状的入口：
+（不改已有结构/签名，SOVERSION 0），给直调软件编码器一个**按会话**覆盖
+编码档位、线程预算与内存形状的入口：
 
 ```c
 typedef struct {
     const char* preset; /* 引擎预设名；NULL=保持档位默认        */
-    int threads;        /* 帧线程 1..256；0=引擎默认            */
+    int threads;        /* 线程上限 1..256；0=引擎默认          */
     int lookahead;      /* 前视帧 0..250；-1=默认；0=关闭       */
     int bframes;        /* B 帧 0..16；-1=默认                  */
 } ucodec_sw_tuning;
 ```
 
-- **录屏档位的默认形状**（`low_latency=0` 且软件引擎）：x264 用
-  `veryfast`，前视固定 10 帧，帧线程按帧池预算（400 MiB、每线程约 8 个
-  常驻全尺寸帧）反推。4K 落在 4 个帧线程，实测常驻 ~0.79 GB；改动前的
-  `medium` + 40 帧前视 + 自动线程（16 核上 24 个帧线程）在 4K 平台
-  稳定在 ~2.96 GB。1080p 约 0.30 GB。`UCODEC_ENC_THREADS` 保留原有的
-  显式覆盖语义（≤0 = x264 auto），显式调参优先于环境变量。
-- **时机**：必须在第一帧提交前调用（preset/前视要重开库会话，只有
-  尚未编码时无损）；之后调用 → `INVALID_ARG` 且不改变任何东西。
-  x264 在首帧惰性打开，x265 在 create 时打开、setter 会重建参数对象
-  并重开（尚无图像，无损；排队的关键帧请求与待生效码率目标保留）。
+**哨兵值与零初始化陷阱**：每个字段的“保持档位默认”是 `preset=NULL`、
+`threads=0`、`lookahead=-1`、`bframes=-1`。零初始化的结构体**不是**“全
+默认”——`{0}` 表示 `lookahead=0`、`bframes=0`（关闭前视与 B 帧）：在
+x264/x265 录屏会话上它会静默生效，在没有这两个旋钮的引擎上则整个请求
+得到 `UNSUPPORTED`。只想改线程或预设时请显式写出哨兵：
+
+```c
+ucodec_sw_tuning t = {.threads = 4, .lookahead = -1, .bframes = -1};
+```
+
+**引擎与旋钮**（请求里含有该引擎没有的旋钮 → 整个请求 `UNSUPPORTED`，
+什么都不改）：
+
+| 引擎 | `preset` | `threads` | `lookahead` | `bframes` |
+|---|---|---|---|---|
+| x264 | 预设名（`ultrafast`..`placebo`） | 帧线程 | `rc-lookahead` | `i_bframe` |
+| x265 | 预设名 | 帧线程 | `rc-lookahead` | `bframes` |
+| SVT-AV1 | `enc_mode`，十进制 `"0"`..`"13"` | `logical_processors` | ✘ | ✘ |
+| libvpx VP9 | `cpu-used`，十进制 `"0"`..`"8"` | `g_threads` | `g_lag_in_frames` | ✘（`0` 视作成立：VP9 无 B 帧） |
+
+- SVT-AV1 的预测结构由 `pred_structure` + `hierarchical_levels` 固定，
+  `look_ahead_distance` 压到 mini-GOP 以下会改变编码形状而不是只换质量
+  （1080p preset 6：默认/32/40 帧前视 23 fps，≤20 帧 13 fps 且工具集
+  不同），所以两者都不作为旋钮暴露。低延迟会话本来就无前视、无 B：在这
+  类会话上请求 `lookahead=0`/`bframes=0` 视作成立。
+- **`threads` 是上限**：引擎用不完时按自己的上限钳制而不是拒绝（x264
+  128、x265 16；x265 的 `encoder_open` 对 >16 直接返回 NULL）。
+- **录屏档位的默认形状**（`low_latency=0` 且软件引擎）内存有界：
+  - x264 用 `veryfast`，前视固定 10 帧，帧线程按帧池预算（400 MiB、每
+    线程约 8 个常驻全尺寸帧）反推：4K 落在 4 个帧线程，实测常驻 ~0.9 GB；
+    改动前的 `medium` + 40 帧前视 + 自动线程（16 核上 24 个帧线程）在 4K
+    稳定在 ~3 GB。1080p 约 0.35 GB。
+  - x265 从它自己的自动帧线程数出发，再被同一帧池预算封顶（16 核上自动
+    为 4）：交错 A/B 实测 1080p 录屏 42 → 62 fps，4K 11.5 → 16 fps，每多
+    一个帧线程约多 8 个常驻帧。
+  - SVT-AV1 录屏最多 4 个 `logical_processors`：吞吐在 4 之后不再增长，
+    内存却按每 4 个处理器成阶上跳（1080p preset 6 移动画面：16 个
+    12.9 fps / 2.5 GB，4 个 12.3 fps / 1.4 GB；4K 峰值 6.4 GB → 3.6 GB）。
+  - libvpx VP9 的内存不随线程变化，保持默认（CPU 数）。
+  - `UCODEC_ENC_THREADS` 保留原有的进程级覆盖语义，显式调参优先于它。
+- **时机**：必须在第一帧提交前调用（preset/前视/线程要重开库会话，只有
+  尚未编码时无损）；之后调用 → `INVALID_ARG` 且不改变任何东西。x264 在
+  首帧惰性打开；x265/SVT-AV1/libvpx 在 create 时打开，setter 会重建并
+  重开（尚无图像，无损；排队的关键帧请求与待生效码率目标保留）。
 - **取值**：`threads` 0..256、`lookahead` -1..250、`bframes` -1..16，
-  越界或空 preset 字符串 → `INVALID_ARG`；引擎不认识 preset 名 →
-  `INVALID_ARG`（会话保持原形状）。`low_latency=1` 的会话契约是无 B、
-  `dts==pts`：请求 `lookahead>0`/`bframes>0` → `INVALID_ARG`，只改
-  `threads` 合法。
-- **引擎**：x264/x265 实现；硬件会话（VAAPI/NVENC）与其他软件引擎
-  诚实 `UNSUPPORTED`（不改任何东西）。被接受的调参随 `EncConfig`
-  进入 P1-3 软件重建。会话 API 单线程，勿与 encode/destroy 并发。
+  越界或空 preset 字符串 → `INVALID_ARG`；引擎不认识的 preset（名字或
+  数值范围）→ `INVALID_ARG`，会话保持原形状。`low_latency=1` 的会话契约
+  是无 B、逐帧出包、`dts==pts`：请求 `lookahead>0`/`bframes>0` →
+  `INVALID_ARG`；x265 上 `threads>1` 同样 `INVALID_ARG`（x265 帧线程会
+  把当前图像压到后续调用才出包：1080p 零延迟会话 2 个帧线程时 240 帧里
+  0 帧在自己的调用内交付）。x264（zerolatency 用 sliced 线程）、SVT-AV1
+  与 libvpx 的任意线程数都不增加延迟。
+- **引擎范围**：上表四个软件引擎实现；硬件会话（VAAPI/NVENC）回答
+  `UNSUPPORTED` 且不改任何东西。被接受的调参随 `EncConfig` 进入 P1-3
+  软件重建。会话 API 单线程，勿与 encode/destroy 并发。
 
 ### 运行期回退（P1-3）
 
@@ -327,6 +364,7 @@ ucodec_path     ucodec_decoder_get_path(ucodec_decoder*);
 const char*     ucodec_decoder_get_path_reason(ucodec_decoder*);
 ucodec_status   ucodec_decoder_get_color_info(ucodec_decoder*,
                                               ucodec_color_info*);
+ucodec_status   ucodec_decoder_set_threads(ucodec_decoder*, int threads);
 void            ucodec_decoder_destroy(ucodec_decoder*);
 ```
 
@@ -415,6 +453,40 @@ NVDEC 的 VP9 在首次 decode 按未压缩帧头拒绝 P1/P3。判定是**粘�
 后续包与 `flush` 继续返回 `UNSUPPORTED`，不会出现“`OK` + 0 帧”的健康
 会话；P1-4 续链落到这些引擎时同样以 `chain-exhausted` 收口。需要
 I422/I444 输出属于公共格式面扩展（TECH-DEBT TD-05），当前不支持。
+
+### 线程预算（P1-7）
+
+`ucodec_decoder_set_threads(dec, threads)` 是加性 API（SOVERSION 0 不变），
+给软件解码器一个**按会话**的线程上限。必须在**第一个包**（或 flush）之前
+调用：引擎在打开时建线程池，setter 用新预算重建当前引擎（尚未解码，无损），
+预算进入会话配置。之后调用 → `INVALID_ARG`。NULL/已销毁句柄或 0..256 之外
+的值 → `INVALID_ARG`。
+
+| `threads` | 语义 |
+|---|---|
+| `0` | 引擎默认：libde265 `min(cpu, 4)` 个 worker（P1-7 之前是在调用线程内解码）；dav1d、libvpx 每个 CPU 一个线程。`UCODEC_DEC_THREADS` 进程级覆盖仍对未指定预算的 libde265 会话生效 |
+| `1` | 单线程：图像在喂入它的那次调用内解出，没有 worker 线程缓冲——延迟最低的形状 |
+| `n` | 至多 `n` 个线程；用不满的引擎按自己的上限钳制（libde265 最多 32 个 worker）而不是拒绝。256 是最宽的引擎上限（dav1d） |
+
+**线程数不改变解码结果**：每个受支持引擎在任意预算下产出逐像素相同的帧
+（libde265 在堆确定的前提下 0/1/2/4/8 worker 哈希一致且与 FFmpeg 原生
+解码器逐像素相同；dav1d 1/2/4/8/16/auto 一致；libvpx 1/2/4/8/16 一致）。
+
+| 引擎 | 映射 | 线程带来的延迟 |
+|---|---|---|
+| libde265（hevc） | worker 线程（WPP/任务并行） | 无：图像在各自的 AU 内完成 |
+| dav1d（av1） | `n_threads`：`n≥2` 时 dav1d 自行拆成帧线程 + tile 线程 | **有**：帧线程会缓冲最多 `dav1d_get_frame_delay()` 张图（16 线程为 4）。低延迟场景请用 `threads=1` |
+| libvpx（vp9） | 解码器 `threads`（tile 级并行） | 无 |
+| OpenH264、VAAPI、NVDEC | 无旋钮 → `UNSUPPORTED` | — |
+
+预算是**引擎级**属性：硬件会话上回 `UNSUPPORTED` 且不记录，所以这种会话
+之后回退到软件引擎（运行期回退/续链）时用的是软件引擎的默认线程数。需要
+限定软件解码线程的低延迟场景，请用 `prefer_hw=0` 创建会话后再设置。
+
+OpenH264 2.3.1 的 `DECODER_OPTION_NUM_OF_THREADS` 故意不暴露：该选项只能在
+`Initialize()` 之前设置（之后调用 `SetOption` 会 SIGSEGV），且线程解码的
+输出不可复现（同一流 4 线程两次运行有 3 帧的 Y 平面块不同），见
+`TECH-DEBT.md` TD-33。会话 API 单线程，勿与 decode/destroy 并发。
 
 ### PTS 语义
 
@@ -516,6 +588,16 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
   SVT-AV1、VAAPI h264/hevc 支持；x264/libvpx/NVENC 返回 `UNSUPPORTED`，
   无法产出 HDR10 码流。VP9 只能携带 `color_space` 枚举，不能表达完整的
   原色/传递函数三元组或 in-band HDR 元数据。
+- 解码线程预算（`ucodec_decoder_set_threads`）只有 libde265 / dav1d /
+  libvpx 实现；OpenH264 与硬件会话（VAAPI/NVDEC）回答 `UNSUPPORTED`
+  （见上文「线程预算（P1-7）」）。dav1d 的默认（每 CPU 一线程）会缓冲若干
+  张图，最低延迟需显式 `threads=1`。
+- AV1 录屏档位（SVT-AV1 随机访问结构）内存大且非实时：1080p 约 1.4 GB /
+  12 fps，4K 约 3.6 GB / 2 fps（preset 6，移动画面，16 核实测；TECH-DEBT
+  TD-34）。
+- libde265 1.0.16 在 B 帧时域 MV 预测里读未初始化堆：堆里有回收数据时，
+  GOP 尾部的非参考 B 帧会与参考解码不一致（FFmpeg 原生解码器仲裁，
+  TECH-DEBT TD-35）。库内不改进程的分配器行为。
 - 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
 - `parse/` 为 FFmpeg n6.1 语义移植，provenance/许可审计未完成。
 - 解码 PTS 的上述路径偏差。

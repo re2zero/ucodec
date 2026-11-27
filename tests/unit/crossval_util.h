@@ -22,36 +22,14 @@
 #include <string>
 #include <vector>
 
-#ifdef __GLIBC__
-#include <malloc.h>
-#endif
-
 namespace ucodec_crossval {
 
-/* libde265 1.0.16 reads uninitialized heap in a few B-picture paths
- * (temporal MV prediction when the collocated picture is intra). A
- * fresh process hands it zero pages; once libva/iHD has allocated and
- * freed memory in the same process, the recycled bytes change that
- * reconstruction (measured: three non-reference B frames per GOP in
- * the E5b corpus). Zero-filling new allocations for the reference
- * decode restores the pristine-process result without touching the
- * engine under test. glibc-only; other libcs keep native behavior. */
-struct HeapFillScope {
-    int saved = 0;
-#ifdef __GLIBC__
-    explicit HeapFillScope(int fill) {
-        const char* env = ::getenv("MALLOC_PERTURB_");
-        saved = env ? std::atoi(env) : 0;
-        ::mallopt(M_PERTURB, fill); /* 255 => allocated bytes are 0x00 */
-    }
-    ~HeapFillScope() { ::mallopt(M_PERTURB, saved); }
-#else
-    explicit HeapFillScope(int) {}
-#endif
-};
-
+/* HeapFillScope (the deterministic-heap scope for libde265 reference
+ * decodes) lives in test_util.h: the P1-7 thread-budget tests in
+ * decoder_ram compare two libde265 sessions and need the same scope. */
 using ucodec_test::AnnexbView;
 using ucodec_test::FrameSink;
+using ucodec_test::HeapFillScope;
 using ucodec_test::Packet;
 using ucodec_test::PacketSink;
 using ucodec_test::split_annexb;

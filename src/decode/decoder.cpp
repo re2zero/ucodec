@@ -44,6 +44,10 @@ struct ucodec_decoder {
     int silent_calls = 0;
     int injected_silent_ = 0; /* UCODEC_INJECT_SILENT_DECODE test hook */
     int64_t frames_total = 0; /* session lifetime: gates the P1-4 hop */
+    /* P1-7: a packet (or a flush) reached the session. The thread budget
+     * is an engine-open property, so ucodec_decoder_set_threads() refuses
+     * after this point. */
+    bool started = false;
     /* B2 length-prefixed relay (E3): the codec row's direct MP4 ->
      * Annex-B converter (h264/hevc rows; pass-through rows and the
      * default mode carry no converter). */
@@ -792,12 +796,45 @@ extern "C" ucodec_status ucodec_decoder_decode(ucodec_decoder* dec,
                                                int64_t pts) {
     if (!ucodec::handle_registry_contains(dec)) return UCODEC_ERR_INVALID_ARG;
     if (!data || size <= 0) return UCODEC_ERR_INVALID_ARG;
+    dec->started = true;
     return ucodec::decode_common(dec, data, size, pts, false);
 }
 
 extern "C" ucodec_status ucodec_decoder_flush(ucodec_decoder* dec) {
     if (!ucodec::handle_registry_contains(dec)) return UCODEC_ERR_INVALID_ARG;
+    dec->started = true;
     return ucodec::decode_common(dec, nullptr, 0, 0, true);
+}
+
+/* P1-7: the thread budget is applied by rebuilding the active engine
+ * through the registry (every engine opens its thread pool at init, and
+ * libde265/dav1d/libvpx offer no in-place change). The public layer
+ * guarantees no packet was fed, so the rebuild is lossless. The old
+ * engine stays in place when the rebuild fails. */
+static ucodec_status decoder_apply_threads(ucodec_decoder* dec,
+                                           int threads) {
+    const char* id = dec->impl->engine_id();
+    const ucodec::EngineDesc* ed = ucodec::find_engine(id);
+    if (!ed || !ed->create_decoder) {
+        ULOG_ERROR("decoder: engine %s missing from registry (table drift)",
+                   id ? id : "?");
+        return UCODEC_ERR_INTERNAL;
+    }
+    ucodec::DecConfig next = dec->cfg;
+    next.threads = threads;
+    std::string reason;
+    ucodec_status status = UCODEC_ERR_SW_FAILED;
+    auto cand = ed->create_decoder(id, next, ucodec::probe_cached(), &reason,
+                                   &status);
+    if (!cand) {
+        ULOG_WARN("decoder: %s refused a thread budget of %d: %s", id,
+                  threads, reason.c_str());
+        return status;
+    }
+    dec->impl = std::move(cand);
+    dec->cfg = next;
+    ULOG_INFO("decoder: %s thread budget -> %d", id, threads);
+    return UCODEC_OK;
 }
 
 extern "C" void ucodec_decoder_set_ram_cb(
@@ -841,6 +878,31 @@ extern "C" ucodec_status ucodec_decoder_get_color_info(
         return UCODEC_ERR_UNSUPPORTED;
     *out = dec->color_tracker->info();
     return UCODEC_OK;
+}
+
+extern "C" ucodec_status ucodec_decoder_set_threads(ucodec_decoder* dec,
+                                                    int threads) {
+    if (!ucodec::handle_registry_contains(dec)) return UCODEC_ERR_INVALID_ARG;
+    /* 256 is dav1d's DAV1D_MAX_THREADS, the widest engine ceiling; the
+     * other engines clamp below it (libde265: 32 workers). */
+    if (threads < 0 || threads > 256) {
+        ULOG_WARN("decoder: thread budget %d out of range (0..256)", threads);
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    /* Thread pools are created when the engine opens; a session that
+     * already consumed a packet cannot be rebuilt losslessly. */
+    if (dec->started) {
+        ULOG_WARN("decoder: thread budget must be set before the first "
+                  "packet");
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    if (!dec->impl->supports_threads()) {
+        ULOG_INFO("decoder: engine %s has no decoder thread knob",
+                  dec->impl->engine_id());
+        return UCODEC_ERR_UNSUPPORTED;
+    }
+    if (threads == dec->cfg.threads) return UCODEC_OK; /* nothing to do */
+    return decoder_apply_threads(dec, threads);
 }
 
 extern "C" void ucodec_decoder_destroy(ucodec_decoder* dec) {

@@ -166,6 +166,18 @@ does not pre-announce a 1.x package name.
   (mastering display + content light level) on x265, SVT-AV1 and VAAPI
   H.264/HEVC; x264, libvpx VP9 and NVENC under SDK 12.1 answer
   `UNSUPPORTED` for HDR10 (see API.md).
+- Per-session thread budgets are available: `ucodec_encoder_set_sw_tuning`
+  (preset / threads / lookahead / bframes on x264, x265, SVT-AV1 and
+  libvpx VP9) and `ucodec_decoder_set_threads` (libde265, dav1d, libvpx),
+  both before the first picture/packet. A budget is an upper bound and
+  never changes the decoded pictures. The software recording profile is
+  memory-bounded by default (x264/x265 frame threads follow a frame-pool
+  budget, SVT-AV1 gets at most 4 logical processors). OpenH264 and
+  hardware sessions have no decoder thread knob (`UNSUPPORTED`); dav1d's
+  default frame threads buffer a few pictures, so pass `1` for the lowest
+  decode latency (see API.md). The AV1 recording profile (SVT-AV1 random
+  access) is neither real time nor small - about 1.4 GB / 12 fps at 1080p
+  on a 16-core desktop (TECH-DEBT TD-34).
 - Default build links GPL x264/x265; GPL-free build switch not landed.
 - `src/parse/` provenance/license audit not finished.
 

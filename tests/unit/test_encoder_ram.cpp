@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1539,4 +1540,321 @@ TEST(EncoderRam, RecordingProfilePoolIsBounded) {
         << "720p recording session pool grew " << (after - before)
         << " kB - the bounded recording profile regressed";
 #endif
+}
+
+/* ---- P1-7: thread budgets on x265 / SVT-AV1 / libvpx ---------------- */
+
+/* x265 records its live option set in the user-data SEI of every key
+ * picture ("... frame-threads=4 wpp ..."), which makes the effective
+ * frame-thread count readable from the stream itself. */
+static std::string x265_sei_option(const std::vector<ucodec_test::Packet>& packets,
+                                   const char* key) {
+    std::string blob;
+    for (const auto& p : packets)
+        blob.append(reinterpret_cast<const char*>(p.bytes.data()),
+                    p.bytes.size());
+    const std::string tag = std::string(" ") + key + "=";
+    const size_t at = blob.find(tag);
+    if (at == std::string::npos) return {};
+    const size_t start = at + tag.size();
+    const size_t end = blob.find_first_of(" \r\n", start);
+    return blob.substr(start, end == std::string::npos ? end : end - start);
+}
+
+/* The profile-default tuning: every knob at its "keep the default"
+ * sentinel. A zero-initialised ucodec_sw_tuning is NOT this - it asks
+ * for lookahead 0 and bframes 0. */
+static ucodec_sw_tuning default_tuning() {
+    ucodec_sw_tuning t{};
+    t.lookahead = -1;
+    t.bframes = -1;
+    return t;
+}
+
+/* Low latency promises one packet per submitted picture. x265 frame
+ * threads pipeline pictures (a budget of 2 delivered 0 of 240 pictures
+ * in their own call), so anything above 1 is refused whole; 1 is the
+ * profile's own shape and keeps the contract. */
+TEST(EncoderRam, HevcLowLatencyRefusesFrameThreadsAboveOne) {
+    ucodec_encoder* e = make_enc("hevc", 320, 240, 800000,
+                                 /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning pipelined = default_tuning();
+    pipelined.threads = 2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(e, &pipelined));
+    pipelined.threads = 64;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(e, &pipelined));
+
+    ucodec_sw_tuning single = default_tuning();
+    single.threads = 1;
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &single));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    for (int i = 0; i < 10; ++i) {
+        sink.clear();
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                            &sink));
+        EXPECT_GE(sink.packets.size(), 1u)
+            << "frame " << i << " must be delivered in its own call";
+        for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+    }
+    ucodec_encoder_destroy(e);
+}
+
+/* The budget is an upper bound. x265 cannot open more than
+ * X265_MAX_FRAME_THREADS (16): its encoder_open() fails above that, and
+ * the first shape of the setter closed the working encoder before the
+ * failure, leaving a session that failed every encode. */
+TEST(EncoderRam, HevcThreadBudgetIsCappedAtTheEngineMaximum) {
+    ucodec_encoder* e = make_enc("hevc", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t = default_tuning();
+    t.threads = 200;
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 6, &sink));
+    EXPECT_EQ("16", x265_sei_option(sink.packets, "frame-threads"));
+    EXPECT_EQ(6u, decode_sw_stream("hevc", sink.packets).size());
+    ucodec_encoder_destroy(e);
+}
+
+/* Recording leaves the frame-thread count to x265's automatic choice
+ * capped by the frame-pool budget (at most 8); an explicit budget is
+ * honoured exactly. Either way the stream stays frame-exact. */
+TEST(EncoderRam, HevcRecordingFrameThreadsFollowTheBudget) {
+    ucodec_encoder* e = make_enc("hevc", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 6, &sink));
+    const int automatic =
+        std::atoi(x265_sei_option(sink.packets, "frame-threads").c_str());
+    EXPECT_GE(automatic, 1);
+    EXPECT_LE(automatic, 8) << "recording frame threads exceed the budget";
+    /* x265 documents its automatic choice as 2..6 by CPU core count (4 on
+     * a 16-core machine): the recording default must not stay at the old
+     * single frame thread. */
+    if (std::thread::hardware_concurrency() >= 8) {
+        EXPECT_GE(automatic, 2) << "recording must use x265's automatic "
+                                   "frame-thread count";
+    }
+    EXPECT_EQ(6u, decode_sw_stream("hevc", sink.packets).size());
+    ucodec_encoder_destroy(e);
+
+    ucodec_encoder* explicit_budget = make_enc("hevc", 320, 240, 800000,
+                                               /*low_latency=*/0);
+    ASSERT_NE(nullptr, explicit_budget);
+    ucodec_sw_tuning t = default_tuning();
+    t.threads = 2;
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_set_sw_tuning(explicit_budget, &t));
+    ucodec_test::PacketSink two;
+    ASSERT_EQ(UCODEC_OK, encode_n(explicit_budget, &yuv, 6, &two));
+    EXPECT_EQ("2", x265_sei_option(two.packets, "frame-threads"));
+    EXPECT_EQ(6u, decode_sw_stream("hevc", two.packets).size());
+    ucodec_encoder_destroy(explicit_budget);
+}
+
+/* SVT-AV1 opens its thread groups at create, so its logical-processor
+ * count is visible as OS threads: 4 logical processors run ~170 threads
+ * at 320x240, 16 run ~350 (the encoder spawns one group per picture
+ * row band on top of the look-ahead and rate-control pools). The
+ * recording default is bounded (kSvtRecordingMaxLogicalProcessors = 4):
+ * it must run on strictly fewer threads than an explicit 16. */
+TEST(EncoderRam, Av1RecordingLogicalProcessorsAreBounded) {
+    const int base = task_count();
+    ASSERT_GE(base, 1);
+    ucodec_encoder* bounded = make_enc("av1", 320, 240, 800000,
+                                       /*low_latency=*/0);
+    ASSERT_NE(nullptr, bounded);
+    const int bounded_tasks = task_count();
+    EXPECT_GT(bounded_tasks, base) << "SVT-AV1 opens its pools at create";
+    ucodec_encoder_destroy(bounded);
+    ASSERT_TRUE(wait_for_task_count(base));
+
+    ucodec_encoder* sixteen = make_enc("av1", 320, 240, 800000,
+                                       /*low_latency=*/0);
+    ASSERT_NE(nullptr, sixteen);
+    ucodec_sw_tuning t = default_tuning();
+    t.threads = 16;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(sixteen, &t));
+    const int sixteen_tasks = task_count();
+    ucodec_encoder_destroy(sixteen);
+    EXPECT_LT(bounded_tasks, sixteen_tasks)
+        << "recording default " << bounded_tasks << " threads vs "
+        << sixteen_tasks << " with an explicit 16";
+}
+
+/* SVT-AV1: preset (enc_mode) and threads (logical processors) are its
+ * real knobs; the frame-exact round trips prove the reopened session
+ * encodes on both profiles. */
+TEST(EncoderRam, Av1TuningPresetAndThreadsApply) {
+    ucodec_encoder* e = make_enc("av1", 320, 240, 800000,
+                                 /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t = default_tuning();
+    t.preset = "12";
+    t.threads = 1;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 10, &sink));
+    EXPECT_EQ(10u, decode_sw_stream("av1", sink.packets).size());
+    ucodec_encoder_destroy(e);
+
+    ucodec_encoder* rec = make_enc("av1", 320, 240, 800000,
+                                   /*low_latency=*/0);
+    ASSERT_NE(nullptr, rec);
+    ucodec_sw_tuning recording = default_tuning();
+    recording.threads = 2;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(rec, &recording));
+    ucodec_test::PacketSink rec_sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(rec, &yuv, 10, &rec_sink));
+    EXPECT_EQ(10u, decode_sw_stream("av1", rec_sink.packets).size());
+    ucodec_encoder_destroy(rec);
+}
+
+/* SVT-AV1 has no lookahead or B-frame knob: its GOP shape is fixed by
+ * pred_structure/hierarchical_levels and a short look_ahead_distance
+ * changes the encode shape (see the engine comment). A recording session
+ * asking for either is refused whole; unknown presets are INVALID_ARG;
+ * the session stays usable after every refusal. */
+TEST(EncoderRam, Av1TuningRefusesLookaheadAndBframes) {
+    ucodec_encoder* e = make_enc("av1", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t = default_tuning();
+    t.lookahead = 0;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_set_sw_tuning(e, &t));
+    t = default_tuning();
+    t.bframes = 0;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_set_sw_tuning(e, &t));
+    t = default_tuning();
+    t.bframes = 2;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_set_sw_tuning(e, &t));
+    /* A zero-initialised struct asks for lookahead 0 and bframes 0: on
+     * this engine that is a missing knob, whatever else it names. */
+    t = ucodec_sw_tuning{};
+    t.preset = "14";
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_set_sw_tuning(e, &t));
+    t = default_tuning();
+    t.preset = "14";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(e, &t));
+    t = default_tuning();
+    t.preset = "fast";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(e, &t));
+
+    t = default_tuning();
+    t.threads = 1;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 6, &sink));
+    EXPECT_EQ(6u, decode_sw_stream("av1", sink.packets).size());
+    ucodec_encoder_destroy(e);
+
+    /* A low-latency session already encodes without lookahead or B
+     * pictures: asking for 0 there is vacuous, not a missing knob. */
+    ucodec_encoder* ll = make_enc("av1", 320, 240, 800000,
+                                  /*low_latency=*/1);
+    ASSERT_NE(nullptr, ll);
+    ucodec_sw_tuning none{}; /* zero-initialised: lookahead 0, bframes 0 */
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(ll, &none));
+    ucodec_encoder_destroy(ll);
+}
+
+/* libvpx VP9: preset (cpu-used), threads and lookahead apply on the
+ * recording profile; VP9 has no consecutive-B-frame knob; a low-latency
+ * thread budget keeps one packet per submitted picture. */
+TEST(EncoderRam, Vp9TuningPresetThreadsAndLookaheadApply) {
+    ucodec_encoder* e = make_enc("vp9", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t = default_tuning();
+    t.preset = "7";
+    t.threads = 2;
+    t.lookahead = 5;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 20, &sink));
+    EXPECT_EQ(20u, decode_sw_stream("vp9", sink.packets).size());
+    ucodec_encoder_destroy(e);
+
+    ucodec_encoder* tuned = make_enc("vp9", 320, 240, 800000,
+                                     /*low_latency=*/0);
+    ASSERT_NE(nullptr, tuned);
+    /* A positive B-frame count is a knob libvpx does not have; unknown
+     * presets are INVALID_ARG. Every refusal leaves the session intact
+     * (the refusals come first: tuning is an open property). */
+    t = default_tuning();
+    t.bframes = 2;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              ucodec_encoder_set_sw_tuning(tuned, &t));
+    t = default_tuning();
+    t.preset = "9";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(tuned, &t));
+    t = default_tuning();
+    t.preset = "-1";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(tuned, &t));
+    /* VP9 never reorders: 0 B-frames is vacuously true, and 0 lookahead
+     * is a real knob here (no alt-ref, nothing held back): the recording
+     * session then delivers every picture in its own call, like the
+     * low-latency profile. */
+    t = ucodec_sw_tuning{}; /* zero-initialised: lookahead 0, bframes 0 */
+    t.threads = 2;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(tuned, &t));
+    ucodec_test::PacketSink no_lookahead;
+    for (int i = 0; i < 8; ++i) {
+        const size_t before = no_lookahead.packets.size();
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(tuned, &yuv.frame,
+                                                       PacketSink::cb,
+                                                       &no_lookahead));
+        EXPECT_GT(no_lookahead.packets.size(), before)
+            << "lookahead 0: picture " << i << " must not be held back";
+    }
+    ASSERT_EQ(UCODEC_OK,
+              ucodec_encoder_flush(tuned, PacketSink::cb, &no_lookahead));
+    EXPECT_EQ(8u, decode_sw_stream("vp9", no_lookahead.packets).size());
+    ucodec_encoder_destroy(tuned);
+
+    ucodec_encoder* ll = make_enc("vp9", 320, 240, 800000,
+                                  /*low_latency=*/1);
+    ASSERT_NE(nullptr, ll);
+    ucodec_sw_tuning threads = default_tuning();
+    threads.threads = 2;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(ll, &threads));
+    ucodec_test::PacketSink per_frame;
+    for (int i = 0; i < 8; ++i) {
+        per_frame.clear();
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(ll, &yuv.frame,
+                                                        PacketSink::cb,
+                                                        &per_frame));
+        EXPECT_GE(per_frame.packets.size(), 1u)
+            << "frame " << i << " must be delivered in its own call";
+    }
+    ucodec_encoder_destroy(ll);
 }

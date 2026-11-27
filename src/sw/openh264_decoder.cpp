@@ -24,6 +24,19 @@
  * pinned by VaDirectCrossval.PeriodicIdrSoftwareLegDecodesEveryFrame
  * and ...PeriodicIdrBFrameStreamDecodesEveryFrame).
  *
+ * Threads (P1-7): this engine has no thread knob on purpose and answers
+ * UCODEC_ERR_UNSUPPORTED from ucodec_decoder_set_threads(). OpenH264
+ * 2.3.1 does export DECODER_OPTION_NUM_OF_THREADS, but it is not a
+ * usable one (measured 2026-11-27, 720p/1080p x264 streams):
+ *  - the option must be set before Initialize(); called after it - or
+ *    once decoding started - SetOption() crashes with SIGSEGV;
+ *  - threaded output is not reproducible: with 4 threads two runs of the
+ *    same stream differed in 3 frames (Y plane blocks, max |diff| 120),
+ *    and every threaded run differs from the single-threaded decode in
+ *    every frame. Pixel-exact cross validation against it would flake
+ *    and pictures would corrupt at random. The single-threaded decode
+ *    is bit-stable run to run. See docs/TECH-DEBT.md.
+ *
  * states: DECODING_STATE is a bitmask of *recoverable* stream
  * conditions (dsFramePending, dsRefLost, dsBitstreamError,
  * dsNoParamSets, dsDataErrorConcealed, ...) plus a few hard failures.

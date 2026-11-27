@@ -23,6 +23,7 @@
 
 #include "../common/codec_table.h"
 #include "../common/uc_log.h"
+#include "sw_profile.h"
 
 #include <svt-av1/EbSvtAv1Enc.h>
 #include <svt-av1/EbSvtAv1Metadata.h>
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ucodec {
@@ -310,6 +312,53 @@ public:
         return UCODEC_OK;
     }
 
+    /* P1-7: the knobs SVT-AV1 actually has are the preset (enc_mode)
+     * and the logical processors (threads). It has no lookahead or
+     * consecutive-B-frame knob in this integration: the prediction
+     * structure is pred_structure + hierarchical_levels, and cutting
+     * look_ahead_distance below the mini-GOP changes the encode shape
+     * rather than trading quality (1080p preset 6, 4 logical processors:
+     * 23 fps with the default / 32 / 40 frames, 13 fps with 20 or less
+     * and a different tool set - measured 2026-11-27). A recording
+     * session that asks for either is refused whole; a low-latency
+     * session already encodes without lookahead or B pictures, so
+     * asking for 0 there is vacuous and accepted. */
+    ucodec_status set_sw_tuning(const SwTuning& tuning) override {
+        if (submitted_frames_)
+            return fail(nullptr, UCODEC_ERR_INVALID_ARG,
+                        "svt-av1 session already coded pictures");
+        const bool recording = !cfg_.low_latency;
+        if (tuning.lookahead > 0 || (recording && tuning.lookahead == 0) ||
+            tuning.bframes > 0 || (recording && tuning.bframes == 0)) {
+            err_ = "svt-av1 has no lookahead/bframes knob (pred_structure "
+                   "and hierarchical_levels fix the GOP shape)";
+            ULOG_INFO("svt-av1-direct: %s", err_.c_str());
+            return UCODEC_ERR_UNSUPPORTED;
+        }
+        int mode = 0;
+        if (!tuning.preset.empty() &&
+            (!sw::parse_decimal(tuning.preset, &mode) ||
+             mode > sw::kSvtMaxEncMode)) {
+            err_ = "svt-av1 preset is the enc_mode 0.." +
+                   std::to_string(sw::kSvtMaxEncMode);
+            ULOG_WARN("svt-av1-direct: %s", err_.c_str());
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        const SwTuning previous = cfg_.sw_tuning;
+        cfg_.sw_tuning = tuning;
+        close_session();
+        std::string reason;
+        if (open_session(&reason) != UCODEC_OK) {
+            /* The previous shape goes back so the next submission (which
+             * reopens a closed session) runs the shape that was accepted
+             * before this call. */
+            cfg_.sw_tuning = previous;
+            return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                        "svt-av1 tuning reopen failed: " + reason);
+        }
+        return UCODEC_OK;
+    }
+
 private:
     struct Pending {
         std::vector<uint8_t> buffer;
@@ -317,14 +366,52 @@ private:
         EbBufferHeaderType header{};
     };
 
-    int preset() {
+    /* Engine enc_mode: a session tuning preset (P1-7, the decimal
+     * enc_mode "0".."13") replaces the codec row's preset. The tuning
+     * was validated when it was accepted; an unparsable value here is a
+     * caller bug surfaced as a create failure (the P1-3 rebuild hands
+     * EncConfig to a fresh engine). */
+    ucodec_status preset(int* mode, std::string* why) {
+        if (cfg_.sw_tuning.has && !cfg_.sw_tuning.preset.empty()) {
+            if (!sw::parse_decimal(cfg_.sw_tuning.preset, mode) ||
+                *mode > sw::kSvtMaxEncMode) {
+                *why = "svt-av1 tuning preset is not an enc_mode 0.." +
+                       std::to_string(sw::kSvtMaxEncMode);
+                return UCODEC_ERR_INVALID_ARG;
+            }
+            return UCODEC_OK;
+        }
         const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
                                                 : desc_->sw_rec_opts;
         for (; o && *o; o += 2) {
-            if (std::strcmp(o[0], "preset") == 0)
-                return std::atoi(o[1]);
+            if (std::strcmp(o[0], "preset") == 0) {
+                *mode = std::atoi(o[1]);
+                return UCODEC_OK;
+            }
         }
-        return cfg_.low_latency ? 10 : 6;
+        *mode = cfg_.low_latency ? 10 : 6;
+        return UCODEC_OK;
+    }
+
+    /* P1-7 logical processors. A session budget (tuning.threads) is an
+     * upper bound SVT applies itself (4..256 all open, measured);
+     * UCODEC_ENC_THREADS keeps its process override role. Without
+     * either, low latency leaves the choice to SVT (0) and recording is
+     * bounded by kSvtRecordingMaxLogicalProcessors: SVT's memory steps
+     * up with every group of four logical processors while its
+     * throughput does not follow (1080p preset 6, moving content,
+     * interleaved A/B on a 16-core desktop: 12.9 fps / 2.54 GB at 16,
+     * 12.3 fps / 1.44 GB at 4; 4K peak 6.4 GB -> 3.6 GB). */
+    int logical_processors() const {
+        if (cfg_.sw_tuning.has && cfg_.sw_tuning.threads > 0)
+            return cfg_.sw_tuning.threads;
+        if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
+            return std::max(0, std::atoi(t));
+        if (cfg_.low_latency) return 0;
+        unsigned cores = std::thread::hardware_concurrency();
+        if (cores == 0) cores = 1;
+        return static_cast<int>(
+            std::min<unsigned>(cores, sw::kSvtRecordingMaxLogicalProcessors));
     }
 
     /* One SVT session = one open encoder. P1-1 restarts it in place (a
@@ -337,7 +424,13 @@ private:
             return fail(reason, UCODEC_ERR_SW_FAILED,
                         "svt_av1_enc_init_handle failed");
         }
-        config.enc_mode = static_cast<int8_t>(preset());
+        int enc_mode = 0;
+        {
+            std::string why;
+            const ucodec_status pst = preset(&enc_mode, &why);
+            if (pst != UCODEC_OK) return fail(reason, pst, why);
+        }
+        config.enc_mode = static_cast<int8_t>(enc_mode);
         config.source_width = static_cast<uint32_t>(cfg_.width);
         config.source_height = static_cast<uint32_t>(cfg_.height);
         config.frame_rate_numerator = static_cast<uint32_t>(cfg_.fps);
@@ -358,9 +451,8 @@ private:
                                     ? SVT_AV1_PRED_LOW_DELAY_P
                                     : SVT_AV1_PRED_RANDOM_ACCESS;
         config.hierarchical_levels = cfg_.low_latency ? 0 : 5;
-        if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
-            config.logical_processors =
-                static_cast<uint32_t>(std::max(0, std::atoi(t)));
+        config.logical_processors =
+            static_cast<uint32_t>(logical_processors());
         config.channel_id = 0;
         config.active_channel_count = 1;
         /* P1-6: AV1 carries the raw H.273 triple in the sequence header

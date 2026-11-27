@@ -9,9 +9,21 @@
  * param default_preset from the codec row (ultrafast+zerolatency /
  * medium), ABR rc with kbps bitrate, vbvMaxBitrate 0 (rc_max_rate unset),
  * bRepeatHeaders = 1 (no GLOBAL_HEADER), keyint/bframes from the
- * session, I420 8/10-bit, frameNumThreads = UCODEC_ENC_THREADS or the
- * wrapper's 1. x265 NAL payloads are Annex-B and are delivered
- * verbatim; pts rides the picture's userData round-trip.
+ * session, I420 8/10-bit. x265 NAL payloads are Annex-B and are
+ * delivered verbatim; pts rides the picture's userData round-trip.
+ *
+ * P1-7 frame threads. Low latency keeps the wrapper's frameNumThreads
+ * = 1: x265 frame threads pipeline pictures, so a count above 1 holds
+ * the current picture back until later calls (a 1080p zerolatency
+ * session with 2 frame threads delivered 0 of 240 pictures in their
+ * own call, measured 2026-11-27) - the low-latency contract forbids
+ * it. Recording sessions start from x265's own automatic count
+ * (frameNumThreads = 0) capped by the recording frame-pool budget
+ * (init): interleaved A/B on a 16-core desktop, 1 -> 4 frame threads
+ * took 1080p recording from 42 to 62 fps and 4K from 11.5 to 16 fps,
+ * with ~8 resident frames per extra frame thread. A session budget
+ * (ucodec_encoder_set_sw_tuning)
+ * or UCODEC_ENC_THREADS replaces both defaults.
  *
  * P1-7 tuning: the recording shape (preset, threads, lookahead,
  * bframes) can be overridden per session through
@@ -35,9 +47,11 @@
 
 #include "../common/codec_table.h"
 #include "../common/uc_log.h"
+#include "sw_profile.h"
 
 #include <x265.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -76,11 +90,7 @@ public:
         std::string why;
         if (!build_params(&why))
             return fail(reason, UCODEC_ERR_SW_FAILED, why);
-        encoder_ = api_->encoder_open(params_);
-        if (!encoder_) {
-            return fail(reason, UCODEC_ERR_SW_FAILED,
-                        "x265_encoder_open failed");
-        }
+        if (!open_encoder(reason, "x265_encoder_open failed")) return UCODEC_ERR_SW_FAILED;
         return UCODEC_OK;
     }
 
@@ -134,9 +144,7 @@ public:
         p->sourceHeight = cfg_.height;
         p->fpsNum = cfg_.fps;
         p->fpsDenom = 1;
-        p->frameNumThreads = env_threads();
-        if (cfg_.sw_tuning.has && cfg_.sw_tuning.threads > 0)
-            p->frameNumThreads = cfg_.sw_tuning.threads;
+        p->frameNumThreads = frame_threads();
         /* Wrapper parses keyint/bframes from the session (libx265.c):
          * gop_size/max_b_frames - the SW wrapper sets 0/3. CSP comes
          * from the pixel format (I420 8-bit). */
@@ -219,6 +227,15 @@ public:
             err_ = "x265 session already coded pictures";
             return UCODEC_ERR_INVALID_ARG;
         }
+        /* One packet per submitted picture is the low-latency contract;
+         * x265 frame threads pipeline pictures (see the file comment),
+         * so a budget above 1 cannot be honoured there. The session is
+         * left untouched. */
+        if (cfg_.low_latency && tuning.threads > 1) {
+            err_ = "x265 frame threads above 1 delay low-latency delivery";
+            ULOG_WARN("x265-direct: %s", err_.c_str());
+            return UCODEC_ERR_INVALID_ARG;
+        }
         const SwTuning previous = cfg_.sw_tuning;
         cfg_.sw_tuning = tuning;
         std::string why;
@@ -231,10 +248,12 @@ public:
             api_->encoder_close(encoder_);
             encoder_ = nullptr;
         }
-        encoder_ = api_->encoder_open(params_);
-        if (!encoder_)
-            return fail(nullptr, UCODEC_ERR_SW_FAILED,
-                        "x265_encoder_open(tuning reopen) failed");
+        /* build_params() rebuilt params_ from the session config, so the
+         * frame-thread budget has to be applied again (open_encoder). */
+        if (!open_encoder(nullptr,
+                          "x265_encoder_open(tuning reopen) failed")) {
+            return UCODEC_ERR_SW_FAILED;
+        }
         return UCODEC_OK;
     }
 
@@ -376,6 +395,47 @@ public:
 private:
     static int64_t kbps(int64_t bps) {
         return bps / 1000 > 0 ? bps / 1000 : 1; /* x265 field is kbit/s */
+    }
+
+    /* Opens params_ and keeps the recording default inside the frame-pool
+     * budget. frameNumThreads = 0 is x265's own automatic choice: ask
+     * the open encoder what it resolved to (x265_encoder_parameters
+     * reports the live value) and reopen with the budget's count when
+     * the automatic one exceeds the recording frame-pool budget. Only
+     * the recording default takes that path (the low-latency profile and
+     * session budgets carry explicit counts); the read-back uses a
+     * scratch object so params_ keeps its exact shape and every later
+     * reopen (colour, bitrate restart) resolves the same automatic count
+     * again. Fails through fail() with `what`; the session is then
+     * closed and the next submission retries the open. */
+    bool open_encoder(std::string* reason, const char* what) {
+        encoder_ = api_->encoder_open(params_);
+        if (!encoder_) {
+            fail(reason, UCODEC_ERR_SW_FAILED, what);
+            return false;
+        }
+        if (params_->frameNumThreads == 0) {
+            int resolved = 0;
+            if (x265_param* live = api_->param_alloc()) {
+                api_->encoder_parameters(encoder_, live);
+                resolved = live->frameNumThreads;
+                api_->param_free(live);
+            }
+            const int budget =
+                sw::recording_frame_threads(cfg_.width, cfg_.height);
+            if (resolved > budget) {
+                api_->encoder_close(encoder_);
+                encoder_ = nullptr;
+                params_->frameNumThreads = budget;
+                encoder_ = api_->encoder_open(params_);
+                if (!encoder_) {
+                    fail(nullptr, UCODEC_ERR_SW_FAILED,
+                         "x265_encoder_open(frame-thread budget) failed");
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /* P1-6: raw H.273/SEI values in, x265 VUI + HDR10 SEI fields out.
@@ -520,14 +580,23 @@ private:
                    pic_out.dts, key ? 1 : 0, user);
     }
 
-    int env_threads() {
-        /* Wrapper-effective resolution (E2 evidence): the generic
-         * encoder layer resolves an unset thread count to 1 before the
-         * libx265 wrapper sees it - frame-threads=1 in the SEI string.
-         * UCODEC_ENC_THREADS honors explicit values (perf gate: 1). */
+    /* P1-7: frame threads for the parameter object.
+     *  - a session budget (tuning.threads) is an upper bound and is
+     *    capped at X265_MAX_FRAME_THREADS: x265 refuses to open above
+     *    its maximum (17 returns NULL, measured), and the first shape of
+     *    this setter closed the working encoder before that failure.
+     *  - UCODEC_ENC_THREADS keeps its historic process override (the
+     *    wrapper's "frame-threads=1" shape was the unset default).
+     *  - otherwise the low-latency profile keeps 1 and the recording
+     *    profile leaves the choice to x265 (0), which init() caps by the
+     *    frame-pool budget. */
+    int frame_threads() const {
+        if (cfg_.sw_tuning.has && cfg_.sw_tuning.threads > 0)
+            return std::min(cfg_.sw_tuning.threads, sw::kX265MaxFrameThreads);
         if (const char* t = ::getenv("UCODEC_ENC_THREADS"))
-            if (std::atoi(t) > 0) return std::atoi(t);
-        return 1;
+            if (std::atoi(t) > 0)
+                return std::min(std::atoi(t), sw::kX265MaxFrameThreads);
+        return cfg_.low_latency ? 1 : 0;
     }
 
     ucodec_status fail(std::string* reason, ucodec_status st,

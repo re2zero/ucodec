@@ -89,7 +89,10 @@ src/dmabuf/                    EGLImage 导入辅助（独立 .so）
    持有到回调返回，调用方不得 close。`extradata` 在 create 时拷贝。
 8. **线程**：`ucodec_probe` 每进程一次（`call_once` 缓存）；同一
    encoder/decoder handle 不得并发调用；不同 handle 之间库不做全局串行化，
-   调用方负责共享资源同步。
+   调用方负责共享资源同步。软件引擎的 worker 线程数是每会话可配置的
+   上限（`ucodec_encoder_set_sw_tuning` / `ucodec_decoder_set_threads`，
+   首帧/首包前；录屏档位的默认按帧池预算有界），线程数不改变解码结果；
+   引擎细节与实测见 `DESIGN-ENGINES.md` 5.5。
 9. **版本**：公共头版本宏与 CMake `project(VERSION)` 在 configure 期强校验；
    版本号变更由发布决策拍板，修复提交不自动 bump。
 10. **色彩元数据引擎无关**：编码描述在首帧前绑定到会话（引擎参数集/头

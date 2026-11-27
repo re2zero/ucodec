@@ -107,9 +107,9 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | # | 名称 | 层 | 硬件要求 | 期望 |
 |---|---|---|---|---|
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
-| 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe`/`set_bitrate` = `UNSUPPORTED`；`set_bitrate` 越界（0/负/2^31/INT64_MAX）与销毁后句柄 → `INVALID_ARG` |
-| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**软件编码调参（P1-7）**（首帧前 preset/threads/lookahead/bframes 生效且回环帧数一致、未知 preset 不改形状、首帧后拒绝、LL 拒绝前视/B 帧、越界值与空 preset 拒绝、x265 重开参数对象、录屏档位 720p 帧池上限）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
-| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k`；**运行期 `UNSUPPORTED` 续链**（注入：hw→下一引擎重试同包并逐像素对纯软件参考、参数集前缀重放、LP 会话重试转换后字节；SW 尾/禁止 SW/首帧后拒绝三条不续链边界） |
+| 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe`/`set_bitrate`/`set_sw_tuning` = `UNSUPPORTED`、解码槽默认无线程旋钮；`set_bitrate` 越界（0/负/2^31/INT64_MAX）与销毁后句柄 → `INVALID_ARG`；`ucodec_decoder_set_threads` 的 NULL/越界（-1/257/INT32_MAX）与销毁后句柄 → `INVALID_ARG` |
+| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**软件编码调参（P1-7）**（首帧前 preset/threads/lookahead/bframes 生效且回环帧数一致、未知 preset 不改形状、首帧后拒绝、LL 拒绝前视/B 帧、越界值与空 preset 拒绝、x265 重开参数对象、录屏档位 720p 帧池上限）；**线程预算（P1-7）**（x265 低延迟 `threads>1` → `INVALID_ARG` 且逐帧出包/dts==pts 保持；x265 `threads=200` 钳到 16 且会话不坏，SEI `frame-threads=` 断言；录屏默认 = x265 自动值且 ≤ 8；SVT-AV1 preset/threads 生效、`lookahead`/`bframes` → `UNSUPPORTED`、非法 preset → `INVALID_ARG`、录屏默认线程数严格少于显式 16；libvpx preset/threads/lookahead 生效、`lookahead=0` 逐帧出包、`bframes>0` → `UNSUPPORTED`）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
+| 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k`；**运行期 `UNSUPPORTED` 续链**（注入：hw→下一引擎重试同包并逐像素对纯软件参考、参数集前缀重放、LP 会话重试转换后字节；SW 尾/禁止 SW/首帧后拒绝三条不续链边界）；**线程预算（P1-7）**（契约：越界/销毁后/首包后/仅 flush 后 → `INVALID_ARG`、同值幂等；OpenH264 与硬件会话 → `UNSUPPORTED` 且会话可用；libde265 预算 1/2/40(→32)/0 的 worker 数、默认 `min(cpu,4)`、会话预算优先于 `UCODEC_DEC_THREADS`、销毁后线程归零；任意预算下画面逐像素一致（libde265 在 `HeapFillScope` 下、dav1d、libvpx）；dav1d `threads=1` 当次调用内出帧；**libvpx 解码失败无 detail 不崩**） |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提；拆除仍编码中的会话前按 NVENC API 契约 EOS flush，ASan+RTX 5090 抓到的 `nvEncDestroyEncoder` 内驱动 SEGV）；**AV1 8/10-bit 回环**（创建位深 + 序列头 `high_bitdepth`/Main profile 断言 + dav1d 解码逐帧 PSNR；P010 与 YUV420P10 输入交替；RTX 5090）；无硬件 SKIP |
 | 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变）；**运行期形状拒绝不跳软件**（注入：路径不变、reason 含 `dmabuf output has no software hop`、触发包未被消费） |
 | 7 | `packet_formats` | unit | 无 | Annex-B/LP 等价；畸形 extradata |
@@ -119,7 +119,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 14 | `va_hevc_host` | host | 无 | VPS/SPS/PPS/DPB/RPS + 语料 |
 | 15 | `va_vp9_host` | host | 无 | 未压缩头/ref 环/超帧 + 语料（altref 用 2-pass 才真出隐藏 ARF 子帧） |
 | 16 | `va_direct_crossval` | crossval | VAAPI | VA vs SW 逐像素/PTS；10-bit/dmabuf；show_existing 向量显示序 0..N-1；VA 编码关键帧请求（h264/hevc 目标帧 key + VA VLD 回环）；动态码率（h264/hevc 窗口跟随、无额外 IDR、VA VLD 回环）；**运行期回退**（h264/hevc LL 混合流 VA VLD 回环；h264 录屏 dts 偏移 +2，混合流逐像素对 OpenH264）；**跨 SPS 拼接**（h264 20 帧逐像素、hevc 同族）；**GOP 中 SPS 变化延迟重建**（无 IDR 锚点不丢帧、与无变化基线逐像素一致）；**周期 IDR+B 帧流**（keyint=5/bframes=3，SW 腿 20 帧唯一/显示序，VA 腿逐像素对 SW；TD-30，ffmpeg 6.1 仲裁） |
-| 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1）；**AV1 8/10-bit**（SVT 语料、逐 temporal unit 喂入；cuvid 交付 NV12/P010 对 dav1d 逐像素；序列头位深断言；RTX 5090；TD-04） |
+| 17 | `nvenc_crossval` | crossval | NVENC/NVDEC | cuvid vs SW 逐像素/PTS；h264/hevc bframes=3 显示序 PTS（0..N-1）；**AV1 8/10-bit**（SVT 语料、逐 temporal unit 喂入；cuvid 交付 NV12/P010 对 dav1d 逐像素；序列头位深断言；RTX 5090；TD-04）；**越界色度**（4:2:2 10-bit 语料先按 SPS 断言 Main422-10，再要求硬件会话 `UNSUPPORTED`、0 帧） |
 | 18 | `perf_encode_1080p` | perf | 无 | x264 单线程 ≥60 FPS |
 | 19 | `egl_import` | unit | EGL/GBM/VAAPI | dmabuf→EGL 纹理；无显示 SKIP |
 | 20 | `e2e_encode_ram` | e2e | 无 | 编码→容器→可播；帧数精确 |
@@ -153,26 +153,37 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-27 会话 38 实测）**
+**当前基线（2026-11-27 会话 39 实测）**
 
 - `build-all`（Werror）：33/33 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
   未编入时 `nvenc_*` 同样自跳过。`uc-test-color-info` 14/14；
-  `uc-test-encoder-ram` 44/44。
-- `build-nv` 串行：33/33（P600 与 RTX 5090，同一 SKIP）；
-  `uc-test-encoder-ram` 44/44；`uc-test-nvenc` **20/20**
-  （P600：AV1 两例因无 AV1 NVENC 诚实 SKIP；RTX 5090：20/20 全跑），
+  `uc-test-encoder-ram` 58/58；`uc-test-decoder-ram` 39/39；
+  `uc-test-api` 19/19。
+- `build-nv` 串行（P600，Werror）：33/33（同一 SKIP）；
+  `uc-test-encoder-ram` 58/58、`uc-test-decoder-ram` 39/39、
+  `uc-test-api` 19/19；`uc-test-nvenc` **18/20**（AV1 两例因无 AV1
+  NVENC 诚实 SKIP：`Av1EightBitRoundtrip`/`Av1TenBitRoundtrip`），
   含 `HevcTenBitRoundtrip`（HEVC Main10 NVENC→de265 软解，SPS
   `profile_idc=2`/`bit_depth=10` 断言，P010 与 YUV420P10 输入交替）、
-  `Av1EightBitRoundtrip` / `Av1TenBitRoundtrip`（AV1 Main 序列头位深
-  + dav1d 解码逐帧 PSNR）与 P1-6 的三个色彩用例（SDR h264/hevc 回环、
-  HDR10 拒绝、注入运行期回退后续传段描述仍在）。`uc-test-crossval-nv`
-  **7/7**（RTX 5090；P600 上 AV1 两例 SKIP），新增
-  `Av1TenBitDecodePixelExact` / `Av1EightBitDecodePixelExact`
-  （cuvid 对 dav1d 逐像素，P010/NV12 交付面）。`RESOURCE_LOCK "gpu"`
-  保证 `-jN` 不并发压设备；P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相
-  会因 `cuvidCreateDecoder` 会话创建失败而门禁失败（设备负载，非产品路径
+  P1-6 的三个色彩用例（SDR h264/hevc 回环、HDR10 拒绝、注入运行期回退
+  后续传段描述仍在）与 P1-7 的录屏/低延迟线程契约（见 §4.3）。
+  `uc-test-crossval-nv` **5/7**（AV1 两例 SKIP，与 `nvenc` 同因）。
+- `build-nv` RTX 5090（`UCODEC_REQUIRE_HW=nv`，Werror）：33/33（同一
+  SKIP）；`uc-test-nvenc` **20/20**；`uc-test-crossval-nv` **7/7**；
+  `uc-test-encoder-ram` 58/58、`uc-test-decoder-ram` 39/39、
+  `uc-test-api` 19/19、`uc-test-color-info` 14/14。**越界色度用例的语料
+  口径**：4:2:2 10-bit 语料过去用文本 profile 名 `main422-10`，发行版
+  x265 3.5 的 `param_parse` 拒绝该名字（返回 -1），语料生成失败 →
+  `OutOfContractChromaIsUnsupported` 在 P600/RTX 上**一直自跳过**；
+  此前按“测试数”记成的 crossval 7/7 是计数口径高报。现在语料只给
+  I422+10-bit（x265 自行推导 profile），并在请求硬件会话前从码流 SPS
+  断言 `profile_idc=4`、`chroma_format_idc=2`、位深 10 后才要求
+  `UNSUPPORTED` 且 0 帧。修复后真跑：RTX 7/7、P600 5/7（AV1 两例仍
+  SKIP）、RTX ASan 7/7。`RESOURCE_LOCK "gpu"` 保证 `-jN` 不并发压设备；
+  P600 桌面同时占 GPU 时 `soak_ra` 的 churn 相会因
+  `cuvidCreateDecoder` 会话创建失败而门禁失败（设备负载，非产品路径
   缺陷；会话 37 首跑一次、复跑 33/33）。RTX 5090 的轮次更快
   （~0.36 s/轮），churn 改为每轮销毁后的固定点采样、外部监视器 0.2 s
   采样；2 s 采样会与轮次相位混叠，把轮内 fd 17..64 的摆动误判为
@@ -182,15 +193,26 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   复跑为 266→137 MB，按设备负载规则以复跑定案。
 - ASan：本地 `build-asan` 全量 33/33 通过（LSan suppressions 见
   `tests/lsan-suppressions.txt`；x265 10-bit 的关闭期线程池泄漏属上游、已在
-  抑制表；`color_info` 也纳入 suppression 环境）。RTX 5090 的
-  `build-asan-nv` 在 `ASAN_OPTIONS=protect_shadow_gap=0` 下
-  `nvenc_roundtrip` 20/20、`nvenc_crossval` 7/7、`decoder_ram` 32/32
-  通过（无该选项时 CUDA `cuInit` 在 ASan 影子内存布局下返回
-  `CUDA_ERROR_OUT_OF_MEMORY`）。`soak_encode_av1` 的连续相 RSS 窗在历史
-  会话中偶发临界抖动（SVT-AV1 1.7 分配器缓存），单测/全量重跑均过。
+  抑制表；`color_info` 也纳入 suppression 环境）；`soak_encode_av1`
+  本次全量通过（34.2 s），另两次单跑也过。该门的连续相 RSS 窗在历史
+  会话中偶发临界抖动，2026-11-27 的 RSS 追踪把成因钉在构建形态上：
+  发布构建在 44 s 后平台于 416–418 MB（60 s 漂移 2.8 MB）——引擎没有
+  增长；ASan 构建的水平约 0.95 GB（P1-7 的 LP4 默认；旧 LP16 默认
+  ~1.7 GB）且峰值包络随消毒器 quarantine 缓慢爬升（120 s 约 +80 MB，
+  旧默认 24 s +236 MB），30 s 窗口的“末 1/4 最大值 − 中半最大值 ≤
+  48 MiB”在 ASan 下天然临界。本会话第一轮全量（x265 预算重构前的
+  代码）一次 53.5 MB 判红（base 954 MB → last 1008 MB）；终版代码的全量
+  通过、另两次单跑也过。两结果均记录，不当作产品路径回归。`uc-test-decoder-ram` 在 ASan 下 36/39（3 个
+  `Inject*` 故障注入用例在 ASan 构建自跳过），`encoder_ram` 58/58、
+  `api` 19/19、`color_info` 14/14。RTX 5090 的 `build-asan-nv` 在
+  `ASAN_OPTIONS=protect_shadow_gap=0` 下 `nvenc_roundtrip` 20/20、
+  `nvenc_crossval` 7/7、`encoder_ram` 58/58、`decoder_ram` 39/39、
+  `api` 19/19、`color_info` 14/14 通过（无该选项时 CUDA `cuInit` 在
+  ASan 影子内存布局下返回 `CUDA_ERROR_OUT_OF_MEMORY`）。
 - Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`，
   `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR` 指向 staged
-  向量）：全量 ctest **33/33 无 SKIP**；`uc-test-encoder-ram` 44/44；
+  向量）：全量 ctest **33/33 无 SKIP**；`uc-test-encoder-ram` 58/58；
+  `uc-test-decoder-ram` 39/39、`uc-test-api` 19/19；
   `uc-test-va-direct` 34/34，含 `Main10EncodeRoundtrip`（VA HEVC Main10
   编码→VA VLD 解码 P010 + de265 软解 YUV420P10 双路逐平面 PSNR、SPS
   Main10 断言）、`Main10DmabufInputRoundtrip`（VA 解码 dmabuf 导出
@@ -232,6 +254,58 @@ AV1 的数值同时验证了两处易错点：OBU 内 R,G,B 顺序（API 的 G,B
 重排）与 SVT `mastering_display` 的大端字节镜像/CLL 主机序差异（见
 `DESIGN-ENGINES.md` §5.4）。
 
+### 4.3 P1-7 线程预算证据（2026-11-27）
+
+门禁定义：PLAN 的 P1-7 性能表 = 1080p h264/hevc/av1 低延迟与录屏，
+**低延迟语义不回归**。量测环境：本机 16 核（4.6 GHz，governor
+`ondemand`）桌面在用（4K 显示、后台应用占 1 核），所以默认值改动一律用
+**交错 A/B**（旧形状与新形状交替各 4 轮，取中位数）；合成画面为移动窗口
+纹理（`fill_textured` 同类），码率 8 Mbps。绝对值随桌面负载浮动，只以
+同批次 A/B 为证。
+
+编码（`ucodec_encoder_set_sw_tuning`，1080p）：
+
+| 形状 | A（改动前默认） | B（当前默认） | B/A |
+|---|---|---|---|
+| hevc 录屏 preset medium | `threads=1`：41.6 fps / 415 MB | x265 自动值（4）被帧池预算封顶：62.3 fps / 490 MB | **1.50×** |
+| hevc 4K 录屏 | `threads=1`：11.5 fps / 1356 MB | 自动值：16.1 fps / 1640 MB | **1.40×** |
+| av1 录屏 preset 6 | `threads=16`（16 核上的 SVT 自动值）：12.9 fps / 2543 MB | 逻辑处理器封顶 4：12.3 fps / 1443 MB | 0.95×（噪声内），**内存 −43%** |
+| av1 4K 录屏 | `threads=16`：1.5 fps / 6380 MB | 封顶 4：2.0 fps / 3564 MB | **内存 −44%** |
+
+低延迟档位（默认不变，单轮参考值）：h264 220–245 fps、hevc 100–103 fps、
+av1 77–79 fps、vp9 125–135 fps；h264/hevc/vp9 全部 240/240 帧在提交它的
+那次调用内出包（`imm=240/240`）。低延迟语义门禁：x265 `threads=2` 时
+`imm=0/240`（1080p 零延迟会话）→ 已改为 `INVALID_ARG`
+（`HevcLowLatencyRefusesFrameThreadsAboveOne`）。其余引擎默认与 `914c112`
+相同：h264 录屏 221–224 fps / 340–347 MB（`threads=1` 59–61 fps、
+`threads=16` 219–223 fps，即预算上限 8 处已饱和）；vp9 录屏 27 fps /
+307 MB。
+
+解码（`ucodec_decoder_set_threads`，交错 A/B 各 4 轮）：
+
+| 流 | A：`threads=1` | B：默认 |
+|---|---|---|
+| hevc 1080p WPP + B 帧（libde265） | 58.2 fps，1 线程 | 118.2 fps，`min(cpu,4)`=4 个 worker（**2.0×**） |
+| hevc 4K WPP + B 帧（libde265） | 19.4 fps | 35.5 fps（**1.8×**） |
+| av1 1080p 4 tile（dav1d） | 140.5 fps，首帧在第 2 包 | 253.8 fps，17 线程，首帧在第 7 包（默认不变） |
+| vp9 1080p 4 tile（libvpx） | 125.5 fps，首帧在第 0 包 | 174.1 fps，16 线程，首帧在第 0 包（默认不变） |
+
+正确性：堆确定（`MALLOC_PERTURB_`）时 libde265 在 `threads=1/0/2/8` 下
+输出哈希一致，并与 FFmpeg 6.1 原生解码器逐像素相同；dav1d 与 libvpx 在
+任意预算下哈希一致。不加 perturb 时 libde265 的 worker 输出逐次运行不同
+（上游未初始化读，TD-35）。
+
+变异体验证（每个行为至少一个用例能抓回归）：x265 低延迟拒绝帧线程、
+x265 钳 16、x265 录屏默认、libde265 预算、首包后拒绝、SVT 录屏封顶、
+VP9 lookahead、libvpx NULL detail——8 个变异体全部被对应用例杀死。
+
+顺带修复：`vpx_vp9.cpp` 把 `vpx_codec_error_detail()` 的 NULL 拼进
+`std::string`（libvpx 对无 detail 的失败返回 NULL）→ 一条解码失败且不带
+detail 的包就能让进程 SIGSEGV（ASan 栈：
+`feed_and_drain` → `std::string::append` → `strlen(NULL)`）。
+`Vp9UndecodablePacketFailsWithoutCrash` 钉住：现在回 `SW_FAILED` 且会话
+继续可用。
+
 ## 5. 边界验证清单（必须覆盖）
 
 > “现状”列：✅ 已有测试；⚠️ 部分覆盖；❌ 尚无覆盖（对应 TECH-DEBT 的 TD 行）。
@@ -247,6 +321,7 @@ AV1 的数值同时验证了两处易错点：OBU 内 R,G,B 顺序（API 的 G,B
 | 非法 `output` 枚举（非 RAM/DMABUF） | ❌ | 必须 `INVALID_ARG`（TD-23） |
 | width/height/fps/bitrate 边界 | ✅ | 0/负/超限拒绝 |
 | P010/YUV420P10 到 8-bit 编码器 | ✅ | `INVALID_ARG`，不静默截断 |
+| 线程预算参数/时机（P1-7） | ✅ | 编码：越界/空串/未知 preset/首帧后 → `INVALID_ARG`，缺失旋钮 → `UNSUPPORTED`，低延迟 x265 `threads>1` → `INVALID_ARG`，超引擎上限按上限钳制；解码：NULL/越界/销毁后/首包后/仅 flush 后 → `INVALID_ARG`，同值幂等，无旋钮引擎 → `UNSUPPORTED` |
 | 色彩描述参数/时序（P1-6） | ✅ | 三要素越界、range 非 0/1、MDCV/CLL 越界 → `INVALID_ARG`；首帧后 setter → `INVALID_ARG`；首包前 getter → `UNSUPPORTED`；引擎承载不了 → `UNSUPPORTED` 且不部分写入 |
 | 解码尺寸上限（恶意超大 SPS） | ❌ | 产品级上限 + `UNSUPPORTED`（TD-23） |
 
@@ -255,7 +330,7 @@ AV1 的数值同时验证了两处易错点：OBU 内 R,G,B 顺序（API 的 G,B
 | 用例 | 现状 | 目标 |
 |---|---|---|
 | NULL data / size≤0 | ✅ | `INVALID_ARG` |
-| 截断包/垃圾包/坏 NAL | ✅ | 计数/报错/回退，不崩 |
+| 截断包/垃圾包/坏 NAL | ✅ | 计数/报错/回退，不崩；libvpx 无 detail 的解码失败回 `SW_FAILED` 且会话可用（P1-7 前为 `strlen(NULL)` 进程崩溃） |
 | 一个 AU 拆多包、多个 AU 一包 | ⚠️ | 明确契约并测试 |
 | LP 会话缺 extradata / 畸形 avcC/hvcC | ✅ | create/转换期明确错误 |
 | VP9 超帧/多帧包 PTS | ✅ | 显示位规则：第 k 个显示帧 `pts+k`；`show_existing` 用显示包 PTS（TD-14 关闭） |

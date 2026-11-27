@@ -133,29 +133,40 @@ public:
      * default (see sw_profile.h): a 4K x264 `medium` session otherwise
      * holds a 40-frame lookahead plus auto threads and plateaus at
      * ~2.96 GB. UCODEC_ENC_THREADS keeps its historic override
-     * semantics (<= 0 => x264 auto); an explicit tuning wins over it. */
+     * semantics (<=0 => x264 auto); an explicit tuning wins over it. A
+     * tuning thread count is an upper bound: x264 clips it at its own
+     * ceiling instead of refusing (apply_tuning_threads). */
     void apply_tuning_shape(x264_param_t* p) {
         const bool has = cfg_.sw_tuning.has;
         if (cfg_.low_latency) {
             /* tune=zerolatency already disabled the lookahead and
              * B-frames; the public layer refuses tuning that asks for
-             * buffering in a low-latency session. */
+             * buffering in a low-latency session. Frame threads stay
+             * latency-free here: zerolatency selects sliced threads. */
             p->i_threads = env_threads();
             if (has && cfg_.sw_tuning.threads > 0)
-                p->i_threads = cfg_.sw_tuning.threads;
+                p->i_threads = tuning_threads();
             return;
         }
         p->rc.i_lookahead = (has && cfg_.sw_tuning.lookahead >= 0)
                                     ? cfg_.sw_tuning.lookahead
                                     : sw::kRecordingLookahead;
         if (has && cfg_.sw_tuning.threads > 0) {
-            p->i_threads = cfg_.sw_tuning.threads;
+            p->i_threads = tuning_threads();
         } else if (const char* t = ::getenv("UCODEC_ENC_THREADS")) {
             p->i_threads = std::atoi(t); /* <=0 -> x264 auto */
         } else {
             p->i_threads = sw::recording_frame_threads(
                 cfg_.width, cfg_.height, auto_frame_threads());
         }
+    }
+
+    /* The session's explicit thread budget, capped at x264's own
+     * ceiling (its internal X264_THREAD_MAX = 128; x264 would clip
+     * silently at open, so the cap is applied here where it is
+     * visible). Only called with a positive tuning.threads. */
+    int tuning_threads() const {
+        return std::min(cfg_.sw_tuning.threads, sw::kX264MaxFrameThreads);
     }
 
     ~X264Encoder() override {

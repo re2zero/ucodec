@@ -8,6 +8,7 @@
 #include "crossval_util.h"
 
 #include "parse/color_info.h"
+#include "parse/hevc_ps.h"
 
 #include <gtest/gtest.h>
 
@@ -323,6 +324,42 @@ TEST(CuvidCrossval, Av1EightBitDecodePixelExact) {
     compare_frames(direct, ref, "av1-8");
 }
 
+/* The corpus must really carry the out-of-contract shape: the SPS is
+ * parsed out of the stream, never trusted from the encoder call (a
+ * silently 4:2:0 corpus would let this test pass for the wrong reason).
+ * x265 derives the profile from I422+10-bit on its own; the textual
+ * profile name is not portable (the distro x265 3.5 parser rejects
+ * "main422-10", which used to skip this whole test everywhere). */
+bool hevc_sps_is_main422_10(const std::vector<uint8_t>& stream) {
+    std::vector<ucodec::parse::RawNal> nals;
+    if (!ucodec::parse::split_annexb(
+            stream.data(), static_cast<int>(stream.size()), &nals))
+        return false;
+    ucodec::parse::HevcParamSets ps;
+    for (const ucodec::parse::RawNal& n : nals) {
+        if (n.size <= 2) continue;
+        const int type = (n.data[0] >> 1) & 0x3f;
+        if (type != 32 /* VPS */ && type != 33 /* SPS */ &&
+            type != 34 /* PPS */)
+            continue;
+        std::vector<uint8_t> scratch;
+        const int rbsp_size = n.size - 2;
+        const uint8_t* rbsp =
+            ucodec::parse::unescape_rbsp(n.data + 2, rbsp_size, &scratch);
+        const int unescaped = scratch.empty()
+                                  ? rbsp_size
+                                  : static_cast<int>(scratch.size());
+        ucodec::parse::BitReader rb(rbsp, unescaped);
+        if (type == 32) ps.put_vps(&rb);
+        else if (type == 34) ps.put_pps(&rb);
+        else if (!ps.put_sps(&rb)) return false;
+    }
+    const ucodec::parse::HevcSps* sps = ps.sps(0);
+    return sps && sps->ptl.profile_idc == 4 /* Main422-10 */ &&
+           sps->chroma_format_idc == 2 && sps->bit_depth == 10 &&
+           sps->bit_depth_chroma == 10;
+}
+
 /* Out-of-contract chroma must surface UCODEC_ERR_UNSUPPORTED through the
  * public API (hardware-only session), never a silent zero-frame success. */
 TEST(CuvidCrossval, OutOfContractChromaIsUnsupported) {
@@ -332,12 +369,13 @@ TEST(CuvidCrossval, OutOfContractChromaIsUnsupported) {
     if (!::mkdtemp(tmp)) GTEST_SKIP() << "mkdtemp failed";
     ucodec_corpus::register_temp_dir(tmp);
     const std::string path = std::string(tmp) + "/p422_10.hevc";
-    if (!ucodec_corpus::encode_x265(
-            path, 320, 240, 4,
-            "log-level=error:profile=main422-10", 10, X265_CSP_I422))
+    if (!ucodec_corpus::encode_x265(path, 320, 240, 4, "log-level=error",
+                                    10, X265_CSP_I422))
         GTEST_SKIP() << "x265 4:2:2 10-bit encode unavailable";
     const std::vector<uint8_t> stream = read_file(path);
     ASSERT_FALSE(stream.empty());
+    ASSERT_TRUE(hevc_sps_is_main422_10(stream))
+        << "corpus must declare Main422-10 (profile_idc 4, 4:2:2, 10-bit)";
 
     ucodec_dec_config cfg{};
     cfg.codec = "hevc";
