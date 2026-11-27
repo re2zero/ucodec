@@ -108,7 +108,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 |---|---|---|---|---|
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
 | 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe`/`set_bitrate`/`set_sw_tuning` = `UNSUPPORTED`、解码槽默认无线程旋钮；`set_bitrate` 越界（0/负/2^31/INT64_MAX）与销毁后句柄 → `INVALID_ARG`；`ucodec_decoder_set_threads` 的 NULL/越界（-1/257/INT32_MAX）与销毁后句柄 → `INVALID_ARG` |
-| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**软件编码调参（P1-7）**（首帧前 preset/threads/lookahead/bframes 生效且回环帧数一致、未知 preset 不改形状、首帧后拒绝、LL 拒绝前视/B 帧、越界值与空 preset 拒绝、x265 重开参数对象、录屏档位 720p 帧池上限）；**线程预算（P1-7）**（x265 低延迟 `threads>1` → `INVALID_ARG` 且逐帧出包/dts==pts 保持；x265 `threads=200` 钳到 16 且会话不坏，SEI `frame-threads=` 断言；录屏默认 = x265 自动值且 ≤ 8；SVT-AV1 preset/threads 生效、`lookahead`/`bframes` → `UNSUPPORTED`、非法 preset → `INVALID_ARG`、录屏默认线程数严格少于显式 16；libvpx preset/threads/lookahead 生效、`lookahead=0` 逐帧出包、`bframes>0` → `UNSUPPORTED`）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
+| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**软件编码调参（P1-7）**（`fields` 位掩码：零初始化 = 无请求且会话照常编码，填值不置位/置位无值/未知位 → `INVALID_ARG`；首帧前 preset/threads/lookahead/bframes 生效且回环帧数一致、未知 preset 不改形状、首帧后拒绝、LL 拒绝前视/B 帧、越界值与空 preset 拒绝、x265 重开参数对象、录屏档位 720p 帧池上限）；**线程预算（P1-7）**（x265 低延迟 `threads>1` → `INVALID_ARG` 且逐帧出包/dts==pts 保持；x265 `threads=200` 钳到 16 且会话不坏，SEI `frame-threads=` 断言；录屏默认 = x265 自动值且 ≤ 8；SVT-AV1 preset/threads 生效、`lookahead`/`bframes` → `UNSUPPORTED`、非法 preset → `INVALID_ARG`、录屏默认线程数严格少于显式 16；libvpx preset/threads/lookahead 生效、`lookahead=0` 逐帧出包、`bframes>0` → `UNSUPPORTED`）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
 | 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k`；**运行期 `UNSUPPORTED` 续链**（注入：hw→下一引擎重试同包并逐像素对纯软件参考、参数集前缀重放、LP 会话重试转换后字节；SW 尾/禁止 SW/首帧后拒绝三条不续链边界）；**线程预算（P1-7）**（契约：越界/销毁后/首包后/仅 flush 后 → `INVALID_ARG`、同值幂等；OpenH264 与硬件会话 → `UNSUPPORTED` 且会话可用；libde265 预算 1/2/40(→32)/0 的 worker 数、默认 `min(cpu,4)`、会话预算优先于 `UCODEC_DEC_THREADS`、销毁后线程归零；任意预算下画面逐像素一致（libde265 在 `HeapFillScope` 下、dav1d、libvpx）；dav1d `threads=1` 当次调用内出帧；**libvpx 解码失败无 detail 不崩**） |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提；拆除仍编码中的会话前按 NVENC API 契约 EOS flush，ASan+RTX 5090 抓到的 `nvEncDestroyEncoder` 内驱动 SEGV）；**AV1 8/10-bit 回环**（创建位深 + 序列头 `high_bitdepth`/Main profile 断言 + dav1d 解码逐帧 PSNR；P010 与 YUV420P10 输入交替；RTX 5090）；无硬件 SKIP |
 | 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变）；**运行期形状拒绝不跳软件**（注入：路径不变、reason 含 `dmabuf output has no software hop`、触发包未被消费） |
@@ -153,16 +153,17 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 相 RSS 窗门禁测到的是分配器缓存而非引擎泄漏（`UCODEC_SOAK_SKIP_CHURN=1`）；
 逐帧/逐提交保留由上面的单会话门禁精确覆盖。
 
-**当前基线（2026-11-27 会话 39 实测）**
+**当前基线（2026-11-27 会话 39/40 实测）**
 
 - `build-all`（Werror）：33/33 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
   未编入时 `nvenc_*` 同样自跳过。`uc-test-color-info` 14/14；
-  `uc-test-encoder-ram` 58/58；`uc-test-decoder-ram` 39/39；
-  `uc-test-api` 19/19。
+  `uc-test-encoder-ram` 59/59；`uc-test-decoder-ram` 36/39（3 个
+  `Inject*` 故障注入用例需要一个真实硬件会话；本机无 VAAPI 且 build-all
+  未编 NVENC，因此自跳过）；`uc-test-api` 19/19。
 - `build-nv` 串行（P600，Werror）：33/33（同一 SKIP）；
-  `uc-test-encoder-ram` 58/58、`uc-test-decoder-ram` 39/39、
+  `uc-test-encoder-ram` 59/59、`uc-test-decoder-ram` 39/39、
   `uc-test-api` 19/19；`uc-test-nvenc` **18/20**（AV1 两例因无 AV1
   NVENC 诚实 SKIP：`Av1EightBitRoundtrip`/`Av1TenBitRoundtrip`），
   含 `HevcTenBitRoundtrip`（HEVC Main10 NVENC→de265 软解，SPS
@@ -172,7 +173,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   `uc-test-crossval-nv` **5/7**（AV1 两例 SKIP，与 `nvenc` 同因）。
 - `build-nv` RTX 5090（`UCODEC_REQUIRE_HW=nv`，Werror）：33/33（同一
   SKIP）；`uc-test-nvenc` **20/20**；`uc-test-crossval-nv` **7/7**；
-  `uc-test-encoder-ram` 58/58、`uc-test-decoder-ram` 39/39、
+  `uc-test-encoder-ram` 59/59、`uc-test-decoder-ram` 39/39、
   `uc-test-api` 19/19、`uc-test-color-info` 14/14。**越界色度用例的语料
   口径**：4:2:2 10-bit 语料过去用文本 profile 名 `main422-10`，发行版
   x265 3.5 的 `param_parse` 拒绝该名字（返回 -1），语料生成失败 →
@@ -200,18 +201,19 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   增长；ASan 构建的水平约 0.95 GB（P1-7 的 LP4 默认；旧 LP16 默认
   ~1.7 GB）且峰值包络随消毒器 quarantine 缓慢爬升（120 s 约 +80 MB，
   旧默认 24 s +236 MB），30 s 窗口的“末 1/4 最大值 − 中半最大值 ≤
-  48 MiB”在 ASan 下天然临界。本会话第一轮全量（x265 预算重构前的
-  代码）一次 53.5 MB 判红（base 954 MB → last 1008 MB）；终版代码的全量
-  通过、另两次单跑也过。两结果均记录，不当作产品路径回归。`uc-test-decoder-ram` 在 ASan 下 36/39（3 个
-  `Inject*` 故障注入用例在 ASan 构建自跳过），`encoder_ram` 58/58、
-  `api` 19/19、`color_info` 14/14。RTX 5090 的 `build-asan-nv` 在
+  48 MiB”在 ASan 下天然临界。历史上一轮全量曾一次 53.5 MB 判红
+  （base 954 MB → last 1008 MB）、串行复跑通过。现在 ASan 的 AV1 soak
+  变体显式设置 `UCODEC_SOAK_RSS_GATE=0`：只跳过 RSS 窗口（日志打印
+  `rss window skipped`），fd/生命周期门禁与 LSan 退出检查保留；发布构建
+  仍按 48 MiB 严格判。`uc-test-decoder-ram` 36/39（同上，3 个 `Inject*`
+  无硬件自跳过），`encoder_ram` 59/59、`api` 19/19、`color_info` 14/14。RTX 5090 的 `build-asan-nv` 在
   `ASAN_OPTIONS=protect_shadow_gap=0` 下 `nvenc_roundtrip` 20/20、
-  `nvenc_crossval` 7/7、`encoder_ram` 58/58、`decoder_ram` 39/39、
+  `nvenc_crossval` 7/7、`encoder_ram` 59/59、`decoder_ram` 39/39、
   `api` 19/19、`color_info` 14/14 通过（无该选项时 CUDA `cuInit` 在
   ASan 影子内存布局下返回 `CUDA_ERROR_OUT_OF_MEMORY`）。
 - Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`，
   `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR` 指向 staged
-  向量）：全量 ctest **33/33 无 SKIP**；`uc-test-encoder-ram` 58/58；
+  向量）：全量 ctest **33/33 无 SKIP**；`uc-test-encoder-ram` 59/59；
   `uc-test-decoder-ram` 39/39、`uc-test-api` 19/19；
   `uc-test-va-direct` 34/34，含 `Main10EncodeRoundtrip`（VA HEVC Main10
   编码→VA VLD 解码 P010 + de265 软解 YUV420P10 双路逐平面 PSNR、SPS
@@ -297,7 +299,9 @@ av1 77–79 fps、vp9 125–135 fps；h264/hevc/vp9 全部 240/240 帧在提交�
 
 变异体验证（每个行为至少一个用例能抓回归）：x265 低延迟拒绝帧线程、
 x265 钳 16、x265 录屏默认、libde265 预算、首包后拒绝、SVT 录屏封顶、
-VP9 lookahead、libvpx NULL detail——8 个变异体全部被对应用例杀死。
+VP9 lookahead、libvpx NULL detail——8 个变异体全部被对应用例杀死；
+`fields` 掩码的 3 个变异体（值无位、未知位、threads 位不参与门控）也全部
+被 `SwTuningFieldsMaskIsExplicit` 杀死。
 
 顺带修复：`vpx_vp9.cpp` 把 `vpx_codec_error_detail()` 的 NULL 拼进
 `std::string`（libvpx 对无 detail 的失败返回 NULL）→ 一条解码失败且不带
@@ -305,6 +309,16 @@ detail 的包就能让进程 SIGSEGV（ASan 栈：
 `feed_and_drain` → `std::string::append` → `strlen(NULL)`）。
 `Vp9UndecodablePacketFailsWithoutCrash` 钉住：现在回 `SW_FAILED` 且会话
 继续可用。
+
+调参请求的“哪些字段生效”由 `ucodec_sw_tuning.fields` 位掩码决定：零初始化
+= 无请求（OK），填值不置位、置位无值、未知位都是 `INVALID_ARG`。这消掉了
+旧哨兵语义下 `{0}` 被误读成“关闭前视与 B 帧”的陷阱；`0` 作为合法请求值
+（关闭）也必须显式置位。
+
+ASan 下 `soak_encode_av1` 跳过连续相 RSS 窗口（`UCODEC_SOAK_RSS_GATE=0`，
+ctest 只在该 ASan 变体设置）：消毒器 quarantine 保全已释放的 SVT 画面池，
+包络上漂与引擎无关；fd/生命周期门禁与 LSan 退出检查保留，发布构建仍按
+48 MiB 严格判。`soak_encode`（h264）在 ASan 下保持 RSS 门禁（水平稳定）。
 
 ## 5. 边界验证清单（必须覆盖）
 
@@ -406,7 +420,7 @@ detail 的包就能让进程 SIGSEGV（ASan 栈：
 | 10-bit 编码（P1-5） | ✅ | `ucodec_enc_config.bit_depth=10`：x265（HEVC）、SVT-AV1（AV1）、libvpx（VP9 Profile2）软腿编码→软解回环，解码面 `UCODEC_FMT_YUV420P10`、帧数/pts 覆盖、逐平面 PSNR >32 dB（10-bit 峰值）；`YUV420P10` 直通与 `P010` 转换两路；8-bit 帧进 10-bit 会话 `INVALID_ARG` 且会话仍可用，反向亦然；h264 的 10-bit 创建 `UNSUPPORTED`；非法位深 `INVALID_ARG`；10-bit 关键帧请求 |
 | 10-bit 硬件编码（P1-5d/e） | ✅ | Intel iHD：HEVC Main10 编码→VA VLD 解码（P010，逐平面 PSNR）与 de265 软解（YUV420P10）双路；P010 dmabuf 导出→编码器零拷贝导入回环；P600：HEVC Main10 NVENC 编码→de265 软解；两者均解析 SPS 断言 `profile_idc=2` / `bit_depth=10`；驱动无 10-bit 编码器（Pascal 的 AV1、无 Main10 的 VA）→ 创建期 `UNSUPPORTED`，`prefer_hw=1` 落到下一跳 |
 | 色彩元数据（P1-6） | ✅ | SDR 三要素/range 四 codec 回环；HDR10 MDCV/CLL：x265、SVT-AV1、VA iHD h264/hevc 写入并由公共层与 ffprobe 双向确认；x264/libvpx/NVENC 拒绝 HDR10；描述跨 P1-3 回退续传（NVENC 注入腿）；ffprobe 独立仲裁见 §4.2 |
-| 软件编码调参（P1-7） | ✅ | x264/x265：首帧前 preset/threads/lookahead/bframes 生效（回环帧数一致）、首帧后 `INVALID_ARG`、未知 preset/空串/越界 `INVALID_ARG` 且形状不变、LL 拒绝前视/B 帧；x265 重开参数对象后仍回环；录屏默认档位 4K 实测常驻 0.79 GB（原 `medium`+auto 为 2.96 GB）、720p 帧池门禁 |
+| 软件编码调参（P1-7） | ✅ | `fields` 位掩码：`{0}` = 无请求（OK、会话照常编码），填值不置位/置位无值/未知位 = `INVALID_ARG`；x264/x265：首帧前 preset/threads/lookahead/bframes 生效（回环帧数一致）、首帧后 `INVALID_ARG`、未知 preset/空串/越界 `INVALID_ARG` 且形状不变、LL 拒绝前视/B 帧；x265 重开参数对象后仍回环；录屏默认档位 4K 实测常驻 0.79 GB（原 `medium`+auto 为 2.96 GB）、720p 帧池门禁 |
 | 奇数尺寸/最小尺寸 | ⚠️ | 各引擎明确拒绝 |
 
 ### 5.8 打包与 ABI

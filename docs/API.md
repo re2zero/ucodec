@@ -179,27 +179,38 @@ SOVERSION 0）；`bps` 取 1..2147483647 bits/s（每个引擎的 RC 字段都�
 ### 软件编码调参（P1-7）
 
 `ucodec_encoder_set_sw_tuning(enc, const ucodec_sw_tuning*)` 是加性 API
-（不改已有结构/签名，SOVERSION 0），给直调软件编码器一个**按会话**覆盖
+（新的函数与结构，SOVERSION 0 不变），给直调软件编码器一个**按会话**覆盖
 编码档位、线程预算与内存形状的入口：
 
 ```c
+enum {
+    UCODEC_SW_TUNING_PRESET    = 1u << 0,
+    UCODEC_SW_TUNING_THREADS   = 1u << 1,
+    UCODEC_SW_TUNING_LOOKAHEAD = 1u << 2,
+    UCODEC_SW_TUNING_BFRAMES   = 1u << 3
+};
 typedef struct {
-    const char* preset; /* 引擎预设名；NULL=保持档位默认        */
-    int threads;        /* 线程上限 1..256；0=引擎默认          */
-    int lookahead;      /* 前视帧 0..250；-1=默认；0=关闭       */
-    int bframes;        /* B 帧 0..16；-1=默认                  */
+    uint32_t fields;    /* 哪些成员是本次请求（UCODEC_SW_TUNING_*） */
+    const char* preset; /* 引擎预设名                          */
+    int threads;        /* 线程上限 0..256；0=引擎默认           */
+    int lookahead;      /* 前视帧 0..250；0=关闭                 */
+    int bframes;        /* B 帧 0..16；0=关闭                    */
 } ucodec_sw_tuning;
 ```
 
-**哨兵值与零初始化陷阱**：每个字段的“保持档位默认”是 `preset=NULL`、
-`threads=0`、`lookahead=-1`、`bframes=-1`。零初始化的结构体**不是**“全
-默认”——`{0}` 表示 `lookahead=0`、`bframes=0`（关闭前视与 B 帧）：在
-x264/x265 录屏会话上它会静默生效，在没有这两个旋钮的引擎上则整个请求
-得到 `UNSUPPORTED`。只想改线程或预设时请显式写出哨兵：
+**`fields` 决定语义**：只有置位的成员生效；零初始化（`{0}`）等于“什么都
+不改”并返回 `OK`。填了值却忘置位、置了位却没有合法值（比如 `PRESET` 位 +
+`NULL`）、或带了未知位，都是 `INVALID_ARG`——宁可报错，也不静默调成别的
+形状。例：
 
 ```c
-ucodec_sw_tuning t = {.threads = 4, .lookahead = -1, .bframes = -1};
+ucodec_sw_tuning t = {.fields = UCODEC_SW_TUNING_THREADS |
+                                UCODEC_SW_TUNING_LOOKAHEAD,
+                      .threads = 4, .lookahead = 10};
 ```
+
+（`0` 是个合法请求值（关闭前视/B 帧），因此它也必须显式置位；不置位就是
+“不请求这个字段”。）
 
 **引擎与旋钮**（请求里含有该引擎没有的旋钮 → 整个请求 `UNSUPPORTED`，
 什么都不改）：
@@ -235,11 +246,11 @@ ucodec_sw_tuning t = {.threads = 4, .lookahead = -1, .bframes = -1};
   尚未编码时无损）；之后调用 → `INVALID_ARG` 且不改变任何东西。x264 在
   首帧惰性打开；x265/SVT-AV1/libvpx 在 create 时打开，setter 会重建并
   重开（尚无图像，无损；排队的关键帧请求与待生效码率目标保留）。
-- **取值**：`threads` 0..256、`lookahead` -1..250、`bframes` -1..16，
-  越界或空 preset 字符串 → `INVALID_ARG`；引擎不认识的 preset（名字或
-  数值范围）→ `INVALID_ARG`，会话保持原形状。`low_latency=1` 的会话契约
-  是无 B、逐帧出包、`dts==pts`：请求 `lookahead>0`/`bframes>0` →
-  `INVALID_ARG`；x265 上 `threads>1` 同样 `INVALID_ARG`（x265 帧线程会
+- **取值**：`threads` 0..256、`lookahead` 0..250、`bframes` 0..16（只对置位
+  的字段校验），越界或空 preset 字符串 → `INVALID_ARG`；引擎不认识的
+  preset（名字或数值范围）→ `INVALID_ARG`，会话保持原形状。`low_latency=1`
+  的会话契约是无 B、逐帧出包、`dts==pts`：请求 `lookahead>0`/`bframes>0`
+  → `INVALID_ARG`；x265 上 `threads>1` 同样 `INVALID_ARG`（x265 帧线程会
   把当前图像压到后续调用才出包：1080p 零延迟会话 2 个帧线程时 240 帧里
   0 帧在自己的调用内交付）。x264（zerolatency 用 sliced 线程）、SVT-AV1
   与 libvpx 的任意线程数都不增加延迟。

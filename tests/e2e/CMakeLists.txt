@@ -119,8 +119,12 @@ if(UCODEC_ENABLE_ASAN)
         e2e_record_1080p soak_encode e2e_ra soak_ra
         PROPERTIES ENVIRONMENT "${_lsan_env}")
     # The AV1 soak keeps its codec/size selector and adds the suppressions.
+    # Its RSS window is skipped under ASan: the quarantine holds freed SVT
+    # pool chunks, so the envelope grows for sanitizer reasons (release
+    # builds plateau at ~418 MB; see TESTING 4.3). LSan still reports real
+    # leaks at exit and the fd/lifecycle gates stay active.
     set_tests_properties(soak_encode_av1 PROPERTIES ENVIRONMENT
-        "UCODEC_SOAK_CODEC=av1;UCODEC_SOAK_W=640;UCODEC_SOAK_H=360;UCODEC_SOAK_SECS=30;UCODEC_SOAK_SKIP_CHURN=1;${_lsan_env}")
+        "UCODEC_SOAK_CODEC=av1;UCODEC_SOAK_W=640;UCODEC_SOAK_H=360;UCODEC_SOAK_SECS=30;UCODEC_SOAK_SKIP_CHURN=1;UCODEC_SOAK_RSS_GATE=0;${_lsan_env}")
     # The dev-config consumer links the staged (ASan) .so and needs the
     # same suppressions; the script itself adds matching C/LD flags.
     set_tests_properties(e2e_dev_config

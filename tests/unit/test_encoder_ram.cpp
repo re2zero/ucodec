@@ -1380,6 +1380,8 @@ TEST(EncoderRam, SwTuningAppliesBeforeFirstFrame) {
                                  /*low_latency=*/0);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning t{};
+    t.fields = UCODEC_SW_TUNING_PRESET | UCODEC_SW_TUNING_THREADS |
+               UCODEC_SW_TUNING_LOOKAHEAD | UCODEC_SW_TUNING_BFRAMES;
     t.preset = "ultrafast";
     t.threads = 2;
     t.lookahead = 0;
@@ -1402,10 +1404,13 @@ TEST(EncoderRam, SwTuningRefusedPresetChangesNothing) {
                                  /*low_latency=*/0);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning bad{};
+    bad.fields = UCODEC_SW_TUNING_PRESET;
     bad.preset = "no-such-preset";
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &bad));
 
     ucodec_sw_tuning good{};
+    good.fields = UCODEC_SW_TUNING_PRESET | UCODEC_SW_TUNING_THREADS |
+                  UCODEC_SW_TUNING_LOOKAHEAD | UCODEC_SW_TUNING_BFRAMES;
     good.preset = "veryfast";
     good.threads = 2;
     good.lookahead = 5;
@@ -1433,6 +1438,7 @@ TEST(EncoderRam, SwTuningAfterFirstFrameRejected) {
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
                                                    PacketSink::cb, &sink));
     ucodec_sw_tuning t{};
+    t.fields = UCODEC_SW_TUNING_THREADS;
     t.threads = 2;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     ucodec_encoder_destroy(e);
@@ -1445,15 +1451,18 @@ TEST(EncoderRam, SwTuningLowLatencyRefusesBuffering) {
                                  /*low_latency=*/1);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning buffered{};
+    buffered.fields = UCODEC_SW_TUNING_LOOKAHEAD;
     buffered.lookahead = 5;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_set_sw_tuning(e, &buffered));
-    buffered.lookahead = -1;
+    buffered.fields = UCODEC_SW_TUNING_BFRAMES;
+    buffered.lookahead = 0;
     buffered.bframes = 2;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_set_sw_tuning(e, &buffered));
 
     ucodec_sw_tuning threads_only{};
+    threads_only.fields = UCODEC_SW_TUNING_THREADS;
     threads_only.threads = 2;
     EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &threads_only));
     ucodec_encoder_destroy(e);
@@ -1467,23 +1476,66 @@ TEST(EncoderRam, SwTuningOutOfRangeRejected) {
               ucodec_encoder_set_sw_tuning(e, nullptr));
 
     ucodec_sw_tuning t{};
+    t.fields = UCODEC_SW_TUNING_THREADS;
     t.threads = -1;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t.threads = 257;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.fields = UCODEC_SW_TUNING_LOOKAHEAD;
     t.threads = 0;
     t.lookahead = -2;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t.lookahead = 251;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t.lookahead = -1;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.fields = UCODEC_SW_TUNING_BFRAMES;
+    t.lookahead = 0;
     t.bframes = -2;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t.bframes = 17;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t.bframes = -1;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.fields = UCODEC_SW_TUNING_PRESET;
+    t.bframes = 0;
     t.preset = "";
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.preset = nullptr;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_encoder_destroy(e);
+}
+
+/* The fields mask is the whole contract: a member that carries a value
+ * without its bit is a caller mistake and fails loud (silently ignoring
+ * it would tune something other than what the caller wrote); a
+ * zero-initialised struct asks for nothing and keeps the session as it
+ * is. */
+TEST(EncoderRam, SwTuningFieldsMaskIsExplicit) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning none{};
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &none));
+
+    ucodec_sw_tuning t{};
+    t.threads = 2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t = ucodec_sw_tuning{};
+    t.preset = "ultrafast";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t = ucodec_sw_tuning{};
+    t.bframes = 2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t = ucodec_sw_tuning{};
+    t.fields = 1u << 7; /* unknown bit */
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 6, &sink));
+    EXPECT_EQ(6u, decode_sw_stream("h264", sink.packets).size());
     ucodec_encoder_destroy(e);
 }
 
@@ -1495,6 +1547,8 @@ TEST(EncoderRam, SwTuningHevcRecordingApplies) {
                                  /*low_latency=*/0);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning t{};
+    t.fields = UCODEC_SW_TUNING_PRESET | UCODEC_SW_TUNING_THREADS |
+               UCODEC_SW_TUNING_LOOKAHEAD | UCODEC_SW_TUNING_BFRAMES;
     t.preset = "faster";
     t.threads = 2;
     t.lookahead = 5;
@@ -1561,14 +1615,11 @@ static std::string x265_sei_option(const std::vector<ucodec_test::Packet>& packe
     return blob.substr(start, end == std::string::npos ? end : end - start);
 }
 
-/* The profile-default tuning: every knob at its "keep the default"
- * sentinel. A zero-initialised ucodec_sw_tuning is NOT this - it asks
- * for lookahead 0 and bframes 0. */
+/* Base for a tuning that requests nothing; each test fills the member
+ * and sets its UCODEC_SW_TUNING_* bit. A zero-initialised struct is the
+ * same thing now that fields selects the request. */
 static ucodec_sw_tuning default_tuning() {
-    ucodec_sw_tuning t{};
-    t.lookahead = -1;
-    t.bframes = -1;
-    return t;
+    return ucodec_sw_tuning{};
 }
 
 /* Low latency promises one packet per submitted picture. x265 frame
@@ -1580,6 +1631,7 @@ TEST(EncoderRam, HevcLowLatencyRefusesFrameThreadsAboveOne) {
                                  /*low_latency=*/1);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning pipelined = default_tuning();
+    pipelined.fields = UCODEC_SW_TUNING_THREADS;
     pipelined.threads = 2;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_set_sw_tuning(e, &pipelined));
@@ -1588,6 +1640,7 @@ TEST(EncoderRam, HevcLowLatencyRefusesFrameThreadsAboveOne) {
               ucodec_encoder_set_sw_tuning(e, &pipelined));
 
     ucodec_sw_tuning single = default_tuning();
+    single.fields = UCODEC_SW_TUNING_THREADS;
     single.threads = 1;
     EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &single));
     ucodec_test::YuvFrame yuv;
@@ -1615,6 +1668,7 @@ TEST(EncoderRam, HevcThreadBudgetIsCappedAtTheEngineMaximum) {
                                  /*low_latency=*/0);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_THREADS;
     t.threads = 200;
     EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
     ucodec_test::YuvFrame yuv;
@@ -1655,6 +1709,7 @@ TEST(EncoderRam, HevcRecordingFrameThreadsFollowTheBudget) {
                                                /*low_latency=*/0);
     ASSERT_NE(nullptr, explicit_budget);
     ucodec_sw_tuning t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_THREADS;
     t.threads = 2;
     ASSERT_EQ(UCODEC_OK,
               ucodec_encoder_set_sw_tuning(explicit_budget, &t));
@@ -1686,6 +1741,7 @@ TEST(EncoderRam, Av1RecordingLogicalProcessorsAreBounded) {
                                        /*low_latency=*/0);
     ASSERT_NE(nullptr, sixteen);
     ucodec_sw_tuning t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_THREADS;
     t.threads = 16;
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(sixteen, &t));
     const int sixteen_tasks = task_count();
@@ -1703,6 +1759,7 @@ TEST(EncoderRam, Av1TuningPresetAndThreadsApply) {
                                  /*low_latency=*/1);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET | UCODEC_SW_TUNING_THREADS;
     t.preset = "12";
     t.threads = 1;
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
@@ -1717,6 +1774,7 @@ TEST(EncoderRam, Av1TuningPresetAndThreadsApply) {
                                    /*low_latency=*/0);
     ASSERT_NE(nullptr, rec);
     ucodec_sw_tuning recording = default_tuning();
+    recording.fields = UCODEC_SW_TUNING_THREADS;
     recording.threads = 2;
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(rec, &recording));
     ucodec_test::PacketSink rec_sink;
@@ -1735,33 +1793,33 @@ TEST(EncoderRam, Av1TuningRefusesLookaheadAndBframes) {
                                  /*low_latency=*/0);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_LOOKAHEAD;
     t.lookahead = 0;
     EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
               ucodec_encoder_set_sw_tuning(e, &t));
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_BFRAMES;
     t.bframes = 0;
     EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
               ucodec_encoder_set_sw_tuning(e, &t));
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_BFRAMES;
     t.bframes = 2;
     EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
               ucodec_encoder_set_sw_tuning(e, &t));
-    /* A zero-initialised struct asks for lookahead 0 and bframes 0: on
-     * this engine that is a missing knob, whatever else it names. */
-    t = ucodec_sw_tuning{};
-    t.preset = "14";
-    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
-              ucodec_encoder_set_sw_tuning(e, &t));
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET;
     t.preset = "14";
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_set_sw_tuning(e, &t));
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET;
     t.preset = "fast";
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_set_sw_tuning(e, &t));
 
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_THREADS;
     t.threads = 1;
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
     ucodec_test::YuvFrame yuv;
@@ -1776,7 +1834,8 @@ TEST(EncoderRam, Av1TuningRefusesLookaheadAndBframes) {
     ucodec_encoder* ll = make_enc("av1", 320, 240, 800000,
                                   /*low_latency=*/1);
     ASSERT_NE(nullptr, ll);
-    ucodec_sw_tuning none{}; /* zero-initialised: lookahead 0, bframes 0 */
+    ucodec_sw_tuning none{};
+    none.fields = UCODEC_SW_TUNING_LOOKAHEAD | UCODEC_SW_TUNING_BFRAMES;
     EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(ll, &none));
     ucodec_encoder_destroy(ll);
 }
@@ -1789,6 +1848,8 @@ TEST(EncoderRam, Vp9TuningPresetThreadsAndLookaheadApply) {
                                  /*low_latency=*/0);
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET | UCODEC_SW_TUNING_THREADS |
+               UCODEC_SW_TUNING_LOOKAHEAD;
     t.preset = "7";
     t.threads = 2;
     t.lookahead = 5;
@@ -1807,14 +1868,17 @@ TEST(EncoderRam, Vp9TuningPresetThreadsAndLookaheadApply) {
      * presets are INVALID_ARG. Every refusal leaves the session intact
      * (the refusals come first: tuning is an open property). */
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_BFRAMES;
     t.bframes = 2;
     EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
               ucodec_encoder_set_sw_tuning(tuned, &t));
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET;
     t.preset = "9";
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_set_sw_tuning(tuned, &t));
     t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET;
     t.preset = "-1";
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
               ucodec_encoder_set_sw_tuning(tuned, &t));
@@ -1822,8 +1886,10 @@ TEST(EncoderRam, Vp9TuningPresetThreadsAndLookaheadApply) {
      * is a real knob here (no alt-ref, nothing held back): the recording
      * session then delivers every picture in its own call, like the
      * low-latency profile. */
-    t = ucodec_sw_tuning{}; /* zero-initialised: lookahead 0, bframes 0 */
+    t = ucodec_sw_tuning{};
+    t.fields = UCODEC_SW_TUNING_THREADS | UCODEC_SW_TUNING_LOOKAHEAD;
     t.threads = 2;
+    t.lookahead = 0;
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(tuned, &t));
     ucodec_test::PacketSink no_lookahead;
     for (int i = 0; i < 8; ++i) {
@@ -1844,6 +1910,7 @@ TEST(EncoderRam, Vp9TuningPresetThreadsAndLookaheadApply) {
                                   /*low_latency=*/1);
     ASSERT_NE(nullptr, ll);
     ucodec_sw_tuning threads = default_tuning();
+    threads.fields = UCODEC_SW_TUNING_THREADS;
     threads.threads = 2;
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(ll, &threads));
     ucodec_test::PacketSink per_frame;

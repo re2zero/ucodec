@@ -619,38 +619,75 @@ extern "C" ucodec_status ucodec_encoder_set_sw_tuning(
         ULOG_WARN("encoder: sw tuning must be set before the first frame");
         return UCODEC_ERR_INVALID_ARG;
     }
-    /* Ranges mirror docs/API.md. 0 / -1 are the "keep the default"
-     * sentinels for threads / lookahead+bframes; the upper bounds stay
-     * inside every engine's field (x264 caps threads at 128, 256 is the
-     * common contract ceiling). */
-    if (tuning->threads < 0 || tuning->threads > 256 ||
-        tuning->lookahead < -1 || tuning->lookahead > 250 ||
-        tuning->bframes < -1 || tuning->bframes > 16) {
+    /* `fields` selects which members carry a request (zero-init means
+     * "change nothing"). A member that carries a value without its bit
+     * is a caller mistake and fails loud: silently ignoring it would
+     * tune something other than what the caller wrote. */
+    const uint32_t known = UCODEC_SW_TUNING_PRESET |
+                           UCODEC_SW_TUNING_THREADS |
+                           UCODEC_SW_TUNING_LOOKAHEAD |
+                           UCODEC_SW_TUNING_BFRAMES;
+    if (tuning->fields & ~known) {
+        ULOG_WARN("encoder: sw tuning has unknown fields 0x%x",
+                  tuning->fields & ~known);
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    const bool want_preset = (tuning->fields & UCODEC_SW_TUNING_PRESET) != 0;
+    const bool want_threads = (tuning->fields & UCODEC_SW_TUNING_THREADS) != 0;
+    const bool want_lookahead =
+        (tuning->fields & UCODEC_SW_TUNING_LOOKAHEAD) != 0;
+    const bool want_bframes = (tuning->fields & UCODEC_SW_TUNING_BFRAMES) != 0;
+    if ((!want_preset && tuning->preset != nullptr) ||
+        (!want_threads && tuning->threads != 0) ||
+        (!want_lookahead && tuning->lookahead != 0) ||
+        (!want_bframes && tuning->bframes != 0)) {
+        ULOG_WARN("encoder: sw tuning value without its fields bit "
+                  "(fields=0x%x preset=%s threads=%d lookahead=%d "
+                  "bframes=%d)",
+                  tuning->fields, tuning->preset ? tuning->preset : "(null)",
+                  tuning->threads, tuning->lookahead, tuning->bframes);
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    /* Ranges mirror docs/API.md; the upper bounds stay inside every
+     * engine's field (x264 caps threads at 128, 256 is the common
+     * contract ceiling). */
+    if (want_preset && (!tuning->preset || tuning->preset[0] == '\0')) {
+        ULOG_WARN("encoder: sw tuning preset is missing or an empty string");
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    if ((want_threads && (tuning->threads < 0 || tuning->threads > 256)) ||
+        (want_lookahead &&
+         (tuning->lookahead < 0 || tuning->lookahead > 250)) ||
+        (want_bframes && (tuning->bframes < 0 || tuning->bframes > 16))) {
         ULOG_WARN("encoder: sw tuning out of range (threads=%d lookahead=%d "
                   "bframes=%d)", tuning->threads, tuning->lookahead,
                   tuning->bframes);
         return UCODEC_ERR_INVALID_ARG;
     }
-    if (tuning->preset && tuning->preset[0] == '\0') {
-        ULOG_WARN("encoder: sw tuning preset is an empty string");
-        return UCODEC_ERR_INVALID_ARG;
-    }
     /* The low-latency contract is no B-frames and dts == pts; a tuning
      * that asks for buffering cannot be honored without breaking it. */
     if (enc->cfg.low_latency &&
-        (tuning->lookahead > 0 || tuning->bframes > 0)) {
+        ((want_lookahead && tuning->lookahead > 0) ||
+         (want_bframes && tuning->bframes > 0))) {
         ULOG_WARN("encoder: low-latency session refuses lookahead/bframes "
                   "tuning");
         return UCODEC_ERR_INVALID_ARG;
     }
+    if (tuning->fields == 0) {
+        ULOG_INFO("encoder: sw tuning requested no changes");
+        return UCODEC_OK;
+    }
 
     ucodec::SwTuning next;
     next.has = true;
-    if (tuning->preset)
+    if (want_preset)
         next.preset = tuning->preset;
-    next.threads = tuning->threads;
-    next.lookahead = tuning->lookahead;
-    next.bframes = tuning->bframes;
+    if (want_threads)
+        next.threads = tuning->threads;
+    if (want_lookahead)
+        next.lookahead = tuning->lookahead;
+    if (want_bframes)
+        next.bframes = tuning->bframes;
 
     const ucodec_status st = enc->impl->set_sw_tuning(next);
     if (st == UCODEC_OK) {

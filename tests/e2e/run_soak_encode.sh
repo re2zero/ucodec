@@ -36,6 +36,10 @@ CODEC="${UCODEC_SOAK_CODEC:-h264}"
 WIDTH="${UCODEC_SOAK_W:-1920}"
 HEIGHT="${UCODEC_SOAK_H:-1080}"
 SKIP_CHURN="${UCODEC_SOAK_SKIP_CHURN:-0}"
+# ASan builds keep the fd/lifecycle gates but skip the RSS window: the
+# sanitizer quarantine holds freed chunks and grows the RSS envelope
+# independently of the engine (release builds plateau; see TESTING 4.3).
+RSS_GATE="${UCODEC_SOAK_RSS_GATE:-1}"
 FPS=30
 FD_TOL=4            # fds: per-session resources must return to baseline
 RSS_TOL_KB=49152    # 48 MiB: absorbs allocator jitter, catches monotonic growth
@@ -99,9 +103,13 @@ analyze() {
         echo "FAIL: $label fd drift $((last_fds - base_fds)) > $FD_TOL"
         exit 1
     fi
-    if (( last_rss > base_rss + RSS_TOL_KB )); then
-        echo "FAIL: $label rss drift $((last_rss - base_rss))kB > ${RSS_TOL_KB}kB"
-        exit 1
+    if [[ "$RSS_GATE" == "1" ]]; then
+        if (( last_rss > base_rss + RSS_TOL_KB )); then
+            echo "FAIL: $label rss drift $((last_rss - base_rss))kB > ${RSS_TOL_KB}kB"
+            exit 1
+        fi
+    else
+        echo "soak $label: rss window skipped (UCODEC_SOAK_RSS_GATE=0)"
     fi
 }
 

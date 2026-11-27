@@ -302,9 +302,10 @@ LL 仍 `dts==pts`。
 
 ### 5.5 线程预算与录屏形状（P1-7）
 
-公共面：编码器 `ucodec_encoder_set_sw_tuning()`（preset / threads /
-lookahead / bframes）与解码器 `ucodec_decoder_set_threads()`，均为加性
-API、首帧/首包前调用。`threads` 是**上限**：引擎用不满时按自己的上限
+公共面：编码器 `ucodec_encoder_set_sw_tuning()`（`fields` 位掩码选择
+preset / threads / lookahead / bframes 中哪些是本次请求；零初始化 = 什么都
+不改）与解码器 `ucodec_decoder_set_threads()`，均为加性 API、首帧/首包前
+调用。`threads` 是**上限**：引擎用不满时按自己的上限
 钳制（x264 128、x265 16、libde265 32 个 worker、dav1d 256）而不是拒绝。
 公共层只做范围校验与时机校验，旋钮是否存在由引擎回答（没有 →
 `UNSUPPORTED`，什么都不改）。

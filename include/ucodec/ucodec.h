@@ -368,20 +368,32 @@ ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
 /* Software-encoder tuning (P1-7)                                      */
 /* ------------------------------------------------------------------ */
 
-/* Per-session tuning for the direct software encoders. Every field is
- * optional; the sentinel value keeps the session's profile default:
+/* Per-session tuning for the direct software encoders. The `fields`
+ * bitmask says which members carry a request:
  *
+ *   UCODEC_SW_TUNING_PRESET    - preset is a request.
+ *   UCODEC_SW_TUNING_THREADS   - threads is a request.
+ *   UCODEC_SW_TUNING_LOOKAHEAD - lookahead is a request.
+ *   UCODEC_SW_TUNING_BFRAMES   - bframes is a request.
+ *
+ * Members whose bit is clear are ignored, so a zero-initialised struct
+ * means "change nothing" and returns OK. Filling a member without its
+ * bit (or setting a bit without a usable value) is INVALID_ARG: a typo
+ * fails loud instead of silently tuning something else. Unknown bits are
+ * INVALID_ARG as well.
+ *
+ * Request values:
  *   preset    - the engine's preset name: x264/x265 "ultrafast" ..
  *               "placebo"; SVT-AV1 its enc_mode "0".."13"; libvpx VP9
- *               its cpu-used speed "0".."8". NULL keeps the profile
- *               preset. Engines without a preset knob refuse a preset.
+ *               its cpu-used speed "0".."8". Engines without a preset
+ *               knob refuse a preset request.
  *   threads   - frame threads / logical processors, an upper bound:
- *               1..256; 0 keeps the engine default. An engine caps the
+ *               0..256; 0 keeps the engine default. An engine caps the
  *               count at its own maximum (x264 128, x265 16) instead of
  *               refusing.
- *   lookahead - rate-control lookahead in frames, 0..250; -1 keeps the
- *               default, 0 disables the lookahead (no frame pool held).
- *   bframes   - consecutive B-frames, 0..16; -1 keeps the default.
+ *   lookahead - rate-control lookahead in frames, 0..250; 0 disables
+ *               the lookahead (no frame pool held).
+ *   bframes   - consecutive B-frames, 0..16; 0 disables B-frames.
  *
  * Engines: x264 and x265 implement all four knobs. SVT-AV1 implements
  * preset and threads only; libvpx VP9 implements preset, threads and
@@ -419,7 +431,15 @@ ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
  * knob the engine lacks. Accepted values are kept in the session and
  * carried into a P1-3 software rebuild. Session APIs are single-
  * threaded: do not call this concurrently with encode/destroy. */
+enum {
+    UCODEC_SW_TUNING_PRESET = 1u << 0,
+    UCODEC_SW_TUNING_THREADS = 1u << 1,
+    UCODEC_SW_TUNING_LOOKAHEAD = 1u << 2,
+    UCODEC_SW_TUNING_BFRAMES = 1u << 3
+};
+
 typedef struct {
+    uint32_t fields; /* UCODEC_SW_TUNING_* bitmask */
     const char* preset;
     int threads;
     int lookahead;
