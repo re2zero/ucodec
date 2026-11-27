@@ -608,6 +608,70 @@ extern "C" ucodec_status ucodec_encoder_set_color_info(
     return st;
 }
 
+extern "C" ucodec_status ucodec_encoder_set_sw_tuning(
+    ucodec_encoder* enc, const ucodec_sw_tuning* tuning) {
+    if (!ucodec::handle_registry_contains(enc) || !tuning)
+        return UCODEC_ERR_INVALID_ARG;
+    /* Tuning is a session-open property: preset/lookahead change the
+     * library configuration, which is only lossless before the first
+     * picture. */
+    if (enc->submitted) {
+        ULOG_WARN("encoder: sw tuning must be set before the first frame");
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    /* Ranges mirror docs/API.md. 0 / -1 are the "keep the default"
+     * sentinels for threads / lookahead+bframes; the upper bounds stay
+     * inside every engine's field (x264 caps threads at 128, 256 is the
+     * common contract ceiling). */
+    if (tuning->threads < 0 || tuning->threads > 256 ||
+        tuning->lookahead < -1 || tuning->lookahead > 250 ||
+        tuning->bframes < -1 || tuning->bframes > 16) {
+        ULOG_WARN("encoder: sw tuning out of range (threads=%d lookahead=%d "
+                  "bframes=%d)", tuning->threads, tuning->lookahead,
+                  tuning->bframes);
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    if (tuning->preset && tuning->preset[0] == '\0') {
+        ULOG_WARN("encoder: sw tuning preset is an empty string");
+        return UCODEC_ERR_INVALID_ARG;
+    }
+    /* The low-latency contract is no B-frames and dts == pts; a tuning
+     * that asks for buffering cannot be honored without breaking it. */
+    if (enc->cfg.low_latency &&
+        (tuning->lookahead > 0 || tuning->bframes > 0)) {
+        ULOG_WARN("encoder: low-latency session refuses lookahead/bframes "
+                  "tuning");
+        return UCODEC_ERR_INVALID_ARG;
+    }
+
+    ucodec::SwTuning next;
+    next.has = true;
+    if (tuning->preset)
+        next.preset = tuning->preset;
+    next.threads = tuning->threads;
+    next.lookahead = tuning->lookahead;
+    next.bframes = tuning->bframes;
+
+    const ucodec_status st = enc->impl->set_sw_tuning(next);
+    if (st == UCODEC_OK) {
+        /* The live shape follows the accepted call: a P1-3 software
+         * rebuild opens the fresh session with it. */
+        enc->cfg.sw_tuning = next;
+        ULOG_INFO("encoder: sw tuning applied on %s (preset=%s threads=%d "
+                  "lookahead=%d bframes=%d)",
+                  enc->impl->engine_id(),
+                  next.preset.empty() ? "default" : next.preset.c_str(),
+                  next.threads, next.lookahead, next.bframes);
+    } else if (st == UCODEC_ERR_UNSUPPORTED) {
+        ULOG_INFO("encoder: sw tuning not supported on engine %s",
+                  enc->impl->engine_id());
+    } else {
+        ULOG_WARN("encoder: %s sw tuning refused: %s",
+                  enc->impl->engine_id(), enc->impl->last_error().c_str());
+    }
+    return st;
+}
+
 extern "C" ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc) {
     if (!ucodec::handle_registry_contains(enc)) {
         ULOG_ERROR("encoder: get_path on invalid handle");

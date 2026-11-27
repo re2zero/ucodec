@@ -22,7 +22,12 @@ const char* const kAv1Aliases[] = {"av01", nullptr};
 /* Software encoder option lists (flat key/value pairs). */
 const char* const kX264Ll[] = {"preset", "veryfast", "tune", "zerolatency",
                                 nullptr};
-const char* const kX264Rec[] = {"preset", "medium", nullptr};
+/* P1-7 recording profile: veryfast + the bounded lookahead/thread shape
+ * applied by the engine (sw_profile.h). The historic "medium" was an
+ * offline quality preset: at 4K its 40-frame lookahead plus auto threads
+ * (24 on a 16-core machine) plateaued at ~2.96 GB RSS - a screen
+ * recorder must not hold gigabytes while the user keeps working. */
+const char* const kX264Rec[] = {"preset", "veryfast", nullptr};
 const char* const kX265Ll[] = {"preset", "ultrafast", "tune", "zerolatency",
                                nullptr};
 /* Recording profile: medium preset, B-pyramid left to the encoder

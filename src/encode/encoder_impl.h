@@ -16,6 +16,19 @@ namespace ucodec {
 using PacketCb = void (*)(const uint8_t* data, int size, int64_t pts,
                           int64_t dts, int key, void* user);
 
+/* Software-encoder tuning (P1-7) in library-owned form: the public
+ * ucodec_sw_tuning carries a caller-owned preset string, this copy
+ * survives the call so a P1-3 rebuild opens the same shape. Sentinel
+ * values keep the profile default (threads 0, lookahead -1, bframes -1,
+ * empty preset). */
+struct SwTuning {
+    bool has = false;
+    std::string preset;
+    int threads = 0;
+    int lookahead = -1;
+    int bframes = -1;
+};
+
 struct EncConfig {
     std::string codec; /* canonical "h264"/"hevc" */
     int width = 0, height = 0, fps = 0;
@@ -35,6 +48,11 @@ struct EncConfig {
      * stream keeps the same VUI/sequence-header description. */
     bool has_color = false;
     ucodec_color_info color{};
+    /* Software tuning (P1-7). Filled by
+     * ucodec_encoder_set_sw_tuning() before the first picture and
+     * carried into a P1-3 software rebuild so the resumed session keeps
+     * the requested preset / lookahead / thread shape. */
+    SwTuning sw_tuning{};
 };
 
 class IEncoderImpl {
@@ -87,6 +105,18 @@ public:
      * answer. */
     virtual ucodec_status set_color_info(const ucodec_color_info& info) {
         (void)info;
+        return UCODEC_ERR_UNSUPPORTED;
+    }
+    /* Apply a software tuning request (P1-7). Only the direct software
+     * engines implement the knobs; everything else keeps the honest
+     * "no knob on this engine" answer. The public layer guarantees no
+     * picture was submitted, so an implementation may rebuild its
+     * library session; queued keyframe requests and a pending bitrate
+     * target survive the rebuild. A refused value (unknown preset,
+     * range already validated by the public layer) answers
+     * UCODEC_ERR_INVALID_ARG and leaves the previous shape in place. */
+    virtual ucodec_status set_sw_tuning(const SwTuning& tuning) {
+        (void)tuning;
         return UCODEC_ERR_UNSUPPORTED;
     }
     /* Does this implementation accept UCODEC_FMT_* as RAM input? */

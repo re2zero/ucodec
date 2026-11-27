@@ -55,6 +55,8 @@ ucodec_status ucodec_encoder_encode_dmabuf(ucodec_encoder*,
 ucodec_status ucodec_encoder_flush(ucodec_encoder*, ucodec_packet_cb, void*);
 ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder*);
 ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder*, int64_t bps);
+ucodec_status ucodec_encoder_set_sw_tuning(ucodec_encoder*,
+                                           const ucodec_sw_tuning*);
 ucodec_status ucodec_encoder_set_color_info(ucodec_encoder*,
                                             const ucodec_color_info*);
 ucodec_path     ucodec_encoder_get_path(ucodec_encoder*);
@@ -70,7 +72,7 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 | `width/height` | >0，≤8192 |
 | `fps` | 1..240 |
 | `bitrate` | bits/s，>0 |
-| `low_latency` | 1=低延迟（无 B、`dts==pts`）；0=录屏（允许 B） |
+| `low_latency` | 1=低延迟（无 B、`dts==pts`）；0=录屏（允许 B；软件档位默认 `veryfast` + 前视 10 帧 + 按帧池预算限线程，见「软件编码调参（P1-7）」） |
 | `prefer_hw` | 1=先试硬件；0=直接软件 |
 | `allow_sw_fallback` | 0=禁止软件腿（不禁止 hw→hw）；运行期硬件失败时的软件重建也受它约束（见「运行期回退（P1-3）」） |
 | `bit_depth` | 0/8=8-bit（历史默认）；10=10-bit 会话（P1-5，加性字段）；其他值 `INVALID_ARG` |
@@ -173,6 +175,40 @@ SOVERSION 0）；`bps` 取 1..2147483647 bits/s（每个引擎的 RC 字段都�
   encode）→ 该次 encode 返回 `SW_FAILED`；原地改参失败 →
   `set_bitrate` 返回 `HW_FAILED`/`SW_FAILED`（NVENC/libvpx 恢复旧目标
   后返回）。
+
+### 软件编码调参（P1-7）
+
+`ucodec_encoder_set_sw_tuning(enc, const ucodec_sw_tuning*)` 是加性 API
+（不改已有结构/签名，SOVERSION 0），给直调软件编码器（x264/x265）一个
+**按会话**覆盖编码档位与内存形状的入口：
+
+```c
+typedef struct {
+    const char* preset; /* 引擎预设名；NULL=保持档位默认        */
+    int threads;        /* 帧线程 1..256；0=引擎默认            */
+    int lookahead;      /* 前视帧 0..250；-1=默认；0=关闭       */
+    int bframes;        /* B 帧 0..16；-1=默认                  */
+} ucodec_sw_tuning;
+```
+
+- **录屏档位的默认形状**（`low_latency=0` 且软件引擎）：x264 用
+  `veryfast`，前视固定 10 帧，帧线程按帧池预算（400 MiB、每线程约 8 个
+  常驻全尺寸帧）反推。4K 落在 4 个帧线程，实测常驻 ~0.79 GB；改动前的
+  `medium` + 40 帧前视 + 自动线程（16 核上 24 个帧线程）在 4K 平台
+  稳定在 ~2.96 GB。1080p 约 0.30 GB。`UCODEC_ENC_THREADS` 保留原有的
+  显式覆盖语义（≤0 = x264 auto），显式调参优先于环境变量。
+- **时机**：必须在第一帧提交前调用（preset/前视要重开库会话，只有
+  尚未编码时无损）；之后调用 → `INVALID_ARG` 且不改变任何东西。
+  x264 在首帧惰性打开，x265 在 create 时打开、setter 会重建参数对象
+  并重开（尚无图像，无损；排队的关键帧请求与待生效码率目标保留）。
+- **取值**：`threads` 0..256、`lookahead` -1..250、`bframes` -1..16，
+  越界或空 preset 字符串 → `INVALID_ARG`；引擎不认识 preset 名 →
+  `INVALID_ARG`（会话保持原形状）。`low_latency=1` 的会话契约是无 B、
+  `dts==pts`：请求 `lookahead>0`/`bframes>0` → `INVALID_ARG`，只改
+  `threads` 合法。
+- **引擎**：x264/x265 实现；硬件会话（VAAPI/NVENC）与其他软件引擎
+  诚实 `UNSUPPORTED`（不改任何东西）。被接受的调参随 `EncConfig`
+  进入 P1-3 软件重建。会话 API 单线程，勿与 encode/destroy 并发。
 
 ### 运行期回退（P1-3）
 

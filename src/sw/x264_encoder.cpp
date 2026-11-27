@@ -6,12 +6,21 @@
  * removed in 0.3.0.
  *
  * Mapping = the historical wrapper's effective shape (n6.1 libx264.c):
- * param default + preset/tune from the codec row (veryfast+zerolatency /
- * medium), ABR rc with kbps bitrate, vbv buffer = rc_buffer_size/1000
- * (kbits), keyint = session GOP, bframes 0/3, threads =
- * UCODEC_ENC_THREADS or auto, open GOP, fps 1/fps. b_annexb stays at
- * the x264 default (1) - the NAL payloads are already Annex-B and are
- * delivered verbatim, pts/dts straight from pic_out.
+ * param default + preset/tune from the codec row (low latency:
+ * veryfast+zerolatency; recording: veryfast with the bounded profile
+ * below), ABR rc with kbps bitrate, keyint = session GOP, bframes 0/3,
+ * open GOP, fps 1/fps. b_annexb stays at the x264 default (1) - the NAL
+ * payloads are already Annex-B and are delivered verbatim, pts/dts
+ * straight from pic_out.
+ *
+ * P1-7 recording profile: upstream's recording shape (medium, 40-frame
+ * rc-lookahead, auto threads) is an offline encode shape - at 4K it
+ * plateaued at ~2.96 GB RSS (40 lookahead frames + 24 frame threads on
+ * a 16-core machine). Recording sessions now hold the lookahead at
+ * sw::kRecordingLookahead and cap frame threads by the frame-pool
+ * budget in sw_profile.h; UCODEC_ENC_THREADS keeps its override role
+ * and ucodec_encoder_set_sw_tuning() overrides preset/threads/lookahead/
+ * bframes per session.
  *
  * P1-2 bitrate retarget: x264_encoder_reconfig does not change an ABR
  * bitrate (upstream reconfig only carries VBV/CBR and CRF; measured
@@ -22,12 +31,14 @@
 
 #include "../common/codec_table.h"
 #include "../common/uc_log.h"
+#include "sw_profile.h"
 
 #include <x264.h>
 
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ucodec {
@@ -52,7 +63,20 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "x264 engine encodes 8-bit h264 only");
         }
-        x264_param_default(&params_);
+        if (!build_params(reason))
+            return UCODEC_ERR_SW_FAILED;
+        /* The encoder opens lazily at the first frame: i_csp follows
+         * the input format (I420/NV12), the wrapper's lazy shape. */
+        return UCODEC_OK;
+    }
+
+    /* P1-7: (re)build params_ from the session config and the accepted
+     * tuning. Returns false when the requested preset is unknown (the
+     * tuning setter maps that to INVALID_ARG; init only ever sees the
+     * codec table's own preset, so a failure there is a table bug). */
+    bool build_params(std::string* reason) {
+        x264_param_t p;
+        x264_param_default(&p);
         /* Row options: {preset, value, tune, value, nullptr} - the same
          * strings the wrapper feeds through av_opt. */
         const char* preset = nullptr;
@@ -63,39 +87,75 @@ public:
             if (std::strcmp(o[0], "preset") == 0) preset = o[1];
             if (std::strcmp(o[0], "tune") == 0) tune = o[1];
         }
+        /* P1-7: an explicit tuning preset replaces the profile preset. */
+        if (cfg_.sw_tuning.has && !cfg_.sw_tuning.preset.empty())
+            preset = cfg_.sw_tuning.preset.c_str();
         if ((preset || tune) &&
-            x264_param_default_preset(&params_, preset, tune) < 0) {
-            return fail(reason, UCODEC_ERR_SW_FAILED,
-                        "x264_param_default_preset failed");
+            x264_param_default_preset(&p, preset, tune) < 0) {
+            err_ = std::string("x264 preset rejected: ")
+                    + (preset ? preset : tune);
+            if (reason) *reason = err_;
+            return false;
         }
-        params_.rc.i_bitrate = static_cast<int>(kbps(cfg_.bitrate));
-        params_.rc.i_rc_method = X264_RC_ABR;
+        p.rc.i_bitrate = static_cast<int>(kbps(bitrate_));
+        p.rc.i_rc_method = X264_RC_ABR;
         /* No vbv: the SW wrapper never sets rc_buffer_size (that is a
          * VAAPI/NVENC session field) - x264 runs pure ABR here. */
-        params_.i_width = cfg_.width;
-        params_.i_height = cfg_.height;
-        params_.i_keyint_max =
-            cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10;
-        params_.i_bframe = cfg_.low_latency ? 0 : 3;
-        params_.i_threads = env_threads();
+        p.i_width = cfg_.width;
+        p.i_height = cfg_.height;
+        p.i_keyint_max = cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10;
+        p.i_bframe = cfg_.low_latency ? 0 : 3;
+        if (cfg_.sw_tuning.has && cfg_.sw_tuning.bframes >= 0)
+            p.i_bframe = cfg_.sw_tuning.bframes;
         /* Wrapper-effective shape (option string, E2 evidence): bf=0
          * sessions run open GOP, bf>0 sessions closed GOP. */
-        params_.b_open_gop = cfg_.low_latency ? 1 : 0;
-        params_.i_fps_num = cfg_.fps;
-        params_.i_fps_den = 1;
-        params_.i_log_level = X264_LOG_WARNING;
+        p.b_open_gop = p.i_bframe == 0 ? 1 : 0;
+        p.i_fps_num = cfg_.fps;
+        p.i_fps_den = 1;
+        p.i_log_level = X264_LOG_WARNING;
+        apply_tuning_shape(&p);
         /* P1-6: SDR colour description in the VUI. The linked x264
          * (build 160) has no HDR10 mastering/CLL fields - a description
          * asking for those groups is refused as a whole (nothing is
          * applied) instead of dropping them silently. */
         if (cfg_.has_color) {
             std::string why;
-            if (!apply_color(cfg_.color, &why))
-                return fail(reason, UCODEC_ERR_UNSUPPORTED, why);
+            if (!apply_color(&p, cfg_.color, &why)) {
+                err_ = why;
+                return false;
+            }
         }
-        /* The encoder opens lazily at the first frame: i_csp follows
-         * the input format (I420/NV12), the wrapper's lazy shape. */
-        return UCODEC_OK;
+        params_ = p;
+        return true;
+    }
+
+    /* P1-7: thread/lookahead shape. The recording profile is bounded by
+     * default (see sw_profile.h): a 4K x264 `medium` session otherwise
+     * holds a 40-frame lookahead plus auto threads and plateaus at
+     * ~2.96 GB. UCODEC_ENC_THREADS keeps its historic override
+     * semantics (<= 0 => x264 auto); an explicit tuning wins over it. */
+    void apply_tuning_shape(x264_param_t* p) {
+        const bool has = cfg_.sw_tuning.has;
+        if (cfg_.low_latency) {
+            /* tune=zerolatency already disabled the lookahead and
+             * B-frames; the public layer refuses tuning that asks for
+             * buffering in a low-latency session. */
+            p->i_threads = env_threads();
+            if (has && cfg_.sw_tuning.threads > 0)
+                p->i_threads = cfg_.sw_tuning.threads;
+            return;
+        }
+        p->rc.i_lookahead = (has && cfg_.sw_tuning.lookahead >= 0)
+                                    ? cfg_.sw_tuning.lookahead
+                                    : sw::kRecordingLookahead;
+        if (has && cfg_.sw_tuning.threads > 0) {
+            p->i_threads = cfg_.sw_tuning.threads;
+        } else if (const char* t = ::getenv("UCODEC_ENC_THREADS")) {
+            p->i_threads = std::atoi(t); /* <=0 -> x264 auto */
+        } else {
+            p->i_threads = sw::recording_frame_threads(
+                cfg_.width, cfg_.height, auto_frame_threads());
+        }
     }
 
     ~X264Encoder() override {
@@ -110,12 +170,37 @@ public:
             return UCODEC_ERR_INVALID_ARG;
         }
         std::string why;
-        if (!apply_color(info, &why)) {
+        if (!apply_color(&params_, info, &why)) {
             err_ = why;
             return UCODEC_ERR_UNSUPPORTED;
         }
         cfg_.has_color = true;
         cfg_.color = info;
+        return UCODEC_OK;
+    }
+
+    /* P1-7: rebuild the (not yet opened) x264 configuration with the
+     * requested shape. The public layer guarantees nothing was coded,
+     * so the configuration may still change; a queued keyframe request
+     * and a pending bitrate target live in this object and survive. */
+    ucodec_status set_sw_tuning(const SwTuning& tuning) override {
+        /* x264 opens lazily at the first submission. An open-but-unused
+         * session is reachable when the first encode failed before
+         * coding; closing it is lossless because no picture was
+         * delivered. */
+        if (opened_) {
+            x264_encoder_close(encoder_);
+            encoder_ = nullptr;
+            opened_ = false;
+        }
+        const SwTuning previous = cfg_.sw_tuning;
+        cfg_.sw_tuning = tuning;
+        std::string why;
+        if (!build_params(&why)) {
+            cfg_.sw_tuning = previous;
+            err_ = why;
+            return UCODEC_ERR_INVALID_ARG;
+        }
         return UCODEC_OK;
     }
 
@@ -245,17 +330,27 @@ private:
 
     /* x264 VUI colour fields are raw H.273 code points; x264 writes
      * colour_description_present when any of the three is nonzero. */
-    bool apply_color(const ucodec_color_info& info, std::string* why) {
+    bool apply_color(x264_param_t* p, const ucodec_color_info& info,
+                     std::string* why) {
         if (info.mastering_display_present ||
             info.content_light_level_present) {
             *why = "linked x264 has no HDR10 mastering/CLL fields";
             return false;
         }
-        params_.vui.b_fullrange = info.range;
-        params_.vui.i_colorprim = info.primaries;
-        params_.vui.i_transfer = info.transfer;
-        params_.vui.i_colmatrix = info.matrix;
+        p->vui.b_fullrange = info.range;
+        p->vui.i_colorprim = info.primaries;
+        p->vui.i_transfer = info.transfer;
+        p->vui.i_colmatrix = info.matrix;
         return true;
+    }
+
+    /* x264's automatic frame-thread count (encoder.c: cores * 1.5, capped
+     * at 128); used as the upper bound for the recording pool cap. */
+    static int auto_frame_threads() {
+        unsigned cores = std::thread::hardware_concurrency();
+        if (cores == 0) cores = 1;
+        const int threads = static_cast<int>(cores * 3 / 2);
+        return threads > 128 ? 128 : threads;
     }
 
     ucodec_status drain_delayed(PacketCb cb, void* user) {

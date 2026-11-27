@@ -1368,3 +1368,175 @@ TEST(EncoderRam, TenBitCreateWithPreferHw) {
     EXPECT_FALSE(sink.packets.empty());
     ucodec_encoder_destroy(e);
 }
+
+/* ---------------- P1-7: software-encoder tuning ---------------- */
+
+/* A tuning accepted before the first picture must shape a working
+ * recording session: the stream still decodes frame-exact, so the
+ * knobs only changed the encoder configuration, not the contract. */
+TEST(EncoderRam, SwTuningAppliesBeforeFirstFrame) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t{};
+    t.preset = "ultrafast";
+    t.threads = 2;
+    t.lookahead = 0;
+    t.bframes = 0;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 20, &sink));
+    ASSERT_FALSE(sink.packets.empty());
+    EXPECT_EQ(20u, decode_sw_stream("h264", sink.packets).size());
+    ucodec_encoder_destroy(e);
+}
+
+/* A refused preset changes nothing: the session keeps its previous
+ * shape and the next (valid) tuning still applies. */
+TEST(EncoderRam, SwTuningRefusedPresetChangesNothing) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning bad{};
+    bad.preset = "no-such-preset";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &bad));
+
+    ucodec_sw_tuning good{};
+    good.preset = "veryfast";
+    good.threads = 2;
+    good.lookahead = 5;
+    good.bframes = 2;
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &good));
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 20, &sink));
+    EXPECT_EQ(20u, decode_sw_stream("h264", sink.packets).size());
+    ucodec_encoder_destroy(e);
+}
+
+/* Tuning is an open property: after a picture was accepted the
+ * configuration can no longer change, and the call must say so. */
+TEST(EncoderRam, SwTuningAfterFirstFrameRejected) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    yuv.fill(0);
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                   PacketSink::cb, &sink));
+    ucodec_sw_tuning t{};
+    t.threads = 2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_encoder_destroy(e);
+}
+
+/* The low-latency contract (no B-frames, dts == pts) cannot be tuned
+ * away; thread-only tuning stays legal. */
+TEST(EncoderRam, SwTuningLowLatencyRefusesBuffering) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000,
+                                 /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning buffered{};
+    buffered.lookahead = 5;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(e, &buffered));
+    buffered.lookahead = -1;
+    buffered.bframes = 2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(e, &buffered));
+
+    ucodec_sw_tuning threads_only{};
+    threads_only.threads = 2;
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &threads_only));
+    ucodec_encoder_destroy(e);
+}
+
+TEST(EncoderRam, SwTuningOutOfRangeRejected) {
+    ucodec_encoder* e = make_enc("h264", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG,
+              ucodec_encoder_set_sw_tuning(e, nullptr));
+
+    ucodec_sw_tuning t{};
+    t.threads = -1;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.threads = 257;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.threads = 0;
+    t.lookahead = -2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.lookahead = 251;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.lookahead = -1;
+    t.bframes = -2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.bframes = 17;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.bframes = -1;
+    t.preset = "";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_encoder_destroy(e);
+}
+
+/* x265 opens eagerly at create, so its setter has to rebuild the
+ * parameter object and reopen the session; the stream must stay
+ * frame-exact. */
+TEST(EncoderRam, SwTuningHevcRecordingApplies) {
+    ucodec_encoder* e = make_enc("hevc", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t{};
+    t.preset = "faster";
+    t.threads = 2;
+    t.lookahead = 5;
+    t.bframes = 2;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 20, &sink));
+    ASSERT_FALSE(sink.packets.empty());
+    EXPECT_EQ(20u, decode_sw_stream("hevc", sink.packets).size());
+    ucodec_encoder_destroy(e);
+}
+
+/* Recording defaults are memory-bounded: 720p must stay far below the
+ * old unbounded frame-pool shape. The gate is deliberately loose (the
+ * 4K fix took the pool from ~2.96 GB to <1 GB; 720p is a fraction of
+ * that) so CI noise and allocator differences cannot flake it. */
+TEST(EncoderRam, RecordingProfilePoolIsBounded) {
+    const long before = rss_kb();
+    ASSERT_GE(before, 0);
+    ucodec_encoder* e = make_enc("h264", 1280, 720, 4000000,
+                                 /*low_latency=*/0);
+    if (!e) GTEST_SKIP() << "h264 SW encoder not in build";
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(1280, 720);
+    long long bytes = 0;
+    for (int i = 0; i < 120; ++i) {
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK,
+                  ucodec_encoder_encode_ram(e, &yuv.frame, count_bytes, &bytes));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, count_bytes, &bytes));
+    const long after = rss_kb();
+    ucodec_encoder_destroy(e);
+    EXPECT_GT(bytes, 0);
+#if defined(UCODEC_TEST_ASAN)
+    (void)after;
+    GTEST_LOG_(INFO) << "pool gate is release-only (ASan quarantine)";
+#else
+    EXPECT_LE(after - before, 256 * 1024)
+        << "720p recording session pool grew " << (after - before)
+        << " kB - the bounded recording profile regressed";
+#endif
+}

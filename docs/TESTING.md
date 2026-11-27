@@ -108,7 +108,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 |---|---|---|---|---|
 | 1 | `probe` | unit | 无 | 矩阵自洽；无设备不崩 |
 | 2 | `api_boundary` | unit | 无 | 非法参数/句柄返回明确状态；零帧 flush 不阻塞且会话可继续用；内部引擎槽默认 `request_keyframe`/`set_bitrate` = `UNSUPPORTED`；`set_bitrate` 越界（0/负/2^31/INT64_MAX）与销毁后句柄 → `INVALID_ARG` |
-| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
+| 3 | `encoder_ram` | unit | 无 | h264/hevc/vp9/av1 SW 回环；B 帧/dts/key；LL 逐帧交付（h264/hevc/vp9）；**关键帧请求**（目标帧 `key=1`、排队两次=两帧、LL `dts==pts`、录屏 B 帧 dts 单调、请求跨零帧 flush 不丢）；**动态码率**（四路窗口随目标、双向、重启不丢帧、key 只落在 0/重启点、录屏 dts 单调、同值 no-op）；**软件编码调参（P1-7）**（首帧前 preset/threads/lookahead/bframes 生效且回环帧数一致、未知 preset 不改形状、首帧后拒绝、LL 拒绝前视/B 帧、越界值与空 preset 拒绝、x265 重开参数对象、录屏档位 720p 帧池上限）；**运行期回退注入**（SW 会话只报错不重建、注入窗口后会话继续、reason 无 fallback 标记） |
 | 4 | `decoder_ram` | unit | 无 | 内嵌流帧数/PTS；坏包不崩；形状拒绝；h264 B 帧显示序 PTS；可恢复状态不杀会话；无输出看门狗（SW 机验证不误触发/不卡死）；VP9 超帧逐帧交付 + `pts+k`、`show_existing` 用显示包 PTS；dav1d 多 TU 包 `pts+k`；**运行期 `UNSUPPORTED` 续链**（注入：hw→下一引擎重试同包并逐像素对纯软件参考、参数集前缀重放、LP 会话重试转换后字节；SW 尾/禁止 SW/首帧后拒绝三条不续链边界） |
 | 5 | `nvenc_roundtrip` | unit | NVENC | NVENC→NVDEC/SW 回环；关键帧请求（LL 下一包 key、录屏 B 帧目标帧 key + dts 单调）；动态码率（原地 reconfigure、窗口跟随、无额外 IDR、LL `dts==pts`、录屏 dts 单调）；**运行期回退**（LL 重提不丢帧/录屏前缀+续航/禁止回退/交付后失败不重提；拆除仍编码中的会话前按 NVENC API 契约 EOS flush，ASan+RTX 5090 抓到的 `nvEncDestroyEncoder` 内驱动 SEGV）；**AV1 8/10-bit 回环**（创建位深 + 序列头 `high_bitdepth`/Main profile 断言 + dav1d 解码逐帧 PSNR；P010 与 YUV420P10 输入交替；RTX 5090）；无硬件 SKIP |
 | 6 | `dmabuf_output` | unit | VAAPI | VA dmabuf 导出描述符/fd 生命周期；**DMABUF 输入硬件失败不回退**（HW_FAILED + 路径/描述符校验不变）；**运行期形状拒绝不跳软件**（注入：路径不变、reason 含 `dmabuf output has no software hop`、触发包未被消费） |
@@ -331,6 +331,7 @@ AV1 的数值同时验证了两处易错点：OBU 内 R,G,B 顺序（API 的 G,B
 | 10-bit 编码（P1-5） | ✅ | `ucodec_enc_config.bit_depth=10`：x265（HEVC）、SVT-AV1（AV1）、libvpx（VP9 Profile2）软腿编码→软解回环，解码面 `UCODEC_FMT_YUV420P10`、帧数/pts 覆盖、逐平面 PSNR >32 dB（10-bit 峰值）；`YUV420P10` 直通与 `P010` 转换两路；8-bit 帧进 10-bit 会话 `INVALID_ARG` 且会话仍可用，反向亦然；h264 的 10-bit 创建 `UNSUPPORTED`；非法位深 `INVALID_ARG`；10-bit 关键帧请求 |
 | 10-bit 硬件编码（P1-5d/e） | ✅ | Intel iHD：HEVC Main10 编码→VA VLD 解码（P010，逐平面 PSNR）与 de265 软解（YUV420P10）双路；P010 dmabuf 导出→编码器零拷贝导入回环；P600：HEVC Main10 NVENC 编码→de265 软解；两者均解析 SPS 断言 `profile_idc=2` / `bit_depth=10`；驱动无 10-bit 编码器（Pascal 的 AV1、无 Main10 的 VA）→ 创建期 `UNSUPPORTED`，`prefer_hw=1` 落到下一跳 |
 | 色彩元数据（P1-6） | ✅ | SDR 三要素/range 四 codec 回环；HDR10 MDCV/CLL：x265、SVT-AV1、VA iHD h264/hevc 写入并由公共层与 ffprobe 双向确认；x264/libvpx/NVENC 拒绝 HDR10；描述跨 P1-3 回退续传（NVENC 注入腿）；ffprobe 独立仲裁见 §4.2 |
+| 软件编码调参（P1-7） | ✅ | x264/x265：首帧前 preset/threads/lookahead/bframes 生效（回环帧数一致）、首帧后 `INVALID_ARG`、未知 preset/空串/越界 `INVALID_ARG` 且形状不变、LL 拒绝前视/B 帧；x265 重开参数对象后仍回环；录屏默认档位 4K 实测常驻 0.79 GB（原 `medium`+auto 为 2.96 GB）、720p 帧池门禁 |
 | 奇数尺寸/最小尺寸 | ⚠️ | 各引擎明确拒绝 |
 
 ### 5.8 打包与 ABI

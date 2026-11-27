@@ -215,7 +215,11 @@ typedef struct {
     int64_t bitrate;        /* bits/s, > 0 required                      */
     int low_latency;        /* 1: remote assist (zerolatency, no B-frames,
                                dts == pts); 0: recording-friendly
-                               defaults, B-frames allowed (S7)          */
+                               defaults, B-frames allowed (S7). The
+                               recording software profile is
+                               memory-bounded (lookahead 10, capped
+                               frame threads); see
+                               ucodec_encoder_set_sw_tuning. */
     int prefer_hw;          /* 1: try VAAPI first                        */
     int allow_sw_fallback;  /* 0: hw failure => UCODEC_ERR_HW_FAILED.
                                With 1, a hardware encode failure at run
@@ -359,6 +363,51 @@ ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc, int64_t bps);
  * into a P1-3 software rebuild whenever the software slot can carry it. */
 ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
                                             const ucodec_color_info* info);
+
+/* ------------------------------------------------------------------ */
+/* Software-encoder tuning (P1-7)                                      */
+/* ------------------------------------------------------------------ */
+
+/* Per-session tuning for the direct software encoders. Every field is
+ * optional; the sentinel value keeps the session's profile default:
+ *
+ *   preset    - engine preset name (x264/x265: "ultrafast" ..
+ *               "placebo"); NULL keeps the profile preset.
+ *   threads   - frame threads, 1..256; 0 keeps the engine default.
+ *   lookahead - rate-control lookahead in frames, 0..250; -1 keeps the
+ *               default, 0 disables the lookahead (no frame pool held).
+ *   bframes   - consecutive B-frames, 0..16; -1 keeps the default.
+ *
+ * The recording profile (low_latency=0) is memory-bounded by default:
+ * the software engines hold rc-lookahead at 10 frames and cap their
+ * frame threads by a frame-pool budget, because a 4K x264 `medium`
+ * session otherwise allocates ~3 GB of frame buffers (40-frame
+ * lookahead plus auto threads = 24 frame threads on a 16-core
+ * machine). A tuning call overrides those defaults per session.
+ *
+ * low_latency=1 sessions keep their contract (no B-frames, dts == pts):
+ * asking for lookahead > 0 or bframes > 0 is refused with
+ * UCODEC_ERR_INVALID_ARG (the zerolatency tune already disables both).
+ *
+ * The call must happen before the first picture is submitted: a preset
+ * or lookahead change reopens the library session, which is only
+ * lossless while nothing has been coded. Afterwards INVALID_ARG,
+ * nothing changes. Out-of-range values and unknown presets are
+ * INVALID_ARG. The tuning is implemented by the direct software
+ * engines (x264, x265); hardware sessions and engines without these
+ * knobs answer UCODEC_ERR_UNSUPPORTED and apply nothing. Accepted
+ * values are kept in the session and carried into a P1-3 software
+ * rebuild. Session APIs are single-threaded: do not call this
+ * concurrently with encode/destroy. */
+typedef struct {
+    const char* preset;
+    int threads;
+    int lookahead;
+    int bframes;
+} ucodec_sw_tuning;
+
+ucodec_status ucodec_encoder_set_sw_tuning(ucodec_encoder* enc,
+                                           const ucodec_sw_tuning* tuning);
 
 ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);
 

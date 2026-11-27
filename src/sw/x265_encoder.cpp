@@ -9,9 +9,14 @@
  * param default_preset from the codec row (ultrafast+zerolatency /
  * medium), ABR rc with kbps bitrate, vbvMaxBitrate 0 (rc_max_rate unset),
  * bRepeatHeaders = 1 (no GLOBAL_HEADER), keyint/bframes from the
- * session, I420 8/10-bit, frameNumThreads = UCODEC_ENC_THREADS or auto.
- * x265 NAL payloads are Annex-B and are delivered verbatim; pts rides
- * the picture's userData round-trip.
+ * session, I420 8/10-bit, frameNumThreads = UCODEC_ENC_THREADS or the
+ * wrapper's 1. x265 NAL payloads are Annex-B and are delivered
+ * verbatim; pts rides the picture's userData round-trip.
+ *
+ * P1-7 tuning: the recording shape (preset, threads, lookahead,
+ * bframes) can be overridden per session through
+ * ucodec_encoder_set_sw_tuning(); the parameter object is rebuilt and
+ * the session reopened while nothing has been coded.
  *
  * P1-5a 10-bit (cfg.bit_depth == 10): the multilib API object comes from
  * x265_api_get(10) (Debian builds 8/10/12-bit into one library), the
@@ -68,8 +73,28 @@ public:
                             "linked libx265 has no 10-bit API");
             return fail(reason, UCODEC_ERR_SW_FAILED, "x265_api_get failed");
         }
-        params_ = api_->param_alloc();
-        api_->param_default(params_);
+        std::string why;
+        if (!build_params(&why))
+            return fail(reason, UCODEC_ERR_SW_FAILED, why);
+        encoder_ = api_->encoder_open(params_);
+        if (!encoder_) {
+            return fail(reason, UCODEC_ERR_SW_FAILED,
+                        "x265_encoder_open failed");
+        }
+        return UCODEC_OK;
+    }
+
+    /* P1-7: (re)build the x265 parameter object from the session config
+     * and the accepted tuning. Built into a fresh object and swapped in
+     * on success, so a refused preset leaves the session's shape (and
+     * params_) untouched. */
+    bool build_params(std::string* why) {
+        x265_param* p = api_->param_alloc();
+        if (!p) {
+            *why = "x265 param_alloc failed";
+            return false;
+        }
+        api_->param_default(p);
         const char* preset = nullptr;
         const char* tune = nullptr;
         const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
@@ -78,10 +103,15 @@ public:
             if (std::strcmp(o[0], "preset") == 0) preset = o[1];
             if (std::strcmp(o[0], "tune") == 0) tune = o[1];
         }
+        /* P1-7: an explicit tuning preset replaces the profile preset. */
+        if (cfg_.sw_tuning.has && !cfg_.sw_tuning.preset.empty())
+            preset = cfg_.sw_tuning.preset.c_str();
         if ((preset || tune) &&
-            api_->param_default_preset(params_, preset, tune) < 0) {
-            return fail(reason, UCODEC_ERR_SW_FAILED,
-                        "param_default_preset failed");
+            api_->param_default_preset(p, preset, tune) < 0) {
+            *why = std::string("x265 preset rejected: ")
+                    + (preset ? preset : tune);
+            api_->param_free(p);
+            return false;
         }
         /* Row-specific knobs (b-pyramid and friends) after the preset. */
         for (o = cfg_.low_latency ? desc_->sw_ll_opts : desc_->sw_rec_opts;
@@ -89,57 +119,72 @@ public:
             if (std::strcmp(o[0], "preset") == 0 ||
                 std::strcmp(o[0], "tune") == 0)
                 continue;
-            if (api_->param_parse(params_, o[0], o[1]) < 0) {
-                return fail(reason, UCODEC_ERR_SW_FAILED,
-                            std::string("x265 option rejected: ") + o[0] +
-                                "=" + o[1]);
+            if (api_->param_parse(p, o[0], o[1]) < 0) {
+                *why = std::string("x265 option rejected: ") + o[0] + "=" +
+                        o[1];
+                api_->param_free(p);
+                return false;
             }
         }
-        params_->rc.bitrate = static_cast<int>(kbps(cfg_.bitrate));
-        params_->rc.rateControlMode = X265_RC_ABR;
-        params_->rc.vbvMaxBitrate = 0; /* wrapper: rc_max_rate unset */
-        params_->bRepeatHeaders = 1;   /* wrapper: no GLOBAL_HEADER */
-        params_->sourceWidth = cfg_.width;
-        params_->sourceHeight = cfg_.height;
-        params_->fpsNum = cfg_.fps;
-        params_->fpsDenom = 1;
-        params_->frameNumThreads = env_threads();
+        p->rc.bitrate = static_cast<int>(kbps(bitrate_));
+        p->rc.rateControlMode = X265_RC_ABR;
+        p->rc.vbvMaxBitrate = 0; /* wrapper: rc_max_rate unset */
+        p->bRepeatHeaders = 1;   /* wrapper: no GLOBAL_HEADER */
+        p->sourceWidth = cfg_.width;
+        p->sourceHeight = cfg_.height;
+        p->fpsNum = cfg_.fps;
+        p->fpsDenom = 1;
+        p->frameNumThreads = env_threads();
+        if (cfg_.sw_tuning.has && cfg_.sw_tuning.threads > 0)
+            p->frameNumThreads = cfg_.sw_tuning.threads;
         /* Wrapper parses keyint/bframes from the session (libx265.c):
          * gop_size/max_b_frames - the SW wrapper sets 0/3. CSP comes
          * from the pixel format (I420 8-bit). */
+        int bframes = cfg_.low_latency ? 0 : 3;
+        if (cfg_.sw_tuning.has && cfg_.sw_tuning.bframes >= 0)
+            bframes = cfg_.sw_tuning.bframes;
         {
             char buf[16];
             snprintf(buf, sizeof(buf), "%d",
                      cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10);
-            api_->param_parse(params_, "keyint", buf);
-            snprintf(buf, sizeof(buf), "%d", cfg_.low_latency ? 0 : 3);
-            api_->param_parse(params_, "bframes", buf);
+            api_->param_parse(p, "keyint", buf);
+            snprintf(buf, sizeof(buf), "%d", bframes);
+            api_->param_parse(p, "bframes", buf);
+            /* P1-7: an explicit lookahead overrides the preset's value
+             * (x265 medium: 20 frames). */
+            if (cfg_.sw_tuning.has && cfg_.sw_tuning.lookahead >= 0) {
+                snprintf(buf, sizeof(buf), "%d",
+                         cfg_.sw_tuning.lookahead);
+                if (api_->param_parse(p, "rc-lookahead", buf) < 0) {
+                    *why = "x265 rc-lookahead rejected";
+                    api_->param_free(p);
+                    return false;
+                }
+            }
         }
-        params_->internalCsp = X265_CSP_I420;
-        params_->internalBitDepth = depth; /* 8 or 10 (multilib) */
+        p->internalCsp = X265_CSP_I420;
+        p->internalBitDepth = cfg_.bit_depth; /* 8 or 10 (multilib) */
         /* Wrapper VUI/GOP shape (libx265.c, unconditional fields):
          * video-signal-type present always, full range off for
          * YUV420P, open GOP (no CLOSED_GOP flag), PSNR off. The VUI
          * bits live in the SPS - without them the header mismatches. */
-        params_->bEnablePsnr = 0;
-        params_->bOpenGOP = 1;
-        params_->vui.bEnableVideoSignalTypePresentFlag = 1;
-        params_->vui.bEnableVideoFullRangeFlag = 0;
+        p->bEnablePsnr = 0;
+        p->bOpenGOP = 1;
+        p->vui.bEnableVideoSignalTypePresentFlag = 1;
+        p->vui.bEnableVideoFullRangeFlag = 0;
         /* P1-6: the requested colour description replaces the wrapper's
          * fixed VUI arm (video signal type stays present, full range and
          * the colour triple follow the caller; HDR10 groups ride the
          * MDCV/CLL strings/fields x265 emits as prefix SEI). */
-        if (cfg_.has_color) apply_color(cfg_.color);
+        if (cfg_.has_color) apply_color(p, cfg_.color);
         /* X265_LOG_INFO = the x265 default: the log level is part of
          * the info-SEI option string, so it changes the bitstream. */
-        params_->logLevel = X265_LOG_INFO;
+        p->logLevel = X265_LOG_INFO;
 
-        encoder_ = api_->encoder_open(params_);
-        if (!encoder_) {
-            return fail(reason, UCODEC_ERR_SW_FAILED,
-                        "x265_encoder_open failed");
-        }
-        return UCODEC_OK;
+        if (params_)
+            api_->param_free(params_);
+        params_ = p;
+        return true;
     }
 
     ucodec_status set_color_info(const ucodec_color_info& info) override {
@@ -149,7 +194,7 @@ public:
         }
         cfg_.has_color = true;
         cfg_.color = info;
-        apply_color(info);
+        apply_color(params_, info);
         /* The VUI is baked into the SPS at open; no picture exists yet,
          * so reopening is lossless. Queued keyframe requests and a
          * pending bitrate retarget live in this object and survive. */
@@ -161,6 +206,35 @@ public:
         if (!encoder_)
             return fail(nullptr, UCODEC_ERR_SW_FAILED,
                         "x265_encoder_open(color reopen) failed");
+        return UCODEC_OK;
+    }
+
+    /* P1-7: rebuild the parameter object with the requested preset /
+     * threads / lookahead / bframes and reopen the session. x265 opens
+     * eagerly at create, but the public layer guarantees nothing was
+     * coded, so the reopen is lossless; queued keyframe requests and a
+     * pending bitrate target survive in this object. */
+    ucodec_status set_sw_tuning(const SwTuning& tuning) override {
+        if (submitted_) {
+            err_ = "x265 session already coded pictures";
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        const SwTuning previous = cfg_.sw_tuning;
+        cfg_.sw_tuning = tuning;
+        std::string why;
+        if (!build_params(&why)) {
+            cfg_.sw_tuning = previous;
+            err_ = why;
+            return UCODEC_ERR_INVALID_ARG;
+        }
+        if (encoder_) {
+            api_->encoder_close(encoder_);
+            encoder_ = nullptr;
+        }
+        encoder_ = api_->encoder_open(params_);
+        if (!encoder_)
+            return fail(nullptr, UCODEC_ERR_SW_FAILED,
+                        "x265_encoder_open(tuning reopen) failed");
         return UCODEC_OK;
     }
 
@@ -309,13 +383,13 @@ private:
      * the chromaticity coordinates, 0.0001 cd/m^2 for the luminances);
      * maxCLL/maxFall are cd/m^2. The string must outlive encoder_open,
      * which is why it lives in a member. */
-    void apply_color(const ucodec_color_info& info) {
-        params_->vui.bEnableVideoSignalTypePresentFlag = 1;
-        params_->vui.bEnableVideoFullRangeFlag = info.range;
-        params_->vui.bEnableColorDescriptionPresentFlag = 1;
-        params_->vui.colorPrimaries = info.primaries;
-        params_->vui.transferCharacteristics = info.transfer;
-        params_->vui.matrixCoeffs = info.matrix;
+    void apply_color(x265_param* p, const ucodec_color_info& info) {
+        p->vui.bEnableVideoSignalTypePresentFlag = 1;
+        p->vui.bEnableVideoFullRangeFlag = info.range;
+        p->vui.bEnableColorDescriptionPresentFlag = 1;
+        p->vui.colorPrimaries = info.primaries;
+        p->vui.transferCharacteristics = info.transfer;
+        p->vui.matrixCoeffs = info.matrix;
         if (info.mastering_display_present) {
             char buf[192];
             std::snprintf(
@@ -326,19 +400,19 @@ private:
                 info.white_point_x, info.white_point_y, info.max_luminance,
                 info.min_luminance);
             mdcv_ = buf;
-            params_->masteringDisplayColorVolume = mdcv_.c_str();
+            p->masteringDisplayColorVolume = mdcv_.c_str();
         } else {
             mdcv_.clear();
-            params_->masteringDisplayColorVolume = nullptr;
+            p->masteringDisplayColorVolume = nullptr;
         }
         if (info.content_light_level_present) {
-            params_->maxCLL =
+            p->maxCLL =
                 static_cast<uint16_t>(info.max_content_light_level);
-            params_->maxFALL =
+            p->maxFALL =
                 static_cast<uint16_t>(info.max_pic_average_light_level);
         } else {
-            params_->maxCLL = 0;
-            params_->maxFALL = 0;
+            p->maxCLL = 0;
+            p->maxFALL = 0;
         }
     }
 
