@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+# P2-2 hardware gate entry point.
+#
+# GitHub-hosted runners have no GPU, so the VAAPI/NVENC/NVDEC real-session
+# gates and the GPU soaks run on a self-hosted machine registered with the
+# `ucodec-hw` label (the P600 / Intel iHD / RTX 5090 fleet). The runner is
+# expected to have the same dev packages as ci.yml (or the extracted
+# prefixes documented in TESTING.md).
+#
+# Dispatch with hw=va on an Intel/AMD machine and hw=nv on a machine with
+# the NVIDIA driver + ffnvcodec headers. require_hw=1 turns honest SKIPs
+# into failures, which is how a declared hardware gate should behave.
+name: hardware
+
+on:
+  workflow_dispatch:
+    inputs:
+      hw:
+        description: Hardware family of the selected runner
+        type: choice
+        options: [va, nv]
+        default: va
+      require_hw:
+        description: Fail instead of SKIP when the hardware is missing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    runs-on: [self-hosted, linux, ucodec-hw]
+    timeout-minutes: 240
+    env:
+      UCODEC_REQUIRE_HW: ${{ inputs.require_hw && inputs.hw || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure default (Werror)
+        run: >
+          cmake -S . -B build-all -DUCODEC_WERROR=ON
+          -DUCODEC_ENABLE_NVENC=${{ inputs.hw == 'nv' && 'ON' || 'OFF' }}
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build default
+        run: cmake --build build-all -j"$(nproc)"
+      - name: "ctest default (serial: GPU sessions share the lock)"
+        run: ctest --test-dir build-all --output-on-failure
+      - name: Configure ASan
+        run: >
+          cmake -S . -B build-asan -DUCODEC_ENABLE_ASAN=ON -DUCODEC_WERROR=ON
+          -DUCODEC_ENABLE_NVENC=${{ inputs.hw == 'nv' && 'ON' || 'OFF' }}
+          -DCMAKE_BUILD_TYPE=Debug
+      - name: Build ASan
+        run: cmake --build build-asan -j"$(nproc)"
+      - name: ctest ASan
+        run: ctest --test-dir build-asan --output-on-failure

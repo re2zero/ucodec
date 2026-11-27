@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0
+ * SPDX-FileCopyrightText: 2026 ucodec project contributors */
+/*
+ * P2-1 export map for libucodec.so.
+ *
+ * The library compiles with -fvisibility=hidden; the public header marks
+ * its entry points with UCODEC_API (default visibility). This script is
+ * the second gate: everything that does not match the public C prefix is
+ * local, so internal C++ classes, vtables and templates never appear in
+ * the dynamic symbol table.
+ *
+ * Keep in sync with the ucodec_* declarations in include/ucodec/ucodec.h
+ * (the API-boundary/ABI test asserts the exported set).
+ */
+{
+  global:
+    ucodec_*;
+  local:
+    *;
+};

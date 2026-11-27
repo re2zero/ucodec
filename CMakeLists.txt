@@ -47,6 +47,7 @@ endif()
 
 option(UCODEC_BUILD_TESTS "Build unit + e2e tests" ON)
 option(UCODEC_BUILD_EXAMPLES "Build example harnesses" ON)
+option(UCODEC_BUILD_FUZZERS "Build libFuzzer targets (clang only)" OFF)
 option(UCODEC_ENABLE_ASAN "AddressSanitizer instrumentation" OFF)
 option(UCODEC_ENABLE_NVENC "NVIDIA NVENC/NVDEC paths (S2, optional)" OFF)
 option(UCODEC_WERROR "Treat warnings as errors" OFF)
@@ -79,15 +80,18 @@ endif()
 # The direct NV engines compile only with UCODEC_ENABLE_NVENC; nv_stubs.cpp
 # keeps the symbols defined otherwise so the engine chains stay identical
 # across build configurations.
-add_library(ucodec SHARED
+#
+# P2-1: one OBJECT library feeds two link products. The shared library is
+# the shipped surface (hidden default visibility + version script, only
+# UCODEC_API entry points exported). The static archive exists for the
+# unit tests, which exercise internal host-layer classes on purpose -
+# building it from the same objects keeps those symbols linkable without
+# exporting them from libucodec.so.
+set(UCODEC_SOURCES
     src/common/codec_table.cpp
-    src/hw/va/va_enc_h264.cpp
-    src/hw/va/va_enc_hevc.cpp
-    src/hw/va/va_dec_h264.cpp
-    src/hw/va/va_dec_hevc.cpp
-    src/hw/va/va_dec_vp9.cpp
     src/common/format.cpp
     src/common/log.cpp
+    src/common/status.cpp
     src/common/handle_registry.cpp
     src/common/probe.cpp
     src/common/probe_cuda.cpp
@@ -102,6 +106,11 @@ add_library(ucodec SHARED
     src/parse/hevc_dpb.cpp
     src/parse/vp9_frame.cpp
     src/parse/color_info.cpp
+    src/hw/va/va_enc_h264.cpp
+    src/hw/va/va_enc_hevc.cpp
+    src/hw/va/va_dec_h264.cpp
+    src/hw/va/va_dec_hevc.cpp
+    src/hw/va/va_dec_vp9.cpp
     src/encode/encoder.cpp
     src/decode/decoder.cpp
     src/hw/nv/nv_stubs.cpp
@@ -109,11 +118,39 @@ add_library(ucodec SHARED
     src/sw/x265_encoder.cpp
     src/sw/vpx_vp9.cpp
     src/sw/dav1d_decoder.cpp
+    src/sw/hevc_shape_gate.cpp
 )
+add_library(ucodec_objects OBJECT ${UCODEC_SOURCES})
+set_target_properties(ucodec_objects PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+target_include_directories(ucodec_objects PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${LIBVA_INCLUDE_DIRS}
+    ${LIBDRM_INCLUDE_DIRS}
+)
+
+add_library(ucodec SHARED $<TARGET_OBJECTS:ucodec_objects>)
 add_library(ucodec::ucodec ALIAS ucodec)
+# Unit-test-only link product; never installed (P2-1).
+add_library(ucodec_internal STATIC $<TARGET_OBJECTS:ucodec_objects>)
+target_include_directories(ucodec_internal
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+           ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# Link dependencies collected by the optional blocks below and applied to
+# both products. PRIVATE on the static archive propagates as LINK_ONLY to
+# the unit test executables, so their link line is identical to the
+# shared library's NEEDED set.
+set(UCODEC_RUNTIME_LIBS "")
+set(UCODEC_RUNTIME_LINK_DIRS "")
 
 if(UCODEC_ENABLE_NVENC)
-    target_compile_definitions(ucodec PRIVATE UCODEC_WITH_NVENC=1)
+    target_compile_definitions(ucodec_objects PRIVATE UCODEC_WITH_NVENC=1)
     # E1 direct engines (src/hw/nv/) compile against the ffnvcodec
     # headers (libffmpeg-nvenc-dev: nvEncodeAPI.h + dynlink_* loader
     # family). All driver libraries stay dlopen'd at runtime - no CUDA
@@ -122,8 +159,8 @@ if(UCODEC_ENABLE_NVENC)
         PATH_SUFFIXES ffnvcodec
         REQUIRED
         DOC "ffnvcodec headers (libffmpeg-nvenc-dev)")
-    target_include_directories(ucodec PRIVATE ${FFNV_INCLUDE_DIR})
-    target_sources(ucodec PRIVATE
+    target_include_directories(ucodec_objects PRIVATE ${FFNV_INCLUDE_DIR})
+    target_sources(ucodec_objects PRIVATE
         src/hw/nv/nv_dl.cpp
         src/hw/nv/nvenc_direct.cpp
         src/hw/nv/cuvid_direct.cpp
@@ -137,14 +174,13 @@ if(UCODEC_ENABLE_NVENC)
     # reason recorded.
     pkg_check_modules(GBM_CORE QUIET gbm)
     if(GBM_CORE_FOUND)
-        target_sources(ucodec PRIVATE src/hw/nv/nv_dmabuf.cpp)
-        target_compile_definitions(ucodec PRIVATE UCODEC_NV_DMABUF=1)
-        target_include_directories(ucodec PRIVATE
+        target_sources(ucodec_objects PRIVATE src/hw/nv/nv_dmabuf.cpp)
+        target_compile_definitions(ucodec_objects PRIVATE UCODEC_NV_DMABUF=1)
+        target_include_directories(ucodec_objects PRIVATE
             ${EGL_INCLUDE_DIRS} ${GBM_CORE_INCLUDE_DIRS})
-        target_link_libraries(ucodec PRIVATE
-            ${EGL_LIBRARIES} ${GBM_CORE_LIBRARIES})
-        target_link_directories(ucodec PRIVATE
-            ${EGL_LIBRARY_DIRS} ${GBM_CORE_LIBRARY_DIRS})
+        list(APPEND UCODEC_RUNTIME_LIBS ${EGL_LIBRARIES} ${GBM_CORE_LIBRARIES})
+        list(APPEND UCODEC_RUNTIME_LINK_DIRS
+             ${EGL_LIBRARY_DIRS} ${GBM_CORE_LIBRARY_DIRS})
         message(STATUS "ucodec: NVDEC dma-buf export enabled "
                        "(gbm ${GBM_CORE_VERSION}, EGL device platform)")
     else()
@@ -188,10 +224,10 @@ if(NOT X264_INCLUDE_DIR OR NOT X264_LIBRARY OR NOT X265_INCLUDE_DIR OR
         "VPX=${VPX_INCLUDE_DIR}/${VPX_LIBRARY} "
         "DAV1D=${DAV1D_INCLUDE_DIR}/${DAV1D_LIBRARY}")
 endif()
-target_include_directories(ucodec PRIVATE
+target_include_directories(ucodec_objects PRIVATE
     ${X264_INCLUDE_DIR} ${X265_INCLUDE_DIR} ${VPX_INCLUDE_DIR}
     ${DAV1D_INCLUDE_DIR})
-target_link_libraries(ucodec PRIVATE
+list(APPEND UCODEC_RUNTIME_LIBS
     ${X264_LIBRARY} ${X265_LIBRARY} ${VPX_LIBRARY} ${DAV1D_LIBRARY})
 message(STATUS "ucodec: direct SW engines compiled in "
                "(x264=${X264_LIBRARY} x265=${X265_LIBRARY} "
@@ -232,11 +268,11 @@ if(NOT OPENH264_INCLUDE_DIR OR NOT OPENH264_LIBRARY OR
         "DE265=${DE265_INCLUDE_DIR}/${DE265_LIBRARY} "
         "SVT_AV1=${SVT_AV1_INCLUDE_DIR}/${SVT_AV1_LIBRARY}")
 endif()
-target_include_directories(ucodec PRIVATE
+target_include_directories(ucodec_objects PRIVATE
     ${OPENH264_INCLUDE_DIR} ${DE265_INCLUDE_DIR} ${SVT_AV1_INCLUDE_DIR})
-target_link_libraries(ucodec PRIVATE
+list(APPEND UCODEC_RUNTIME_LIBS
     ${OPENH264_LIBRARY} ${DE265_LIBRARY} ${SVT_AV1_LIBRARY})
-target_sources(ucodec PRIVATE
+target_sources(ucodec_objects PRIVATE
     src/sw/openh264_decoder.cpp
     src/sw/de265_decoder.cpp
     src/sw/svt_av1_encoder.cpp
@@ -250,25 +286,30 @@ set_target_properties(ucodec PROPERTIES
     SOVERSION ${PROJECT_VERSION_MAJOR}
     OUTPUT_NAME ucodec
     DEFINE_SYMBOL UCODEC_EXPORTS
+    # P2-1: only UCODEC_API entry points leave the .so. The version
+    # script is the second belt to the per-TU hidden preset: it also
+    # keeps C++ template/inline instantiations from gaining default
+    # visibility through explicit attributes.
+    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ucodec.map"
 )
+target_link_options(ucodec PRIVATE
+    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/ucodec.map")
 
 target_include_directories(ucodec
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${LIBVA_INCLUDE_DIRS}
-        ${LIBDRM_INCLUDE_DIRS}
 )
 
 # Public header is self-contained C; libva and the codec libraries stay
 # PRIVATE: the installed header must compile without them present.
-target_link_libraries(ucodec PRIVATE
-    ${LIBVA_LIBRARIES}
-)
-target_link_directories(ucodec PRIVATE
-    ${LIBVA_PC_LIBRARY_DIRS} ${LIBDRM_PC_LIBRARY_DIRS})
+list(APPEND UCODEC_RUNTIME_LIBS ${LIBVA_LIBRARIES})
+list(APPEND UCODEC_RUNTIME_LINK_DIRS
+     ${LIBVA_PC_LIBRARY_DIRS} ${LIBDRM_PC_LIBRARY_DIRS})
+target_link_libraries(ucodec PRIVATE ${UCODEC_RUNTIME_LIBS})
+target_link_directories(ucodec PRIVATE ${UCODEC_RUNTIME_LINK_DIRS})
+target_link_libraries(ucodec_internal PRIVATE ${UCODEC_RUNTIME_LIBS})
+target_link_directories(ucodec_internal PUBLIC ${UCODEC_RUNTIME_LINK_DIRS})
 
 # ------------------------------------------------- EGL helper (S3, separate so)
 # Renders dmabuf frames zero-copy. Independent of the core lib: links only
@@ -279,7 +320,13 @@ set_target_properties(ucodec-egl PROPERTIES
     SOVERSION ${PROJECT_VERSION_MAJOR}
     OUTPUT_NAME ucodec-egl
     DEFINE_SYMBOL UCODEC_EXPORTS
+    CXX_VISIBILITY_PRESET hidden
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ucodec_egl.map"
 )
+target_link_options(ucodec-egl PRIVATE
+    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/ucodec_egl.map")
 target_include_directories(ucodec-egl
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -312,6 +359,13 @@ endif()
 if(UCODEC_BUILD_TESTS AND UCODEC_BUILD_EXAMPLES)
     # E2E drivers shell out to the example harnesses + ffprobe
     add_subdirectory(tests/e2e)
+endif()
+
+# P2-2: fuzz targets are independent of the gtest suite; they need their
+# own enable_testing() when tests are off.
+if(UCODEC_BUILD_FUZZERS)
+    enable_testing()
+    add_subdirectory(tests/fuzz)
 endif()
 
 # ---------------------------------------------------------------- install
@@ -368,6 +422,29 @@ install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/ucodecConfig.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/ucodecConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ucodec
+    COMPONENT dev
+)
+
+# ---------------------------------------------------------------- pkg-config
+# P2-1: relocatable .pc files. `prefix` is derived from ${pcfiledir}, so a
+# staged install (e2e_dev_config, DESTDIR packaging) reports its own
+# prefix instead of the configure-time one.
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+    set(UCODEC_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else()
+    set(UCODEC_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+endif()
+file(RELATIVE_PATH UCODEC_PC_PREFIX_REL
+     "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+     "${CMAKE_INSTALL_PREFIX}")
+configure_file(packaging/ucodec.pc.in
+               ${CMAKE_CURRENT_BINARY_DIR}/ucodec.pc @ONLY)
+configure_file(packaging/ucodec-egl.pc.in
+               ${CMAKE_CURRENT_BINARY_DIR}/ucodec-egl.pc @ONLY)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/ucodec.pc
+    ${CMAKE_CURRENT_BINARY_DIR}/ucodec-egl.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
     COMPONENT dev
 )
 

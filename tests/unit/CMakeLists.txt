@@ -4,6 +4,12 @@
 # entry per scenario because the probe result is cached per process.
 # nvenc_roundtrip self-skips on machines/builds without NVENC; dmabuf and
 # egl self-skip when the machine lacks the hardware pieces they need.
+#
+# P2-1: tests link ucodec_internal (the static archive built from the same
+# objects) because several of them drive host-layer classes directly on
+# purpose. libucodec.so exports only the public C surface, so the shared
+# library is exercised by the e2e harnesses and the dev-config consumer
+# instead.
 
 add_executable(uc-test-probe test_probe.cpp)
 add_executable(uc-test-api test_api_boundary.cpp)
@@ -33,7 +39,7 @@ set(UCODEC_TEST_CORPUS_LIBS
 # (de265 / vpx-vp9), same corpus; self-skips without NVENC hardware.
 add_executable(uc-test-crossval-nv test_crossval_nv.cpp)
 target_link_libraries(uc-test-crossval-nv PRIVATE
-    ucodec GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
+    ucodec_internal GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
 target_include_directories(uc-test-crossval-nv PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
     ${UCODEC_TEST_CORPUS_INCLUDES})
@@ -41,7 +47,7 @@ target_compile_options(uc-test-crossval-nv PRIVATE -Wno-unused-parameter)
 
 add_executable(uc-test-va-host test_va_h264_host.cpp)
 target_link_libraries(uc-test-va-host PRIVATE
-    ucodec GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
+    ucodec_internal GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
 target_include_directories(uc-test-va-host PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}
     ${UCODEC_TEST_CORPUS_INCLUDES})
@@ -49,7 +55,7 @@ target_compile_options(uc-test-va-host PRIVATE -Wno-unused-parameter)
 
 add_executable(uc-test-va-direct test_va_direct.cpp)
 target_link_libraries(uc-test-va-direct PRIVATE
-    ucodec GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
+    ucodec_internal GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
 target_include_directories(uc-test-va-direct PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
     ${UCODEC_TEST_CORPUS_INCLUDES})
@@ -59,7 +65,7 @@ target_compile_options(uc-test-va-direct PRIVATE -Wno-unused-parameter)
 # tests + x265 corpus + staged conformance vectors).
 add_executable(uc-test-va-hevc-host test_va_hevc_host.cpp)
 target_link_libraries(uc-test-va-hevc-host PRIVATE
-    ucodec GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
+    ucodec_internal GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
 target_include_directories(uc-test-va-hevc-host PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}
     ${UCODEC_TEST_CORPUS_INCLUDES})
@@ -69,7 +75,7 @@ target_compile_options(uc-test-va-hevc-host PRIVATE -Wno-unused-parameter)
 # uncompressed header + 8-slot refresh ring + framing).
 add_executable(uc-test-va-vp9-host test_va_vp9_host.cpp)
 target_link_libraries(uc-test-va-vp9-host PRIVATE
-    ucodec GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
+    ucodec_internal GTest::gtest GTest::gtest_main ${UCODEC_TEST_CORPUS_LIBS})
 target_include_directories(uc-test-va-vp9-host PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}
     ${UCODEC_TEST_CORPUS_INCLUDES})
@@ -78,7 +84,7 @@ target_compile_options(uc-test-va-vp9-host PRIVATE -Wno-unused-parameter)
 foreach(t uc-test-probe uc-test-api uc-test-encoder-ram uc-test-decoder-ram
          uc-test-nvenc uc-test-dmabuf uc-test-pkts uc-fallback-runner
          uc-test-perf uc-test-color-info uc-test-node-select)
-    target_link_libraries(${t} PRIVATE ucodec GTest::gtest GTest::gtest_main)
+    target_link_libraries(${t} PRIVATE ucodec_internal GTest::gtest GTest::gtest_main)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_options(${t} PRIVATE -Wno-unused-parameter)
 endforeach()
@@ -108,7 +114,7 @@ target_include_directories(uc-test-decoder-ram PRIVATE
 # Pixel-format mapping (public format helpers; no external codec libs).
 add_executable(uc-test-format-map test_format_map.cpp)
 target_link_libraries(uc-test-format-map PRIVATE
-    ucodec GTest::gtest GTest::gtest_main)
+    ucodec_internal GTest::gtest GTest::gtest_main)
 target_include_directories(uc-test-format-map PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
 target_compile_options(uc-test-format-map PRIVATE -Wno-unused-parameter)
@@ -118,7 +124,7 @@ pkg_check_modules(GBM QUIET IMPORTED_TARGET gbm)
 if(GBM_FOUND)
     add_executable(uc-test-egl test_egl.cpp)
     target_link_libraries(uc-test-egl PRIVATE
-        ucodec ucodec-egl GTest::gtest GTest::gtest_main
+        ucodec_internal ucodec-egl GTest::gtest GTest::gtest_main
         ${EGL_LIBRARIES} ${GLES2_LIBRARIES} ${GBM_LIBRARIES}
         ${UCODEC_TEST_CORPUS_LIBS})
     target_include_directories(uc-test-egl PRIVATE
@@ -132,6 +138,9 @@ else()
     message(STATUS "tests: gbm not found, uc-test-egl not built")
 endif()
 
+add_test(NAME abi_exports
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../abi/check_exports.sh
+        $<TARGET_FILE:ucodec> $<TARGET_FILE:ucodec-egl>)
 add_test(NAME probe COMMAND uc-test-probe)
 add_test(NAME api_boundary COMMAND uc-test-api)
 add_test(NAME encoder_ram COMMAND uc-test-encoder-ram)
@@ -159,6 +168,7 @@ set_tests_properties(
     packet_formats
     fallback_hw_ok fallback_no_hw fallback_hw_fail fallback_dmabuf_no_hw
     PROPERTIES LABELS "unit")
+set_tests_properties(abi_exports PROPERTIES LABELS "unit")
 set_tests_properties(perf_encode_1080p PROPERTIES LABELS "unit;perf")
 set_tests_properties(node_select PROPERTIES LABELS "unit")
 set_tests_properties(nvenc_roundtrip PROPERTIES LABELS "unit;nvenc")

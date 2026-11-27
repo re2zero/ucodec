@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+# P2-2 CI skeleton.
+#
+# Three software gates run on GitHub-hosted runners (no GPU): the default
+# Werror build + full ctest, the ASan build, and an NVENC compile that
+# proves the optional direct NV sources still build without a driver.
+# The fuzz job builds the libFuzzer targets and runs the smoke entries.
+#
+# Hardware gates (VAAPI/NVENC/NVDEC real sessions, GPU soak) are not
+# schedulable on hosted runners; see hardware.yml for the self-hosted
+# runner entry point.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
+            libgtest-dev \
+            libx264-dev libx265-dev libvpx-dev libdav1d-dev \
+            libopenh264-dev libde265-dev libsvtav1-dev
+      - name: Configure (Werror)
+        run: >
+          cmake -S . -B build -DUCODEC_WERROR=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: ctest
+        run: ctest --test-dir build --output-on-failure
+
+  asan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
+            libgtest-dev \
+            libx264-dev libx265-dev libvpx-dev libdav1d-dev \
+            libopenh264-dev libde265-dev libsvtav1-dev
+      - name: Configure (ASan + Werror)
+        run: >
+          cmake -S . -B build -DUCODEC_ENABLE_ASAN=ON -DUCODEC_WERROR=ON
+          -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: ctest
+        run: ctest --test-dir build --output-on-failure
+
+  nvenc-compile:
+    # Compile-only gate: no NVIDIA device on hosted runners. The NVENC /
+    # NVDEC direct engines and the GBM+EGL dma-buf exporter must still
+    # compile and link against the ffnvcodec headers.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
+            libgtest-dev \
+            libx264-dev libx265-dev libvpx-dev libdav1d-dev \
+            libopenh264-dev libde265-dev libsvtav1-dev
+      - name: Install ffnvcodec headers (pinned, no driver needed)
+        run: |
+          git clone --depth 1 --branch n12.1.14.0 \
+            https://github.com/FFmpeg/nv-codec-headers.git
+          sudo make -C nv-codec-headers install
+      - name: Configure (NVENC on)
+        run: >
+          cmake -S . -B build -DUCODEC_ENABLE_NVENC=ON -DUCODEC_WERROR=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Smoke (software-only runtime)
+        run: |
+          ctest --test-dir build --output-on-failure \
+            -R '^(api_boundary|probe|packet_formats|format_map|abi_exports)$'
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config \
+            libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
+            libx264-dev libx265-dev libvpx-dev libdav1d-dev \
+            libopenh264-dev libde265-dev libsvtav1-dev
+          # The libFuzzer runtime package follows the clang major version
+          # (libfuzzer-18-dev on noble, etc.).
+          sudo apt-get install -y --no-install-recommends \
+            "libfuzzer-$(clang -dumpversion | cut -d. -f1)-dev"
+      - name: Configure (fuzzers only)
+        run: >
+          cmake -S . -B build-fuzz
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DUCODEC_BUILD_FUZZERS=ON
+          -DUCODEC_BUILD_TESTS=OFF -DUCODEC_BUILD_EXAMPLES=OFF
+          -DUCODEC_WERROR=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build
+        run: cmake --build build-fuzz -j"$(nproc)"
+      - name: Fuzz smoke (seeded, 3000 runs per target)
+        run: ctest --test-dir build-fuzz -L fuzz --output-on-failure

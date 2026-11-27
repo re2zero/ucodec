@@ -41,6 +41,45 @@ void set_description(ucodec_color_info* c, int primaries, int transfer,
     c->range = range;
 }
 
+/* P2-3 shape guard: remember the latest SPS verdict. Only successfully
+ * parsed parameter sets reach here, so a malformed blob leaves the
+ * previous verdict in place (the engine pipeline decides the syntax
+ * outcome, as before). */
+void note_h264_shape(const H264Sps& sps, bool* rejected,
+                     std::string* why) {
+    const int coded_w = sps.coded_width();
+    const int coded_h = sps.coded_height();
+    const int disp_w = sps.width();
+    const int disp_h = sps.height();
+    if (sps.mb_width <= 0 || sps.mb_height <= 0 || coded_w <= 0 ||
+        coded_h <= 0 || disp_w <= 0 || disp_h <= 0 ||
+        coded_w > UCODEC_MAX_DIMENSION || coded_h > UCODEC_MAX_DIMENSION ||
+        disp_w > UCODEC_MAX_DIMENSION || disp_h > UCODEC_MAX_DIMENSION) {
+        *rejected = true;
+        *why = "h264 SPS declares a " + std::to_string(coded_w) + "x" +
+               std::to_string(coded_h) + " coded picture (limit " +
+               std::to_string(UCODEC_MAX_DIMENSION) + " per side)";
+    } else {
+        *rejected = false;
+        why->clear();
+    }
+}
+
+void note_hevc_shape(const HevcSps& sps, bool* rejected,
+                     std::string* why) {
+    if (sps.width <= 0 || sps.height <= 0 ||
+        sps.width > UCODEC_MAX_DIMENSION ||
+        sps.height > UCODEC_MAX_DIMENSION) {
+        *rejected = true;
+        *why = "hevc SPS declares a " + std::to_string(sps.width) + "x" +
+               std::to_string(sps.height) + " coded picture (limit " +
+               std::to_string(UCODEC_MAX_DIMENSION) + " per side)";
+    } else {
+        *rejected = false;
+        why->clear();
+    }
+}
+
 uint32_t be16(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 8) | p[1];
 }
@@ -413,6 +452,8 @@ void ColorInfoTracker::reset() {
     info_.range = 0;
     clear_hdr(&info_);
     has_info_ = false;
+    shape_rejected_ = false;
+    shape_reason_.clear();
 }
 
 void ColorInfoTracker::feed(const uint8_t* data, int size) {
@@ -442,6 +483,7 @@ void ColorInfoTracker::feed_h264(const uint8_t* data, int size) {
             if (!h264_ps_.put_sps(&rb)) continue;
             const H264Sps* sps = h264_ps_.last_sps();
             if (!sps) continue;
+            note_h264_shape(*sps, &shape_rejected_, &shape_reason_);
             if (sps->video_signal_type_present) {
                 int primaries = kUnspecified, transfer = kUnspecified;
                 int matrix = kUnspecified;
@@ -493,6 +535,7 @@ void ColorInfoTracker::feed_hevc(const uint8_t* data, int size) {
             if (!hevc_ps_.put_sps(&rb)) continue;
             const HevcSps* sps = hevc_ps_.last_sps();
             if (!sps) continue;
+            note_hevc_shape(*sps, &shape_rejected_, &shape_reason_);
             if (sps->video_signal_type_present) {
                 int primaries = kUnspecified, transfer = kUnspecified;
                 int matrix = kUnspecified;

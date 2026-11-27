@@ -62,6 +62,15 @@ public:
     bool has_info() const { return has_info_; }
     const ucodec_color_info& info() const { return info_; }
 
+    /* P2-3 shape guard: set when the latest successfully parsed h264 /
+     * hevc SPS declares a coded picture larger than UCODEC_MAX_DIMENSION
+     * in either direction (or a non-positive size). The public decoder
+     * turns this into UCODEC_ERR_UNSUPPORTED before an engine sees the
+     * packet, so a malicious parameter set cannot size surfaces. A later
+     * SPS inside the limit clears it. */
+    bool shape_rejected() const { return shape_rejected_; }
+    const std::string& shape_reason() const { return shape_reason_; }
+
 private:
     void feed_h264(const uint8_t* data, int size);
     void feed_hevc(const uint8_t* data, int size);
@@ -77,6 +86,8 @@ private:
      * public C create); a session uses only its codec's store. */
     H264ParamSets h264_ps_;
     HevcParamSets hevc_ps_;
+    bool shape_rejected_ = false;
+    std::string shape_reason_;
 };
 
 } // namespace parse

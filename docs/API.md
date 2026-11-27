@@ -1,6 +1,6 @@
 # ucodec API 参考（当前状态）
 
-> 状态：**当前有效（2026-11-26，0.3.2）**。
+> 状态：**当前有效（2026-11-28，0.3.2）**。
 > 公共头：`ucodec/ucodec.h`（C 兼容，`extern "C"` 可选）。所有入口返回
 > `ucodec_status`，不跨 C 边界抛异常。链接：`-lucodec`。
 > 版本变更历史见 `debian/changelog`；旧 API 记录已归档到
@@ -18,6 +18,10 @@
 | `UCODEC_ERR_SW_FAILED` | 软件路径运行期错误 |
 | `UCODEC_ERR_DMABUF` | DMA-BUF 导入/导出失败 |
 | `UCODEC_ERR_INTERNAL` | 内部错误（表/注册表漂移等） |
+
+`ucodec_status_str(status)` 返回稳定的英文短名（`ok` / `invalid-arg` /
+`no-device` / `unsupported` / `hw-failed` / `sw-failed` / `dmabuf-failed` /
+`internal`；枚举外返回 `unknown`），便于日志与诊断，不替代数值契约。
 
 ## probe
 
@@ -427,10 +431,23 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
 | `max_consecutive_errors` | >0；默认 32 |
 | `output` | `UCODEC_OUTPUT_RAM` / `UCODEC_OUTPUT_DMABUF` |
 | `packet_format` | `UCODEC_PKTS_ANNEXB`（默认）/ `UCODEC_PKTS_LENGTH_PREFIXED` |
-| `extradata/size` | LP+h264/hevc 必填 avcC/hvcC；create 期拷贝 |
+| `extradata/size` | LP+h264/hevc 必填 avcC/hvcC；create 期拷贝；`size > 0` 必须带非 NULL 指针，`size < 0` 拒绝 |
 | `render_node` | P1-10 加性字段：VAAPI 节点选择，语义同编码器；NVDEC 忽略；create 期拷贝 |
 
-非法 `output` 枚举值当前未显式拒绝（待修）；请只传上述两值。
+`output` 是封闭枚举：只接受 `UCODEC_OUTPUT_RAM(0)` /
+`UCODEC_OUTPUT_DMABUF(1)`，其它值（含负数）返回 `INVALID_ARG`。
+
+### 尺寸上限（P2-3）
+
+`UCODEC_MAX_DIMENSION`（8192，单位 luma 采样）是公共面的一条硬上限：
+
+- 编码：`width/height` 超过上限 → `create` 返回 `INVALID_ARG`；
+- 解码：SPS 声明的编码图（coded picture）任一方向超过上限 → 公共层在
+  把包交给引擎之前返回 `UCODEC_ERR_UNSUPPORTED`，`path_reason` 记录
+  `... coded picture (limit 8192 per side)`；LP 会话的 avcC/hvcC
+  extradata 在 create 期就按同一规则拒绝。流后续若改发合规 SPS，拒绝
+  状态清除、解码继续（恶意头没有机会分配 surface）。8192 覆盖 8K
+  （7680x4320）与 DCI 8K（8192x4320）。
 
 ### 包格式
 
@@ -589,7 +606,7 @@ YUV422P/YUV420P10=3、BGRA=1、未知=0。
 | `UCODEC_FMT_NV12` | VA/NV RAM | x264/VA/NV 编码 |
 | `UCODEC_FMT_P010` | VA/NV 10-bit | x265/SVT-AV1/libvpx 10-bit 会话（转换）、VA(hevc)/NVENC 10-bit 会话（直通） |
 | `UCODEC_FMT_YUV420P10` | 软解 10-bit | x265/SVT-AV1/libvpx 10-bit 会话（直通）、VA(hevc)/NVENC 10-bit 会话（转换） |
-| `UCODEC_FMT_BGRA/YUV422P/NV16` | 无 | 无（保留枚举，待清理/实现） |
+| `UCODEC_FMT_BGRA/YUV422P/NV16` | 无 | 无（保留占位枚举；没有引擎接受或产出，传入即 `INVALID_ARG`；数值在 1.0 前保持稳定） |
 
 `ucodec_dmabuf_frame`：per-plane `fd[4]`、`plane_count`、`offset/stride`、
 整帧 `drm_format`（DRM_FORMAT_*）、`modifier`、显示宽高、pts。fd 只在
@@ -626,6 +643,23 @@ target_link_libraries(app PRIVATE ucodec::ucodec-egl)  # dmabuf 渲染（可选�
 config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NEEDED
 承载。版本文件 `SameMajorVersion`。
 
+同一 dev 包也安装 pkg-config 文件（P2-1）：
+
+```sh
+pkg-config --cflags --libs ucodec        # -I.../include -L... -lucodec
+pkg-config --cflags --libs ucodec-egl    # 另加 -lucodec-egl
+cc app.c $(pkg-config --cflags --libs ucodec) -o app
+```
+
+`.pc` 的 `prefix` 由 `${pcfiledir}` 反推，`cmake --install --prefix` 的
+暂存树（以及 DESTDIR 打包）会指向自己的前缀，不依赖配置期路径。
+`ucodec-egl.pc` 通过 `Requires: egl glesv2` 带出 EGL/GLES 头路径。
+
+导出面只有公共 C 符号：两个 `.so` 都以隐藏默认可见性编译并带版本脚本，
+`nm -D --defined-only` 只应看到 `ucodec_*`（26 个）与
+`ucodec_egl_*`（2 个）；内部 C++ 符号不进入动态表（P2-1，
+`abi_exports` 门禁逐符号比对）。
+
 ## 日志
 
 `UCODEC_LOG=debug|info|warn|error`（默认 info），stderr，格式
@@ -639,7 +673,10 @@ config 零 `find_dependency`：公共头自包含，真实依赖由 `.so` 的 NE
   H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、VP9 P1/P3、AV1 P1/P2
   不在能力面。
 - VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
-- NVDEC 无 DMA-BUF 导出；NVDEC 中途分辨率变化不支持。
+- NVDEC DMA-BUF 导出为线性 GBM NV12/P010（P1-9，EGL-CUDA 互操作）；NVDEC
+  中途分辨率变化不支持。
+- 单帧任一方向超过 `UCODEC_MAX_DIMENSION`（8192 luma 采样）的流被
+  `UNSUPPORTED` 拒绝（P2-3，见「尺寸上限」）。
 - 编码器运行期回退只落到**软件腿**（重建到同一 codec 行的 SW 引擎），
   不尝试链上的下一个硬件引擎；失败会话缓冲的帧会丢失、产生流不连续
   （见「运行期回退（P1-3）」）。动态码率由 `ucodec_encoder_set_bitrate`

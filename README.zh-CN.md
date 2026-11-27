@@ -95,13 +95,18 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # GBM/EGL 可用时 34 项；硬件腿诚实 SKIP
+cd build && ctest        # GBM/EGL 可用时 35 项；硬件腿诚实 SKIP
 ```
 
 门禁：默认 / NVENC+Werror / ASan 构建（测试数随构建形状变化）；
-soak 长稳（fd/RSS 漂移双门禁）；性能门禁 1080p ≥ 60 FPS。NVENC/NVDEC
-机器上 GPU/soak **必须串行**；`-jN` 可能触发已知 NVDEC init latch。
-详见 [docs/TESTING.md](docs/TESTING.md)。
+soak 长稳（fd/RSS 漂移双门禁）；性能门禁 1080p ≥ 60 FPS；ABI 导出面
+（`abi_exports`）；五个解析器目标的 libFuzzer smoke
+（`-DUCODEC_BUILD_FUZZERS=ON` + clang，见
+[docs/TESTING.md](docs/TESTING.md) §4.6）。CI 在
+`.github/workflows/ci.yml`（hosted runner）与 `hardware.yml`（自托管
+`ucodec-hw` runner）。NVENC/NVDEC 机器上 GPU/soak **必须串行**；
+`-jN` 可能触发已知 NVDEC init latch。详见
+[docs/TESTING.md](docs/TESTING.md)。
 
 ## 打包（deb）
 
@@ -123,8 +128,10 @@ soak 长稳（fd/RSS 漂移双门禁）；性能门禁 1080p ≥ 60 FPS。NVENC/
 
 包：`libucodec0`（运行时：`libucodec.so`、零拷贝 `libucodec-egl.so`
 辅助、`ucodec-probe` CLI）· `libucodec-dev`（头文件 + CMake
-`find_package(ucodec)` config 与导入目标）。EGL 辅助仍是独立 `.so`
-（核心库不链 EGL/GLESv2），随同一运行时包发布。
+`find_package(ucodec)` config 与导入目标 + `pkg-config` 文件）。EGL 辅助
+仍是独立 `.so`（核心库不链 EGL/GLESv2），随同一运行时包发布。纯 C
+消费者可用 `cc app.c $(pkg-config --cflags --libs ucodec)` 构建；两个
+共享库只导出公共 C 符号（隐藏默认可见性 + 链接器版本脚本）。
 
 binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 `libucodec0`。未来主版本升级是刻意发布决策，需同步 Debian 包名

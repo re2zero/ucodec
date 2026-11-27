@@ -1,6 +1,6 @@
 # ucodec 测试与边界验证（当前门禁）
 
-> 状态：**当前有效（2026-11-26，0.3.2）**。
+> 状态：**当前有效（2026-11-28，0.3.2）**。
 > 本文件只记录当前测试矩阵、边界清单与通过标准；历史测试计数/旧硬件
 > 矩阵已归档到 [docs/archive/](archive/)，**不作为当前门禁依据**。
 > 目标：每次会话用同一套可复现命令判断“是否真的通过”，避免多轮会话后
@@ -53,9 +53,9 @@ ctest --test-dir build-asan --output-on-failure
 | 长稳 | fd/RSS 漂移、会话 churn | `soak_encode`、`soak_ra` |
 | 性能 | 1080p 编码吞吐 | `perf_encode_1080p` |
 | 打包/ABI | CPack/deb、find_package、NEEDED | `e2e_dev_config` + 手工检查 |
-| 安全（待补） | 解析器 fuzz、恶意流 | TD-19 |
+| 安全 | 解析器模糊测试、恶意流 | `fuzz_*`（libFuzzer 5 目标 + 种子语料，`-L fuzz`） |
 
-## 4. 当前 ctest 清单（34 项）
+## 4. 当前 ctest 清单（35 项）
 
 > 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 33 项）。
 > 注意两种不同的“跳过”形状：
@@ -137,6 +137,7 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 32 | `e2e_dev_config` | e2e | 无 | staged install + find_package 消费者 |
 | 33 | `color_info` | unit | 无 | P1-6：SDR 三要素/HDR10 的公共 API 契约与四 codec 编码→解码查询回环（详见 §4.2） |
 | 34 | `node_select` | unit | VAAPI（集成腿） | P1-10：节点枚举/选择契约（`ucodec_probe_nodes` 行序、cap 截断、参数校验）；纯选择规则（自动优先 codec 试用位→首个 VAAPI 节点；显式钉节点；未知路径/vaInitialize 失败/codec 不支持 → 具名拒绝；编码/解码位分离）；硬件集成（显式节点创建会话 reason 含 `hw-ok(<node>)`、显式不可用节点不静默换 GPU、缺 codec 节点带节点名回退 SW）；无 VAAPI 的集成腿 SKIP |
+| 35 | `abi_exports` | unit | 无 | P2-1：`nm -D --defined-only` 逐符号比对，两个 `.so` 只导出 26 个 `ucodec_*` + 2 个 `ucodec_egl_*`；任何内部 C++ 符号/新增未登记入口即失败 |
 
 `encoder_ram` 内含 `Av1InputRetentionBounded`（SVT-AV1 输入保留回归门禁）：600 帧
 warmup 后 1800 帧窗口 RSS 增长必须 ≤16 MiB；ASan 构建跳过断言（quarantine
@@ -399,6 +400,35 @@ GBM dma-buf + EGL-CUDA interop（`DESIGN-ENGINES` §cuvid）。
 - 构建期无 gbm 时：`dmabuf_output` 的 NVDEC 腿要求 create 返回
   `HW_FAILED` 且不降级 RAM；`egl_import` 不生成。
 
+### 4.6 fuzz 与 CI（P2-2）
+
+libFuzzer 目标默认不构建（`UCODEC_BUILD_FUZZERS=OFF`，需要 clang）：
+
+```bash
+cmake -S . -B build-fuzz \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DUCODEC_BUILD_FUZZERS=ON -DUCODEC_BUILD_TESTS=OFF \
+  -DUCODEC_BUILD_EXAMPLES=OFF -DUCODEC_WERROR=OFF
+cmake --build build-fuzz -j
+ctest --test-dir build-fuzz -L fuzz --output-on-failure
+```
+
+五个目标覆盖计划里的解析面：`fuzz_mp4_to_annexb`（avcC/hvcC→Annex-B，
+含跨包状态机）、`fuzz_h264_ps`、`fuzz_hevc_ps`、`fuzz_vp9_header`（未压缩头 +
+超帧拆分 + ref 几何）、`fuzz_hevc_extradata`（libde265 引擎的 create 期形状
+闸，含 hvcC 数组遍历）。`fuzz_seed_corpus` 先用仓库内 x264/x265/libvpx
+语料生成器产出 keyframe-only 小流（avcC + length-prefixed IDR、Annex-B、
+VP9 关键帧），再补随机字节；`uc-fuzz-seedgen <corpus> <conformance-dir...>`
+可把外部 conformance 目录的 `.264/.h264/.265/.hevc/.ivf` 并入。ctest 的
+fixture 保证种子先于 5 个 `*_smoke`（各 `-runs=3000`）执行。
+
+CI：`.github/workflows/ci.yml` 有四个 hosted runner 任务——默认 Werror
+build + 全量 ctest、ASan build + ctest、NVENC 纯编译（ffnvcodec 头
+`n12.1.14.0`，无驱动）、fuzz smoke；`.github/workflows/hardware.yml`
+是自托管 `ucodec-hw` runner 的入口（`hw=va|nv`、`UCODEC_REQUIRE_HW`
+开启时缺硬件即红）。hosted runner 没有 `/dev/dri`，硬件腿按诚实 SKIP
+处理，真机门禁仍以 §6 的 fleet 为准。
+
 ## 5. 边界验证清单（必须覆盖）
 
 > “现状”列：✅ 已有测试；⚠️ 部分覆盖；❌ 尚无覆盖（对应 TECH-DEBT 的 TD 行）。
@@ -411,12 +441,12 @@ GBM dma-buf + EGL-CUDA interop（`DESIGN-ENGINES` §cuvid）。
 | 非法/已 destroy/垃圾 handle | ✅ | `INVALID_ARG`；double destroy 幂等 |
 | 非法 codec/别名大小写 | ✅ | 规范名/标准 tag 接受，未知拒绝 |
 | 非法 `packet_format` | ✅ | `INVALID_ARG` |
-| 非法 `output` 枚举（非 RAM/DMABUF） | ❌ | 必须 `INVALID_ARG`（TD-23） |
+| 非法 `output` 枚举（非 RAM/DMABUF） | ✅ | `INVALID_ARG`（P2-3；含负数与 2） |
 | width/height/fps/bitrate 边界 | ✅ | 0/负/超限拒绝 |
 | P010/YUV420P10 到 8-bit 编码器 | ✅ | `INVALID_ARG`，不静默截断 |
 | 线程预算参数/时机（P1-7） | ✅ | 编码：越界/空串/未知 preset/首帧后 → `INVALID_ARG`，缺失旋钮 → `UNSUPPORTED`，低延迟 x265 `threads>1` → `INVALID_ARG`，超引擎上限按上限钳制；解码：NULL/越界/销毁后/首包后/仅 flush 后 → `INVALID_ARG`，同值幂等，无旋钮引擎 → `UNSUPPORTED` |
 | 色彩描述参数/时序（P1-6） | ✅ | 三要素越界、range 非 0/1、MDCV/CLL 越界 → `INVALID_ARG`；首帧后 setter → `INVALID_ARG`；首包前 getter → `UNSUPPORTED`；引擎承载不了 → `UNSUPPORTED` 且不部分写入 |
-| 解码尺寸上限（恶意超大 SPS） | ❌ | 产品级上限 + `UNSUPPORTED`（TD-23） |
+| 解码尺寸上限（恶意超大 SPS） | ✅ | `UCODEC_MAX_DIMENSION`=8192；decode/extradata create 均 `UNSUPPORTED`，reason 含 `limit 8192`（P2-3） |
 
 ### 5.2 帧、包与格式
 
@@ -443,8 +473,8 @@ GBM dma-buf + EGL-CUDA interop（`DESIGN-ENGINES` §cuvid）。
 | HEVC VPS/SPS/PPS 扩展/多层/截断 | ✅ | 契约分账；不静默错读 |
 | VP9 未压缩头/坏 ref/坏超帧索引 | ✅ | 拒绝/回退 |
 | 参数集重发/乱序/缺失 | ⚠️ | 逐 NAL 错误、可恢复 |
-| 恶意超大 dimension/CTU/DPB | ❌ | 上限 + 资源保护 |
-| fuzz 随机/变异输入 | ❌ | libFuzzer 目标（TD-19） |
+| 恶意超大 dimension/CTU/DPB | ✅ | 公共层 8192 上限 + `UNSUPPORTED`；解析器 CTU/DPB 上限沿用（P2-3） |
+| fuzz 随机/变异输入 | ✅ | libFuzzer 5 目标 + 种子语料；CI smoke（P2-2） |
 
 ### 5.4 回退与错误
 
@@ -509,8 +539,8 @@ GBM dma-buf + EGL-CUDA interop（`DESIGN-ENGINES` §cuvid）。
 | CPack 默认/NVENC 出包 | ✅ | 包名/内容/Depends 正确 |
 | `find_package(ucodec)` 消费者 | ✅ | 双导入目标运行 |
 | `readelf` 无 libav/EGL 边界 | ✅ | 核心库无 EGL、无 libav |
-| pkg-config 消费者 | ❌ | 安装 `.pc`（TD-18） |
-| 导出符号只含公共 C API | ❌ | 隐藏内部 C++ 符号（TD-18） |
+| pkg-config 消费者 | ✅ | `ucodec.pc` / `ucodec-egl.pc`；`e2e_dev_config` 用 `pkg-config --cflags --libs` 编译并运行（P2-1） |
+| 导出符号只含公共 C API | ✅ | `abi_exports`：26 个 `ucodec_*` + 2 个 `ucodec_egl_*`，逐符号 diff（P2-1） |
 | debian/autopkgtest | ❌ | 打包时跑 smoke（TD-24） |
 
 ## 6. 硬件矩阵（当前 fleet）

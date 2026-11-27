@@ -21,6 +21,7 @@
 #include "../common/codec_table.h"
 #include "../common/uc_log.h"
 #include "../parse/hevc_ps.h"
+#include "hevc_shape_gate.h"
 
 #include <libde265/de265.h>
 
@@ -93,136 +94,6 @@ bool is_slice_nal(int type) {
             type <= parse::HEVC_NAL_RSV_IRAP_VCL23);
 }
 
-const char* chroma_name(int idc) {
-    switch (idc) {
-    case 0:
-        return "4:0:0";
-    case 1:
-        return "4:2:0";
-    case 2:
-        return "4:2:2";
-    case 3:
-        return "4:4:4";
-    default:
-        return "unknown";
-    }
-}
-
-/* The direct engine's public face is 4:2:0 8/10-bit (YUV420P /
- * YUV420P10). Everything else is undeliverable, not merely
- * undecodable - libde265 allocates the images, the callback contract
- * has no format to hand them out as. */
-bool sps_supported(const parse::HevcSps& sps, std::string* why) {
-    if (sps.chroma_format_idc != 1 || sps.separate_colour_plane_flag) {
-        if (why) {
-            *why = std::string("libde265 direct: chroma ") +
-                   chroma_name(sps.chroma_format_idc) +
-                   " outside the 4:2:0 output contract";
-        }
-        return false;
-    }
-    if ((sps.bit_depth != 8 && sps.bit_depth != 10) ||
-        (sps.bit_depth_chroma != 8 && sps.bit_depth_chroma != 10) ||
-        sps.bit_depth != sps.bit_depth_chroma) {
-        if (why) {
-            *why = "libde265 direct: bit depth " +
-                   std::to_string(sps.bit_depth) + "/" +
-                   std::to_string(sps.bit_depth_chroma) +
-                   " outside the 8/10-bit output contract";
-        }
-        return false;
-    }
-    return true;
-}
-
-/* Parse one VPS/SPS/PPS NAL into the engine-neutral store. Returns
- * false for non-parameter-set NALs and for rejected syntax; the
- * caller treats both as "nothing new to record". */
-bool parse_param_set(parse::HevcParamSets* ps, const uint8_t* data, int size) {
-    if (!data || size < 3) return false;
-    const int type = (data[0] >> 1) & 0x3f;
-    if (type != parse::HEVC_NAL_VPS && type != parse::HEVC_NAL_SPS &&
-        type != parse::HEVC_NAL_PPS) {
-        return false;
-    }
-    std::vector<uint8_t> scratch;
-    const uint8_t* rbsp = parse::unescape_rbsp(data + 2, size - 2, &scratch);
-    const int rbsp_size = rbsp == scratch.data()
-                              ? static_cast<int>(scratch.size())
-                              : size - 2;
-    parse::BitReader rb(rbsp, rbsp_size);
-    if (type == parse::HEVC_NAL_VPS) return ps->put_vps(&rb);
-    if (type == parse::HEVC_NAL_SPS) return ps->put_sps(&rb);
-    return ps->put_pps(&rb);
-}
-
-/* Create-time shape gate for length-prefixed sessions: walk hvcC (or
- * an Annex-B extradata blob) and refuse when every SPS it carries is
- * outside the contract. A blob that cannot be walked, or that carries
- * no SPS at all, stays "unknown" - the first VCL NAL then decides, so
- * create never claims knowledge it does not have. */
-bool extradata_supported(const std::vector<uint8_t>& xd,
-                         parse::HevcParamSets* ps, std::string* why) {
-    if (xd.size() < 2) return true;
-    if (xd.size() >= 3 && xd[0] == 0 && xd[1] == 0 &&
-        (xd[2] == 1 ||
-         (xd.size() >= 4 && xd[2] == 0 && xd[3] == 1))) {
-        /* Annex-B extradata: same NAL walk as the packet path. */
-        std::vector<parse::RawNal> nals;
-        if (!parse::split_annexb(xd.data(), static_cast<int>(xd.size()),
-                                 &nals)) {
-            return true;
-        }
-        for (const parse::RawNal& nal : nals)
-            parse_param_set(ps, nal.data, nal.size);
-    } else if (xd[0] == 1 && xd.size() >= 23) {
-        /* ISO/IEC 14496-15 hvcC: 22 header bytes, then arrays. */
-        int pos = 22;
-        const int arrays = xd[static_cast<size_t>(pos++)];
-        for (int a = 0; a < arrays; ++a) {
-            if (pos + 3 > static_cast<int>(xd.size())) return true;
-            const int type = xd[static_cast<size_t>(pos++)] & 0x3f;
-            const int cnt = (xd[static_cast<size_t>(pos)] << 8) |
-                            xd[static_cast<size_t>(pos + 1)];
-            pos += 2;
-            for (int j = 0; j < cnt; ++j) {
-                if (pos + 2 > static_cast<int>(xd.size())) return true;
-                const int len = (xd[static_cast<size_t>(pos)] << 8) |
-                                xd[static_cast<size_t>(pos + 1)];
-                pos += 2;
-                if (len <= 0 || pos + len > static_cast<int>(xd.size()))
-                    return true;
-                if (type == parse::HEVC_NAL_VPS ||
-                    type == parse::HEVC_NAL_SPS ||
-                    type == parse::HEVC_NAL_PPS) {
-                    parse_param_set(ps, xd.data() + pos, len);
-                }
-                pos += len;
-            }
-        }
-    } else {
-        return true; /* not hvcC / Annex-B: first VCL decides */
-    }
-
-    bool have_sps = false;
-    bool any_supported = false;
-    std::string rejected;
-    for (int id = 0; id < parse::kHevcMaxSpsCount; ++id) {
-        const parse::HevcSps* sps = ps->sps(id);
-        if (!sps) continue;
-        have_sps = true;
-        std::string detail;
-        if (sps_supported(*sps, &detail)) {
-            any_supported = true;
-        } else if (rejected.empty()) {
-            rejected = detail;
-        }
-    }
-    if (!have_sps || any_supported) return true;
-    if (why) *why = rejected;
-    return false;
-}
-
 class De265Decoder final : public IDecoderImpl {
 public:
     explicit De265Decoder(const DecConfig& cfg) : cfg_(cfg) {}
@@ -242,7 +113,7 @@ public:
          * answering OK and never delivering a frame. */
         if (!cfg_.extradata.empty()) {
             std::string shape_why;
-            if (!extradata_supported(cfg_.extradata, &ps_, &shape_why)) {
+            if (!hevc_extradata_supported(cfg_.extradata, &ps_, &shape_why)) {
                 if (status) *status = UCODEC_ERR_UNSUPPORTED;
                 return fail(reason, UCODEC_ERR_UNSUPPORTED, shape_why);
             }
@@ -306,7 +177,7 @@ public:
                 ntype == parse::HEVC_NAL_PPS) {
                 /* Engine-neutral store: resolves PPS/SPS for the VCL
                  * gate and keeps working across PS-less samples. */
-                parse_param_set(&ps_, nal.data, nal.size);
+                hevc_param_set_parse(&ps_, nal.data, nal.size);
             }
             const bool vcl = ntype <= 31;
             if (is_slice_nal(ntype)) {
@@ -473,7 +344,7 @@ private:
             return UCODEC_ERR_SW_FAILED;
         }
         std::string why;
-        if (!sps_supported(*sps, &why)) {
+        if (!hevc_sps_supported(*sps, &why)) {
             shape_unsupported_ = true;
             err_ = why;
             ULOG_WARN("de265-direct: %s", err_.c_str());

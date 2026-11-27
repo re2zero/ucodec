@@ -75,8 +75,11 @@ bool validate_enc_config(const ucodec_enc_config* c, EncConfig* out,
         *reason = "width/height must be > 0";
         return false;
     }
-    if (c->width > 8192 || c->height > 8192) {
-        *reason = "width/height over 8192 unsupported";
+    if (c->width > UCODEC_MAX_DIMENSION ||
+        c->height > UCODEC_MAX_DIMENSION) {
+        *reason = "width/height over the " +
+                  std::to_string(UCODEC_MAX_DIMENSION) +
+                  "-sample frame limit unsupported";
         return false;
     }
     if (c->fps <= 0 || c->fps > 240) {

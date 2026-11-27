@@ -2,4 +2,6 @@ usr/include/ucodec/*.h
 usr/lib/*/libucodec.so
 usr/lib/*/libucodec-egl.so
 usr/lib/*/cmake/ucodec/*.cmake
+usr/lib/*/pkgconfig/ucodec.pc
+usr/lib/*/pkgconfig/ucodec-egl.pc
 usr/share/doc/libucodec-dev/copyright

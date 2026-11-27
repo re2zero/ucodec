@@ -6,13 +6,16 @@
 
 #include "decode/decoder_impl.h"
 #include "encode/encoder_impl.h"
+#include "hw/va/bitwriter.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <string>
 #include <thread>
+#include <vector>
 
 using namespace ucodec_test;
 
@@ -39,6 +42,131 @@ ucodec_dec_config good_dec() {
     c.max_consecutive_errors = 8;
     c.output = UCODEC_OUTPUT_RAM;
     return c;
+}
+
+/* ---- synthetic parameter sets for the P2-3 stream-shape guard ---- */
+
+using ucodec::va::BitWriter;
+using ucodec::va::rbsp_to_ebsp;
+
+std::vector<uint8_t> annexb(const std::vector<uint8_t>& ebsp) {
+    std::vector<uint8_t> out = {0x00, 0x00, 0x00, 0x01};
+    out.insert(out.end(), ebsp.begin(), ebsp.end());
+    return out;
+}
+
+/* High-profile H.264 SPS with no VUI, cropped to the MB grid. */
+std::vector<uint8_t> h264_sps_nal(int mb_w, int mb_h) {
+    BitWriter w;
+    w.u1(0); w.u(3, 2); w.u(7, 5); /* forbidden, nal_ref_idc=3, type 7 */
+    w.u(100, 8);                   /* High */
+    w.u1(0); w.u1(0); w.u1(0);
+    w.u1(1); w.u1(1);              /* constraint_set4 / 5 */
+    w.u1(0); w.u1(0); w.u1(0);
+    w.u(30, 8);
+    w.ue(0);                       /* sps_id */
+    w.ue(1);                       /* chroma_format_idc = 4:2:0 */
+    w.ue(0); w.ue(0);              /* bit depths */
+    w.u1(0);                       /* qpprime */
+    w.u1(0);                       /* seq scaling */
+    w.ue(0);                       /* log2_max_frame_num_minus4 */
+    w.ue(0);                       /* poc_type */
+    w.ue(0);                       /* log2_max_poc_lsb_minus4 */
+    w.ue(1);                       /* max_num_ref_frames */
+    w.u1(1);                       /* gaps allowed */
+    w.ue(static_cast<uint32_t>(mb_w - 1));
+    w.ue(static_cast<uint32_t>(mb_h - 1));
+    w.u1(1);                       /* frame_mbs_only */
+    w.u1(1);                       /* direct_8x8 */
+    w.u1(0);                       /* crop */
+    w.u1(0);                       /* vui absent */
+    w.rbsp_trailing();
+    return annexb(rbsp_to_ebsp(w.bits()));
+}
+
+void hevc_nal_header(BitWriter& w, int nal_type) {
+    w.u(0, 1);
+    w.u(static_cast<uint32_t>(nal_type), 6);
+    w.u(0, 6);
+    w.u(1, 3);
+}
+
+/* Main-profile PTL: the same shape test_va_hevc_host writes. */
+void hevc_ptl(BitWriter& w) {
+    w.u(0, 2);   /* profile_space */
+    w.u1(0);     /* tier */
+    w.u(1, 5);   /* profile_idc = Main */
+    w.u(0, 1);
+    w.u1(1);
+    w.u(0, 30);
+    w.u1(1); w.u1(0); w.u1(0); w.u1(0);
+    w.u(0, 43);
+    w.u1(0);
+    w.u(120, 8);
+}
+
+std::vector<uint8_t> hevc_vps_nal() {
+    BitWriter w;
+    hevc_nal_header(w, 32); /* VPS */
+    w.u(0, 4);
+    w.u(3, 2);
+    w.u(0, 6);
+    w.u(0, 3);
+    w.u1(1);
+    w.u(0xffff, 16);
+    hevc_ptl(w);
+    w.u1(1);
+    w.ue(3);
+    w.ue(0);
+    w.ue(0);
+    w.u(0, 6);
+    w.ue(0);
+    w.u1(0);
+    w.u1(0);
+    w.rbsp_trailing();
+    return annexb(rbsp_to_ebsp(w.bits()));
+}
+
+/* Main-profile 8-bit 4:2:0 SPS (one empty ST-RPS, no VUI). */
+std::vector<uint8_t> hevc_sps_nal(int w_luma, int h_luma) {
+    BitWriter w;
+    hevc_nal_header(w, 33); /* SPS */
+    w.u(0, 4);              /* vps_id */
+    w.u(0, 3);              /* max_sub_layers_minus1 */
+    w.u1(1);                /* temporal_id_nesting */
+    hevc_ptl(w);
+    w.ue(0);                /* sps_id */
+    w.ue(1);                /* chroma_format_idc */
+    w.ue(static_cast<uint32_t>(w_luma));
+    w.ue(static_cast<uint32_t>(h_luma));
+    w.u1(0);                /* conformance_window */
+    w.ue(0);                /* bit_depth_luma_minus8 */
+    w.ue(0);                /* bit_depth_chroma_minus8 */
+    w.ue(0);                /* log2_max_poc_lsb_minus4 */
+    w.u1(1);                /* sub_layer_ordering_info_present */
+    w.ue(5);                /* max_dec_pic_buffering_minus1 */
+    w.ue(0);                /* num_reorder_pics */
+    w.ue(0);                /* max_latency */
+    w.ue(0);                /* log2_min_cb_minus3 */
+    w.ue(1);                /* log2_diff_max_min_cb */
+    w.ue(0);                /* log2_min_tb_minus2 */
+    w.ue(2);                /* log2_diff_max_min_tb */
+    w.ue(0);                /* max_transform_hierarchy_depth_inter */
+    w.ue(0);                /* max_transform_hierarchy_depth_intra */
+    w.u1(0);                /* scaling_list_enabled */
+    w.u1(0);                /* amp_enabled */
+    w.u1(0);                /* sao_enabled */
+    w.u1(0);                /* pcm_enabled */
+    w.ue(1);                /* nb_st_rps */
+    w.ue(0);                /* num_negative_pics */
+    w.ue(0);                /* num_positive_pics */
+    w.u1(0);                /* long_term_ref_pics_present */
+    w.u1(0);                /* sps_temporal_mvp_enabled */
+    w.u1(0);                /* strong_intra_smoothing */
+    w.u1(0);                /* vui absent */
+    w.u1(0);                /* sps_extension_present */
+    w.rbsp_trailing();
+    return annexb(rbsp_to_ebsp(w.bits()));
 }
 
 } // namespace
@@ -94,6 +222,110 @@ TEST(ApiBoundary, DecoderCreateNullAndBad) {
      * enabled the create outcome is machine-dependent (test_dmabuf). */
     c = good_dec(); c.output = UCODEC_OUTPUT_DMABUF; c.prefer_hw = 0;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+
+    /* P2-3: output is a closed enum - out-of-range values used to pass
+     * validation and behave like RAM. */
+    c = good_dec(); c.output = static_cast<ucodec_output>(2);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+    c = good_dec(); c.output = static_cast<ucodec_output>(-1);
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+
+    /* P2-3: extradata size/pointer pair must be coherent before any
+     * length-prefixed converter walks it. */
+    c = good_dec();
+    c.extradata = nullptr;
+    c.extradata_size = 16;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+    c = good_dec();
+    c.extradata_size = -1;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_decoder_create(&c, &d));
+}
+
+TEST(ApiBoundary, StatusStrNamesEveryValue) {
+    EXPECT_STREQ("ok", ucodec_status_str(UCODEC_OK));
+    EXPECT_STREQ("invalid-arg", ucodec_status_str(UCODEC_ERR_INVALID_ARG));
+    EXPECT_STREQ("no-device", ucodec_status_str(UCODEC_ERR_NO_DEVICE));
+    EXPECT_STREQ("unsupported", ucodec_status_str(UCODEC_ERR_UNSUPPORTED));
+    EXPECT_STREQ("hw-failed", ucodec_status_str(UCODEC_ERR_HW_FAILED));
+    EXPECT_STREQ("sw-failed", ucodec_status_str(UCODEC_ERR_SW_FAILED));
+    EXPECT_STREQ("dmabuf-failed", ucodec_status_str(UCODEC_ERR_DMABUF));
+    EXPECT_STREQ("internal", ucodec_status_str(UCODEC_ERR_INTERNAL));
+    EXPECT_STREQ("unknown", ucodec_status_str(static_cast<ucodec_status>(99)));
+    EXPECT_NE(nullptr, ucodec_status_str(static_cast<ucodec_status>(-1)));
+}
+
+/* P2-3 shape guard: an SPS above UCODEC_MAX_DIMENSION is refused by the
+ * public layer with UNSUPPORTED. The packet never reaches an engine, so
+ * the test needs no hardware and no decodable picture. */
+TEST(ApiBoundary, OversizedSpsRejectedAtDecode) {
+    struct Case {
+        const char* codec;
+        std::vector<uint8_t> packet;
+    };
+    /* h264: 513 MBs = 8208 luma samples, one over the 8192 limit.
+     * hevc: the same one-over width in luma samples. */
+    std::vector<Case> cases;
+    cases.push_back({"h264", h264_sps_nal(513, 240)});
+    {
+        std::vector<uint8_t> vps = hevc_vps_nal();
+        std::vector<uint8_t> sps = hevc_sps_nal(UCODEC_MAX_DIMENSION + 8, 240);
+        std::vector<uint8_t> both = vps;
+        both.insert(both.end(), sps.begin(), sps.end());
+        cases.push_back({"hevc", both});
+    }
+
+    for (const Case& tc : cases) {
+        ucodec_dec_config c = good_dec();
+        c.codec = tc.codec;
+        ucodec_decoder* d = nullptr;
+        ASSERT_EQ(UCODEC_OK, ucodec_decoder_create(&c, &d)) << tc.codec;
+        EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+                  ucodec_decoder_decode(d, tc.packet.data(),
+                                        static_cast<int>(tc.packet.size()), 0))
+            << tc.codec;
+        const char* reason = ucodec_decoder_get_path_reason(d);
+        ASSERT_NE(nullptr, reason);
+        EXPECT_NE(std::string::npos, std::string(reason).find("limit 8192"))
+            << tc.codec << ": " << reason;
+        /* Flush stays callable after the refusal. */
+        EXPECT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+        ucodec_decoder_destroy(d);
+    }
+}
+
+/* The same SPS in avcC/hvcC position is a create-time refusal: the
+ * length-prefixed converter accepts Annex-B extradata, and the shape
+ * guard sees the declared size before an engine exists. */
+TEST(ApiBoundary, OversizedSpsRejectedAtCreate) {
+    std::vector<uint8_t> h264 = h264_sps_nal(513, 240);
+    ucodec_decoder* d = nullptr;
+    ucodec_dec_config c = good_dec();
+    c.codec = "h264";
+    c.packet_format = UCODEC_PKTS_LENGTH_PREFIXED;
+    c.extradata = h264.data();
+    c.extradata_size = static_cast<int>(h264.size());
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, ucodec_decoder_create(&c, &d));
+
+    std::vector<uint8_t> vps = hevc_vps_nal();
+    std::vector<uint8_t> sps = hevc_sps_nal(UCODEC_MAX_DIMENSION + 8, 240);
+    std::vector<uint8_t> hvc = vps;
+    hvc.insert(hvc.end(), sps.begin(), sps.end());
+    c = good_dec();
+    c.codec = "hevc";
+    c.packet_format = UCODEC_PKTS_LENGTH_PREFIXED;
+    c.extradata = hvc.data();
+    c.extradata_size = static_cast<int>(hvc.size());
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, ucodec_decoder_create(&c, &d));
+}
+
+TEST(ApiBoundary, EncoderDimensionLimitIsExact) {
+    ucodec_encoder* e = nullptr;
+    ucodec_enc_config c = good_enc();
+    c.width = UCODEC_MAX_DIMENSION + 1;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
+    c = good_enc();
+    c.height = UCODEC_MAX_DIMENSION + 1;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_create(&c, &e));
 }
 
 /* ---------------- NULL handle / garbage handle ---------------- */

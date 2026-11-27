@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0
+ * SPDX-FileCopyrightText: 2026 ucodec project contributors */
+/*
+ * P2-1 export map for libucodec-egl.so: only the two public helpers in
+ * include/ucodec/ucodec_egl.h leave the library.
+ */
+{
+  global:
+    ucodec_egl_*;
+  local:
+    *;
+};

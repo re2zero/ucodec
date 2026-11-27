@@ -23,6 +23,26 @@ extern "C" {
 #define UCODEC_VERSION_MINOR 3
 #define UCODEC_VERSION_PATCH 2
 
+/* Symbol visibility (P2-1). The libraries are built with hidden default
+ * visibility plus a linker version script, so only the entry points
+ * carrying this attribute are exported. Consumers never define it. */
+#if defined(__GNUC__) || defined(__clang__)
+#define UCODEC_API __attribute__((visibility("default")))
+#else
+#define UCODEC_API
+#endif
+
+/* Hard ceiling for one frame dimension, in luma samples (P2-3). It
+ * applies to both directions:
+ *   - encoding: create answers INVALID_ARG for width/height above it;
+ *   - decoding: a stream whose SPS declares a coded picture above it is
+ *     refused with UCODEC_ERR_UNSUPPORTED before an engine sees the
+ *     packet (a malicious parameter set cannot ask the library for a
+ *     quarter-gigabyte surface).
+ * 8192 covers 8K (7680x4320) and DCI 8K (8192x4320); 16-bit sample
+ * formats do not change the limit (it counts samples, not bytes). */
+#define UCODEC_MAX_DIMENSION 8192
+
 /* ------------------------------------------------------------------ */
 /* Status codes                                                        */
 /* ------------------------------------------------------------------ */
@@ -39,6 +59,13 @@ typedef enum {
     UCODEC_ERR_DMABUF,        /* dma-buf import/export failure           */
     UCODEC_ERR_INTERNAL,      /* unexpected internal error               */
 } ucodec_status;
+
+/* Stable human-readable name of a status value ("ok", "invalid-arg",
+ * "no-device", "unsupported", "hw-failed", "sw-failed", "dmabuf-failed",
+ * "internal"). Never NULL, including for values outside the enum
+ * ("unknown"). P2-3: callers can log the result without a switch of
+ * their own; it is not a replacement for the numeric contract. */
+UCODEC_API const char* ucodec_status_str(ucodec_status status);
 
 /* Current path of an encoder/decoder session (see get_path). */
 typedef enum {
@@ -64,14 +91,23 @@ enum {
     UCODEC_PKTS_LENGTH_PREFIXED = 1,
 };
 
-/* Pixel formats for ucodec_frame.format (library-local, not FFmpeg values) */
+/* Pixel formats for ucodec_frame.format (library-local, not FFmpeg values).
+ *
+ * UCODEC_FMT_YUV422P, UCODEC_FMT_NV16 and UCODEC_FMT_BGRA are reserved
+ * placeholders, not working faces (P2-3): no shipped encoder accepts
+ * them as input and no shipped decoder produces them (4:2:2 and packed
+ * RGB have no engine in the chain; every engine answers INVALID_ARG for
+ * a frame carrying one). They stay in the enum so the numeric values of
+ * the working formats do not move before 1.0, and
+ * ucodec_format_plane_count() still reports their plane geometry, but a
+ * consumer must not expect a frame in one of them. */
 enum {
     UCODEC_FMT_NONE    = 0,
     UCODEC_FMT_YUV420P = 1,
     UCODEC_FMT_NV12    = 2,
-    UCODEC_FMT_YUV422P = 3,
-    UCODEC_FMT_NV16    = 4,
-    UCODEC_FMT_BGRA    = 5,
+    UCODEC_FMT_YUV422P = 3, /* reserved placeholder, no engine (P2-3)  */
+    UCODEC_FMT_NV16    = 4, /* reserved placeholder, no engine (P2-3)  */
+    UCODEC_FMT_BGRA    = 5, /* reserved placeholder, no engine (P2-3)  */
     UCODEC_FMT_DRM_PRIME = 6, /* frame lives in a dmabuf, see ucodec_dmabuf_frame */
     /* 10-bit 4:2:0, 2 planes (Y + interleaved UV), one 16-bit word per
      * sample with the 10 significant bits in the HIGH bits (VAAPI
@@ -120,7 +156,7 @@ typedef struct {
 /* Enumerate render nodes, run VAAPI init + one trial encode/decode per
  * process. Cheap after the first call (cached). Never crashes when
  * /dev/dri is missing or permissions are wrong: reports has_vaapi=0. */
-ucodec_status ucodec_probe(ucodec_probe_result* out);
+UCODEC_API ucodec_status ucodec_probe(ucodec_probe_result* out);
 
 /* P1-10: every enumerated render node with its own per-codec trial bits.
  * The default result above is the automatic choice for a codec-less
@@ -148,12 +184,12 @@ typedef struct {
     ucodec_node_codec_caps codec_caps[UCODEC_MAX_CODECS];
 } ucodec_node_caps;
 
-ucodec_status ucodec_probe_nodes(ucodec_node_caps* out, int capacity,
-                                 int* count);
+UCODEC_API ucodec_status ucodec_probe_nodes(ucodec_node_caps* out,
+                                             int capacity, int* count);
 
 /* Human-readable last probe decision log (fallback reasons etc.). Returns
  * a NUL-terminated static string, valid until next ucodec_probe call. */
-const char* ucodec_probe_last_reason(void);
+UCODEC_API const char* ucodec_probe_last_reason(void);
 
 /* ------------------------------------------------------------------ */
 /* Frame descriptions                                                  */
@@ -237,8 +273,9 @@ typedef struct {
 typedef struct ucodec_encoder ucodec_encoder;
 
 typedef struct {
-    const char* codec;      /* canonical name, see ucodec_probe_result
-                               codec_caps[].codec ("h264"/"hevc")        */
+    const char* codec;      /* canonical name: "h264" / "hevc" / "vp9" /
+                               "av1" (see ucodec_probe_result
+                               codec_caps[].codec)                      */
     int width, height;      /* > 0 required                              */
     int fps;                /* > 0 required                              */
     int64_t bitrate;        /* bits/s, > 0 required                      */
@@ -281,8 +318,8 @@ typedef struct {
     const char* render_node;
 } ucodec_enc_config;
 
-ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
-                                    ucodec_encoder** out);
+UCODEC_API ucodec_status ucodec_encoder_create(
+    const ucodec_enc_config* config, ucodec_encoder** out);
 
 /* Packet callback (S7 signature: pts + dts + key). Packets arrive in
  * decode order: dts is monotonic (with B-frames it runs ahead of pts);
@@ -316,13 +353,14 @@ typedef void (*ucodec_packet_cb)(const uint8_t* data, int size, int64_t pts,
  * stays strictly increasing across the switch (a constant bias is
  * applied to the resumed segment, zero for low_latency sessions).
  * DMABUF input never falls back. */
-ucodec_status ucodec_encoder_encode_ram(
+UCODEC_API ucodec_status ucodec_encoder_encode_ram(
     ucodec_encoder* enc, const ucodec_frame* frame,
     ucodec_packet_cb on_packet, void* user);
 
 /* Flush any buffered packets (end of stream). Same callback contract. */
-ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
-                                   ucodec_packet_cb on_packet, void* user);
+UCODEC_API ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
+                                              ucodec_packet_cb on_packet,
+                                              void* user);
 
 /* DMA-BUF input (S4). Zero-copy on VAAPI sessions: the frame is imported
  * as a VA surface and encoded with no hwupload/hwdownload. Only
@@ -334,7 +372,7 @@ ucodec_status ucodec_encoder_flush(ucodec_encoder* enc,
  * encode_ram (S7 signature: pts + dts + key). A hardware failure here is
  * reported as-is and never rebuilds on software (a software session
  * cannot import the descriptor). */
-ucodec_status ucodec_encoder_encode_dmabuf(
+UCODEC_API ucodec_status ucodec_encoder_encode_dmabuf(
     ucodec_encoder* enc, const ucodec_dmabuf_frame* frame,
     ucodec_packet_cb on_packet, void* user);
 
@@ -353,7 +391,7 @@ ucodec_status ucodec_encoder_encode_dmabuf(
  * paths are satisfied by the resumed stream's key picture (they collapse
  * into that one IDR). Session APIs are single-threaded: do not call
  * this concurrently with encode/destroy. */
-ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
+UCODEC_API ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
 
 /* Retarget the session's bitrate (P1-2, additive). bps must be in
  * 1..2147483647 bits/s (the range every engine's rate-control field can
@@ -381,7 +419,8 @@ ucodec_status ucodec_encoder_request_keyframe(ucodec_encoder* enc);
  * into a P1-3 software rebuild, so a retarget accepted before the switch
  * still applies. Session APIs are single-threaded: do not call this
  * concurrently with encode/destroy. */
-ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc, int64_t bps);
+UCODEC_API ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc,
+                                                    int64_t bps);
 
 /* Attach a colour description to the session (P1-6, additive). Must be
  * called before the first picture is submitted: the description is part
@@ -401,7 +440,7 @@ ucodec_status ucodec_encoder_set_bitrate(ucodec_encoder* enc, int64_t bps);
  * that asks for mastering_display/content_light_level; the caller can
  * retry with the SDR-only description. On OK the description is carried
  * into a P1-3 software rebuild whenever the software slot can carry it. */
-ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
+UCODEC_API ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
                                             const ucodec_color_info* info);
 
 /* ------------------------------------------------------------------ */
@@ -506,16 +545,16 @@ typedef struct {
     int vbv_ms; /* rate-control VBV buffer duration in ms, 1..10000 */
 } ucodec_sw_tuning;
 
-ucodec_status ucodec_encoder_set_sw_tuning(ucodec_encoder* enc,
+UCODEC_API ucodec_status ucodec_encoder_set_sw_tuning(ucodec_encoder* enc,
                                            const ucodec_sw_tuning* tuning);
 
-ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);
+UCODEC_API ucodec_path ucodec_encoder_get_path(ucodec_encoder* enc);
 
 /* Why the session runs on its current path ("hw-ok" / "vaapi-trial-encode-
  * failed: ..." / "forced-sw" ...). Valid until next call on this handle. */
-const char* ucodec_encoder_get_path_reason(ucodec_encoder* enc);
+UCODEC_API const char* ucodec_encoder_get_path_reason(ucodec_encoder* enc);
 
-void ucodec_encoder_destroy(ucodec_encoder* enc);
+UCODEC_API void ucodec_encoder_destroy(ucodec_encoder* enc);
 
 /* ------------------------------------------------------------------ */
 /* Decoder                                                             */
@@ -535,7 +574,10 @@ typedef struct {
                                         if intermittent OKs keep the
                                         consecutive count reset (latched
                                         hw sessions - see DESIGN 3.9). */
-    ucodec_output output;            /* RAM, or DMABUF (S3: VAAPI only) */
+    ucodec_output output;            /* RAM, or DMABUF (hardware paths:
+                                        VAAPI and NVDEC deliver dma-buf;
+                                        software decoders are RAM-only).
+                                        Any other value is INVALID_ARG. */
     int packet_format;               /* UCODEC_PKTS_* (0.1.4); 0 default */
     /* avcC/hvcC blob, required with UCODEC_PKTS_LENGTH_PREFIXED for
      * h264/hevc (parameter sets must live somewhere); ignored in the
@@ -550,8 +592,8 @@ typedef struct {
     const char* render_node;
 } ucodec_dec_config;
 
-ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
-                                    ucodec_decoder** out);
+UCODEC_API ucodec_status ucodec_decoder_create(
+    const ucodec_dec_config* config, ucodec_decoder** out);
 
 /* Feed one Annex-B packet (one access unit). Truncated/corrupt input is
  * tolerated: errors are counted, at the threshold the decoder either
@@ -561,27 +603,28 @@ ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
  * next eligible engine and get_path()/get_path_reason() reflect the
  * switch (P1-4; mid-stream refusals stay permanent).
  * Frames are delivered via the RAM or DMABUF callback set below. */
-ucodec_status ucodec_decoder_decode(ucodec_decoder* dec, const uint8_t* data,
-                                    int size, int64_t pts);
+UCODEC_API ucodec_status ucodec_decoder_decode(ucodec_decoder* dec,
+                                               const uint8_t* data,
+                                               int size, int64_t pts);
 
 /* Flush the decoder (end of stream): drains remaining frames. */
-ucodec_status ucodec_decoder_flush(ucodec_decoder* dec);
+UCODEC_API ucodec_status ucodec_decoder_flush(ucodec_decoder* dec);
 
 /* RAM output callback. Frame buffers are valid only during the callback.
  * Used when output == UCODEC_OUTPUT_RAM. */
-void ucodec_decoder_set_ram_cb(
+UCODEC_API void ucodec_decoder_set_ram_cb(
     ucodec_decoder* dec,
     void (*on_frame)(const ucodec_frame* frame, void* user), void* user);
 
 /* DMABUF output callback (output == UCODEC_OUTPUT_DMABUF, VAAPI sessions).
  * fd and plane layout stay alive until the callback returns. Sessions on
  * other paths never invoke it. */
-void ucodec_decoder_set_dmabuf_cb(
+UCODEC_API void ucodec_decoder_set_dmabuf_cb(
     ucodec_decoder* dec,
     void (*on_frame)(const ucodec_dmabuf_frame* frame, void* user), void* user);
 
-ucodec_path ucodec_decoder_get_path(ucodec_decoder* dec);
-const char* ucodec_decoder_get_path_reason(ucodec_decoder* dec);
+UCODEC_API ucodec_path ucodec_decoder_get_path(ucodec_decoder* dec);
+UCODEC_API const char* ucodec_decoder_get_path_reason(ucodec_decoder* dec);
 
 /* Report the colour description of the decoded stream (P1-6, additive).
  * The description is parsed from the elementary bitstream by the public
@@ -598,7 +641,7 @@ const char* ucodec_decoder_get_path_reason(ucodec_decoder* dec);
  * the description). OK fills *out; fields that the stream marks
  * "unspecified" keep the H.273 value 2 and the HDR groups stay cleared.
  * Fails INVALID_ARG for NULL/destroyed handles or a NULL out pointer. */
-ucodec_status ucodec_decoder_get_color_info(ucodec_decoder* dec,
+UCODEC_API ucodec_status ucodec_decoder_get_color_info(ucodec_decoder* dec,
                                             ucodec_color_info* out);
 
 /* Bound the decoder's thread usage for this session (P1-7, additive).
@@ -636,12 +679,13 @@ ucodec_status ucodec_decoder_get_color_info(ucodec_decoder* dec,
  * was decoded. Afterwards UCODEC_ERR_INVALID_ARG. INVALID_ARG also for
  * NULL/destroyed handles or a value outside 0..256. Session APIs are
  * single-threaded: do not call this concurrently with decode/destroy. */
-ucodec_status ucodec_decoder_set_threads(ucodec_decoder* dec, int threads);
+UCODEC_API ucodec_status ucodec_decoder_set_threads(ucodec_decoder* dec,
+                                                    int threads);
 
-void ucodec_decoder_destroy(ucodec_decoder* dec);
+UCODEC_API void ucodec_decoder_destroy(ucodec_decoder* dec);
 
 /* Utility: number of planes for a UCODEC_FMT_* (0 for unknown format). */
-int ucodec_format_plane_count(int ucodec_fmt);
+UCODEC_API int ucodec_format_plane_count(int ucodec_fmt);
 
 #ifdef __cplusplus
 } /* extern "C" */

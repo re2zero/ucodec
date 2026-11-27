@@ -104,13 +104,17 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # 34 tests with GBM/EGL available; hardware legs SKIP honestly
+cd build && ctest        # 35 tests with GBM/EGL available; hardware legs SKIP honestly
 ```
 
 Gates: default / NVENC+Werror / ASan builds (test count follows the build
 shape); soak long-run stability (fd/RSS drift, double-gated); perf gate
-1080p ≥ 60 FPS. On NVENC/NVDEC machines run GPU/soak tests **serially**;
-`-jN` can trigger the known NVDEC init latch. See
+1080p ≥ 60 FPS; ABI export surface (`abi_exports`); libFuzzer smoke for the
+five parser targets (`-DUCODEC_BUILD_FUZZERS=ON`, clang; see
+[docs/TESTING.md](docs/TESTING.md) §4.6). CI jobs live in
+`.github/workflows/ci.yml` (hosted runners) and `hardware.yml`
+(self-hosted `ucodec-hw` runner). On NVENC/NVDEC machines run GPU/soak
+tests **serially**; `-jN` can trigger the known NVDEC init latch. See
 [docs/TESTING.md](docs/TESTING.md).
 
 ## Packaging (debs)
@@ -133,9 +137,13 @@ Two paths, same payload:
 
 Packages: `libucodec0` (runtime: `libucodec.so`, the zero-copy
 `libucodec-egl.so` helper and the `ucodec-probe` CLI) · `libucodec-dev`
-(headers + CMake `find_package(ucodec)` config with imported targets).
-The EGL helper stays a separate `.so` — the core library does not link
-EGL/GLESv2 — and ships in the same runtime package.
+(headers + CMake `find_package(ucodec)` config with imported targets +
+`pkg-config` files). The EGL helper stays a separate `.so` — the core
+library does not link EGL/GLESv2 — and ships in the same runtime package.
+Plain C consumers can build with
+`cc app.c $(pkg-config --cflags --libs ucodec)`; the shared libraries
+export only the public C surface (hidden visibility + linker version
+script).
 
 Package names follow the SONAME major: current major is **0**, so the
 runtime package is `libucodec0`. A future major bump is a deliberate

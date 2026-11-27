@@ -33,13 +33,14 @@ extern "C" {
  *
  * Returns 1 on success (texture + image filled), 0 on failure - never
  * crashes on invalid display/unsupported modifier. */
-int ucodec_egl_create_texture_from_dmabuf(
+UCODEC_API int ucodec_egl_create_texture_from_dmabuf(
     EGLDisplay dpy, const ucodec_dmabuf_frame* frame, GLuint* texture,
     EGLImageKHR* image);
 
 /* Destroy texture + image previously created by the function above.
  * Idempotent: safe to call with zeroed handles. */
-void ucodec_egl_destroy(EGLDisplay dpy, GLuint texture, EGLImageKHR image);
+UCODEC_API void ucodec_egl_destroy(EGLDisplay dpy, GLuint texture,
+                                   EGLImageKHR image);
 
 #ifdef __cplusplus
 }

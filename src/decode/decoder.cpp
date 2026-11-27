@@ -108,8 +108,22 @@ bool validate_dec_config(const ucodec_dec_config* c, DecConfig* out,
     out->max_consecutive_errors = c->max_consecutive_errors > 0
                                       ? c->max_consecutive_errors
                                       : 32;
+    /* P2-3: the enum is a closed set. Accepting an out-of-range value
+     * would silently behave like RAM (0) for every comparison, so a
+     * caller typo would be invisible. */
+    if (c->output != UCODEC_OUTPUT_RAM &&
+        c->output != UCODEC_OUTPUT_DMABUF) {
+        *reason = "output must be UCODEC_OUTPUT_RAM(0) or "
+                  "UCODEC_OUTPUT_DMABUF(1)";
+        return false;
+    }
     out->output = c->output;
     if (c->render_node) out->render_node = c->render_node;
+    if (c->extradata_size < 0 || (c->extradata_size > 0 && !c->extradata)) {
+        *reason = "extradata_size must be >= 0, with a non-NULL pointer "
+                  "when it is > 0";
+        return false;
+    }
     if (out->output == UCODEC_OUTPUT_DMABUF && !out->prefer_hw) {
         *reason = "dmabuf output requires prefer_hw (software frames are "
                   "RAM-only)";
@@ -187,6 +201,24 @@ extern "C" ucodec_status ucodec_decoder_create(const ucodec_dec_config* config,
                 return UCODEC_ERR_INVALID_ARG;
             }
             dec->lpc_active = true;
+        }
+    }
+
+    /* P2-3: an extradata blob is the stream's first parameter-set
+     * declaration, so the shape guard runs before any engine is created:
+     * an oversized SPS in avcC/hvcC is UNSUPPORTED at create, not an
+     * allocation attempt later. A separate tracker keeps this check from
+     * pre-populating the session's colour description (the caller may
+     * still feed the same blob as a packet). */
+    if (!cfg.extradata.empty()) {
+        ucodec::parse::ColorInfoTracker shape(cfg.codec);
+        shape.feed(cfg.extradata.data(),
+                   static_cast<int>(cfg.extradata.size()));
+        if (shape.shape_rejected()) {
+            why = shape.shape_reason();
+            ULOG_WARN("decoder: %s", why.c_str());
+            delete dec;
+            return UCODEC_ERR_UNSUPPORTED;
         }
     }
 
@@ -728,6 +760,18 @@ static ucodec_status decode_common(ucodec_decoder* dec, const uint8_t* data,
      * OBU scan. The tracker never affects the decode outcome. */
     if (!flush_only && dec->color_tracker)
         dec->color_tracker->feed(fed, fed_size);
+
+    /* P2-3: the same observer is the shape guard. An SPS above the
+     * public frame limit is a permanent stream refusal decided by the
+     * bitstream, not by an engine: the packet is not handed to any
+     * engine, so no surface can be sized from the malicious header. */
+    if (!flush_only && dec->color_tracker &&
+        dec->color_tracker->shape_rejected()) {
+        const std::string& why = dec->color_tracker->shape_reason();
+        if (!why.empty() && dec->path_reason.find(why) == std::string::npos)
+            dec->path_reason += "; " + why;
+        return UCODEC_ERR_UNSUPPORTED;
+    }
 
     bool hop_ran = false;
     ucodec_status st;

@@ -106,6 +106,31 @@ LIBDIR="$(dirname "$(find "$STAGE/usr" -name 'libucodec.so.*' -print -quit)")"
 # Staged lib first, then the build's codec dependency dirs, then the
 # caller's paths (the test machines keep libopenh264 & co. outside the
 # system paths).
-LD_LIBRARY_PATH="$LIBDIR${DEPS_LIB_PATH:+:$DEPS_LIB_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    "$CONS/build/consumer"
+RUN_ENV="LD_LIBRARY_PATH=$LIBDIR${DEPS_LIB_PATH:+:$DEPS_LIB_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+env $RUN_ENV "$CONS/build/consumer"
 echo "E2E dev-config OK: find_package(ucodec) + headers + link + run closed"
+
+# P2-1: the pkg-config leg proves the same contract for consumers that do
+# not use CMake. The .pc prefix must follow the staged tree (relocatable
+# ${pcfiledir} anchor), not the configure-time prefix.
+PKGCONFIG_DIR="$(dirname "$(find "$STAGE/usr" -name ucodec.pc -print -quit)")"
+[[ -n "$PKGCONFIG_DIR" && -d "$PKGCONFIG_DIR" ]] || {
+    echo "FAIL: staged ucodec.pc not found"; exit 1; }
+export PKG_CONFIG_PATH="$PKGCONFIG_DIR${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+for pc in ucodec ucodec-egl; do
+    pkg-config --exists "$pc" || {
+        echo "FAIL: pkg-config cannot resolve $pc"; exit 1; }
+    ver="$(pkg-config --modversion "$pc")"
+    echo "E2E dev-config: pkg-config $pc $ver"
+done
+PCPREFIX="$(pkg-config --variable=prefix ucodec)"
+[[ "$(realpath -m "$PCPREFIX")" == "$(realpath -m "$STAGE/usr")" ]] || {
+    echo "FAIL: pkg-config prefix $PCPREFIX is not the staged prefix"; exit 1; }
+
+PC_CFLAGS="$(pkg-config --cflags ucodec ucodec-egl)"
+PC_LIBS="$(pkg-config --libs ucodec ucodec-egl)"
+echo "E2E dev-config: pkg-config cflags=[$PC_CFLAGS] libs=[$PC_LIBS]"
+cc $SAN_FLAGS $PC_CFLAGS "$CONS/src/consumer.c" -o "$CONS/consumer-pc" \
+    $PC_LIBS $LINK_FLAGS
+env $RUN_ENV "$CONS/consumer-pc"
+echo "E2E dev-config OK: pkg-config(ucodec, ucodec-egl) + link + run closed"
