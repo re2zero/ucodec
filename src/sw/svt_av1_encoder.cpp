@@ -322,16 +322,25 @@ public:
      * and a different tool set - measured 2026-11-27). A recording
      * session that asks for either is refused whole; a low-latency
      * session already encodes without lookahead or B pictures, so
-     * asking for 0 there is vacuous and accepted. */
+     * asking for 0 there is vacuous and accepted.
+     *
+     * P1-8: SVT-AV1 1.7 has no VBV buffer knob - upstream removed
+     * vbv_bufsize in 1.5.0 (the header still carries it behind a
+     * version guard that never compiles in). Its rate control is the
+     * profile's CBR (low latency) / VBR (recording) with the target
+     * bitrate, so a vbv_ms request is refused whole rather than
+     * silently ignored. */
     ucodec_status set_sw_tuning(const SwTuning& tuning) override {
         if (submitted_frames_)
             return fail(nullptr, UCODEC_ERR_INVALID_ARG,
                         "svt-av1 session already coded pictures");
         const bool recording = !cfg_.low_latency;
         if (tuning.lookahead > 0 || (recording && tuning.lookahead == 0) ||
-            tuning.bframes > 0 || (recording && tuning.bframes == 0)) {
-            err_ = "svt-av1 has no lookahead/bframes knob (pred_structure "
-                   "and hierarchical_levels fix the GOP shape)";
+            tuning.bframes > 0 || (recording && tuning.bframes == 0) ||
+            tuning.vbv_ms >= 0) {
+            err_ = "svt-av1 has no lookahead/bframes/vbv knob (pred_structure "
+                   "and hierarchical_levels fix the GOP shape; vbv_bufsize "
+                   "was removed in SVT-AV1 1.5)";
             ULOG_INFO("svt-av1-direct: %s", err_.c_str());
             return UCODEC_ERR_UNSUPPORTED;
         }

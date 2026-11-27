@@ -25,6 +25,7 @@
 #include "../common/probe.h"
 #include "../common/uc_log.h"
 #include "../engine/engine_registry.h"
+#include "../sw/sw_profile.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -626,7 +627,8 @@ extern "C" ucodec_status ucodec_encoder_set_sw_tuning(
     const uint32_t known = UCODEC_SW_TUNING_PRESET |
                            UCODEC_SW_TUNING_THREADS |
                            UCODEC_SW_TUNING_LOOKAHEAD |
-                           UCODEC_SW_TUNING_BFRAMES;
+                           UCODEC_SW_TUNING_BFRAMES |
+                           UCODEC_SW_TUNING_VBV;
     if (tuning->fields & ~known) {
         ULOG_WARN("encoder: sw tuning has unknown fields 0x%x",
                   tuning->fields & ~known);
@@ -637,15 +639,18 @@ extern "C" ucodec_status ucodec_encoder_set_sw_tuning(
     const bool want_lookahead =
         (tuning->fields & UCODEC_SW_TUNING_LOOKAHEAD) != 0;
     const bool want_bframes = (tuning->fields & UCODEC_SW_TUNING_BFRAMES) != 0;
+    const bool want_vbv = (tuning->fields & UCODEC_SW_TUNING_VBV) != 0;
     if ((!want_preset && tuning->preset != nullptr) ||
         (!want_threads && tuning->threads != 0) ||
         (!want_lookahead && tuning->lookahead != 0) ||
-        (!want_bframes && tuning->bframes != 0)) {
+        (!want_bframes && tuning->bframes != 0) ||
+        (!want_vbv && tuning->vbv_ms != 0)) {
         ULOG_WARN("encoder: sw tuning value without its fields bit "
                   "(fields=0x%x preset=%s threads=%d lookahead=%d "
-                  "bframes=%d)",
+                  "bframes=%d vbv_ms=%d)",
                   tuning->fields, tuning->preset ? tuning->preset : "(null)",
-                  tuning->threads, tuning->lookahead, tuning->bframes);
+                  tuning->threads, tuning->lookahead, tuning->bframes,
+                  tuning->vbv_ms);
         return UCODEC_ERR_INVALID_ARG;
     }
     /* Ranges mirror docs/API.md; the upper bounds stay inside every
@@ -658,10 +663,12 @@ extern "C" ucodec_status ucodec_encoder_set_sw_tuning(
     if ((want_threads && (tuning->threads < 0 || tuning->threads > 256)) ||
         (want_lookahead &&
          (tuning->lookahead < 0 || tuning->lookahead > 250)) ||
-        (want_bframes && (tuning->bframes < 0 || tuning->bframes > 16))) {
+        (want_bframes && (tuning->bframes < 0 || tuning->bframes > 16)) ||
+        (want_vbv &&
+         (tuning->vbv_ms < 1 || tuning->vbv_ms > ucodec::sw::kMaxVbvMs))) {
         ULOG_WARN("encoder: sw tuning out of range (threads=%d lookahead=%d "
-                  "bframes=%d)", tuning->threads, tuning->lookahead,
-                  tuning->bframes);
+                  "bframes=%d vbv_ms=%d)", tuning->threads,
+                  tuning->lookahead, tuning->bframes, tuning->vbv_ms);
         return UCODEC_ERR_INVALID_ARG;
     }
     /* The low-latency contract is no B-frames and dts == pts; a tuning
@@ -688,6 +695,8 @@ extern "C" ucodec_status ucodec_encoder_set_sw_tuning(
         next.lookahead = tuning->lookahead;
     if (want_bframes)
         next.bframes = tuning->bframes;
+    if (want_vbv)
+        next.vbv_ms = tuning->vbv_ms;
 
     const ucodec_status st = enc->impl->set_sw_tuning(next);
     if (st == UCODEC_OK) {
@@ -695,10 +704,10 @@ extern "C" ucodec_status ucodec_encoder_set_sw_tuning(
          * rebuild opens the fresh session with it. */
         enc->cfg.sw_tuning = next;
         ULOG_INFO("encoder: sw tuning applied on %s (preset=%s threads=%d "
-                  "lookahead=%d bframes=%d)",
+                  "lookahead=%d bframes=%d vbv_ms=%d)",
                   enc->impl->engine_id(),
                   next.preset.empty() ? "default" : next.preset.c_str(),
-                  next.threads, next.lookahead, next.bframes);
+                  next.threads, next.lookahead, next.bframes, next.vbv_ms);
     } else if (st == UCODEC_ERR_UNSUPPORTED) {
         ULOG_INFO("encoder: sw tuning not supported on engine %s",
                   enc->impl->engine_id());

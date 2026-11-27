@@ -912,24 +912,30 @@ TEST(EncoderRam, LowLatencyDtsEqualsPts) {
 }
 
 TEST(EncoderRam, BitrateAffectsOutputSize) {
-    ucodec_test::YuvFrame yuv;
-    yuv.alloc(640, 480);
-    /* textured frames so the two bitrates actually differ */
-    for (int i = 0; i < 20; ++i) {
-        for (size_t k = 0; k < yuv.y.size(); ++k)
-            yuv.y[k] = static_cast<uint8_t>((k * 7 + i * 13) & 0xff);
-        yuv.sync(i);
-    }
-
     ucodec_encoder* hi = make_enc("h264", 640, 480, 8000000);
     ucodec_encoder* lo = make_enc("h264", 640, 480, 150000);
     ASSERT_NE(nullptr, hi);
     ASSERT_NE(nullptr, lo);
     ucodec_test::PacketSink sink_hi, sink_lo;
-    ucodec_test::YuvFrame y = yuv; /* same content */
-    ASSERT_EQ(UCODEC_OK, encode_n(hi, &y, 20, &sink_hi));
-    y = yuv;
-    ASSERT_EQ(UCODEC_OK, encode_n(lo, &y, 20, &sink_lo));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(640, 480);
+    /* Textured content: a flat fill compresses to nothing at any
+     * target, so it could not show the rate difference (and low-latency
+     * sessions are CBR-shaped since P1-8, which makes an easy
+     * undershooting stream look identical at both targets). */
+    auto run = [&yuv](ucodec_encoder* e, ucodec_test::PacketSink* sink) {
+        for (int i = 0; i < 20; ++i) {
+            ucodec_test::fill_textured(&yuv, i);
+            EXPECT_EQ(UCODEC_OK,
+                      ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                ucodec_test::PacketSink::cb,
+                                                sink));
+        }
+        EXPECT_EQ(UCODEC_OK,
+                  ucodec_encoder_flush(e, ucodec_test::PacketSink::cb, sink));
+    };
+    run(hi, &sink_hi);
+    run(lo, &sink_lo);
     EXPECT_GT(sink_hi.total_bytes, sink_lo.total_bytes);
     ucodec_encoder_destroy(hi);
     ucodec_encoder_destroy(lo);
@@ -1090,6 +1096,17 @@ ucodec_encoder* make_depth10_enc(const char* codec, int w, int h,
     return e;
 }
 
+/* 10-bit fidelity floor. The gate proves the 10-bit path (a wrong
+ * shift, an interleave/planar mix-up or an 8-bit truncation lands far
+ * below 20 dB); it is not a rate-control quality gate. Low-latency
+ * sessions are CBR since P1-8, and 10-bit VP9's realtime CBR at
+ * 2 Mbps delivers ~31 dB on this synthetic chroma (measured
+ * 2026-11-27) - the old 32 dB gate was calibrated on VBR. Rendering
+ * the content at higher targets does not help: SVT-AV1 reaches QP 0
+ * and plateaus at ~31 dB U, so 30 dB keeps a stable margin on every
+ * engine. */
+constexpr double kTenBitPsnrFloor = 30.0;
+
 /* Encode `frames` 10-bit frames (YUV420P10, or the P010 face when
  * use_p010), decode the stream through the codec's software decoder and
  * verify count, pts coverage, delivered depth and pixel fidelity
@@ -1136,15 +1153,15 @@ void ten_bit_roundtrip(const char* codec, int frames, bool use_p010) {
         const int cw = 320 / 2, ch = 240 / 2;
         EXPECT_GT(psnr10(f.planes[0].data(), f.linesize[0], yuv.y.data(),
                          320 * 2, 320, 240),
-                  32.0)
+                  kTenBitPsnrFloor)
             << codec << " Y pts " << f.pts;
         EXPECT_GT(psnr10(f.planes[1].data(), f.linesize[1], yuv.u.data(),
                          cw * 2, cw, ch),
-                  32.0)
+                  kTenBitPsnrFloor)
             << codec << " U pts " << f.pts;
         EXPECT_GT(psnr10(f.planes[2].data(), f.linesize[2], yuv.v.data(),
                          cw * 2, cw, ch),
-                  32.0)
+                  kTenBitPsnrFloor)
             << codec << " V pts " << f.pts;
         seen[static_cast<size_t>(f.pts)] = 1;
     }
@@ -1381,11 +1398,13 @@ TEST(EncoderRam, SwTuningAppliesBeforeFirstFrame) {
     ASSERT_NE(nullptr, e);
     ucodec_sw_tuning t{};
     t.fields = UCODEC_SW_TUNING_PRESET | UCODEC_SW_TUNING_THREADS |
-               UCODEC_SW_TUNING_LOOKAHEAD | UCODEC_SW_TUNING_BFRAMES;
+               UCODEC_SW_TUNING_LOOKAHEAD | UCODEC_SW_TUNING_BFRAMES |
+               UCODEC_SW_TUNING_VBV;
     t.preset = "ultrafast";
     t.threads = 2;
     t.lookahead = 0;
     t.bframes = 0;
+    t.vbv_ms = 500;
     ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
 
     ucodec_test::YuvFrame yuv;
@@ -1503,6 +1522,15 @@ TEST(EncoderRam, SwTuningOutOfRangeRejected) {
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t.preset = nullptr;
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    /* P1-8: the VBV duration is a real request, 1..10000 ms. */
+    t = ucodec_sw_tuning{};
+    t.fields = UCODEC_SW_TUNING_VBV;
+    t.vbv_ms = 0;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.vbv_ms = -1;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t.vbv_ms = 10001;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     ucodec_encoder_destroy(e);
 }
 
@@ -1526,6 +1554,9 @@ TEST(EncoderRam, SwTuningFieldsMaskIsExplicit) {
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t = ucodec_sw_tuning{};
     t.bframes = 2;
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t = ucodec_sw_tuning{};
+    t.vbv_ms = 500; /* P1-8: value without UCODEC_SW_TUNING_VBV */
     EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
     t = ucodec_sw_tuning{};
     t.fields = 1u << 7; /* unknown bit */
@@ -1924,4 +1955,325 @@ TEST(EncoderRam, Vp9TuningPresetThreadsAndLookaheadApply) {
             << "frame " << i << " must be delivered in its own call";
     }
     ucodec_encoder_destroy(ll);
+}
+
+/* ---------------- P1-8: software rate control (CBR/VBV) ---------------- */
+
+namespace {
+
+/* 60 s at 30 fps: long enough for the rate-control loops to converge
+ * and for a one-second window to mean something. The first second is
+ * warmup (the initial IDR and the VBV fill are not steady state). */
+constexpr int kRateFps = 30;
+constexpr int kRateSeconds = 60;
+constexpr int kRateFrames = kRateFps * kRateSeconds;
+constexpr int64_t kRateTarget = 800000;
+
+struct RateWindow {
+    double avg_kbps = 0.0;
+    double peak_kbps = 0.0;
+    double low_kbps = 0.0;
+};
+
+/* Rate statistics over the packets, one-second windows aligned to pts
+ * (low-latency sessions deliver dts == pts, so this is the wall-clock
+ * window a transport would see). */
+RateWindow rate_window(const std::vector<ucodec_test::Packet>& packets) {
+    RateWindow w;
+    long long total = 0;
+    for (const auto& p : packets)
+        total += static_cast<long long>(p.bytes.size());
+    w.avg_kbps = total * 8.0 / kRateSeconds / 1000.0;
+    w.peak_kbps = 0.0;
+    w.low_kbps = 1e18;
+    for (int s = 1; s + 1 <= kRateSeconds; ++s) {
+        long long sum = 0;
+        for (const auto& p : packets)
+            if (p.pts >= static_cast<int64_t>(s) * kRateFps &&
+                p.pts < static_cast<int64_t>(s + 1) * kRateFps)
+                sum += static_cast<long long>(p.bytes.size());
+        const double kbps = sum * 8.0 / 1000.0;
+        w.peak_kbps = std::max(w.peak_kbps, kbps);
+        w.low_kbps = std::min(w.low_kbps, kbps);
+    }
+    return w;
+}
+
+/* A low-latency session is CBR (P1-8): the 60-second average stays
+ * within 15 % of the target, no one-second window exceeds 1.6x
+ * (peak) or falls below 0.6x (starvation), every submitted picture is
+ * delivered exactly once with dts == pts, and the stream decodes
+ * frame-exact. Without the VBV (plain VBR/ABR) the same content
+ * overshoots by ~50 % on the weaker engines (measured 2026-11-27:
+ * vp9 1221 kbps at an 800 kbps target), which is the regression this
+ * pins; the thresholds carry the cross-machine thread-count variation
+ * (SVT/libvpx own thread counts, x264 sliced threads). */
+void rate_control_cbr_60s(const char* codec) {
+    ucodec_enc_config c{};
+    c.codec = codec;
+    c.width = 320;
+    c.height = 240;
+    c.fps = kRateFps;
+    c.bitrate = kRateTarget;
+    c.low_latency = 1;
+    c.prefer_hw = 0;
+    c.allow_sw_fallback = 1;
+    ucodec_encoder* e = nullptr;
+    const ucodec_status st = ucodec_encoder_create(&c, &e);
+    if (st != UCODEC_OK) {
+        ASSERT_EQ(UCODEC_ERR_SW_FAILED, st) << codec;
+        GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+    }
+    ASSERT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e)) << codec;
+
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    /* SVT-AV1's PPCS pipeline may deliver a picture in a later call
+     * (P1-1); the other three deliver every picture in its own call. */
+    const bool in_call = std::strcmp(codec, "av1") != 0;
+    for (int i = 0; i < kRateFrames; ++i) {
+        ucodec_test::fill_blocks(&yuv, i);
+        const size_t before = sink.packets.size();
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink))
+            << codec << " frame " << i;
+        if (in_call) {
+            ASSERT_EQ(before + 1, sink.packets.size())
+                << codec << " frame " << i
+                << " was not delivered in its own call";
+        }
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink))
+        << codec;
+    ucodec_encoder_destroy(e);
+
+    ASSERT_EQ(static_cast<size_t>(kRateFrames), sink.packets.size())
+        << codec;
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts) << codec;
+    std::vector<int64_t> pts;
+    pts.reserve(sink.packets.size());
+    for (const auto& p : sink.packets) pts.push_back(p.pts);
+    std::sort(pts.begin(), pts.end());
+    for (int64_t i = 0; i < kRateFrames; ++i)
+        ASSERT_EQ(i, pts[static_cast<size_t>(i)]) << codec;
+
+    const RateWindow w = rate_window(sink.packets);
+    EXPECT_NEAR(w.avg_kbps, kRateTarget / 1000.0,
+                0.15 * kRateTarget / 1000.0)
+        << codec << " 60 s average";
+    EXPECT_LE(w.peak_kbps, 1.6 * kRateTarget / 1000.0)
+        << codec << " peak one-second window";
+    EXPECT_GE(w.low_kbps, 0.6 * kRateTarget / 1000.0)
+        << codec << " starved one-second window";
+
+    const auto frames = decode_sw_stream(codec, sink.packets);
+    ASSERT_EQ(static_cast<size_t>(kRateFrames), frames.size()) << codec;
+}
+
+} // namespace
+
+TEST(EncoderRam, RateControlCbrSixtySecondsH264) {
+    rate_control_cbr_60s("h264");
+}
+TEST(EncoderRam, RateControlCbrSixtySecondsHevc) {
+    rate_control_cbr_60s("hevc");
+}
+TEST(EncoderRam, RateControlCbrSixtySecondsVp9) {
+    rate_control_cbr_60s("vp9");
+}
+TEST(EncoderRam, RateControlCbrSixtySecondsAv1) {
+    rate_control_cbr_60s("av1");
+}
+
+/* Recording sessions keep their VBR/ABR shape; a vbv_ms request adds a
+ * bounded buffer there. Ten seconds at 2 Mbps with a 500 ms buffer:
+ * the average tracks the target, dts stays monotonic through the
+ * reorder window and every picture decodes. */
+TEST(EncoderRam, RateControlRecordingVbv) {
+    for (const char* codec : {"h264", "hevc", "vp9"}) {
+        ucodec_enc_config c{};
+        c.codec = codec;
+        c.width = 320;
+        c.height = 240;
+        c.fps = kRateFps;
+        c.bitrate = 2000000;
+        c.low_latency = 0;
+        c.prefer_hw = 0;
+        c.allow_sw_fallback = 1;
+        ucodec_encoder* e = nullptr;
+        if (ucodec_encoder_create(&c, &e) != UCODEC_OK) {
+            GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+        }
+        ucodec_sw_tuning t{};
+        t.fields = UCODEC_SW_TUNING_VBV;
+        t.vbv_ms = 500;
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t)) << codec;
+
+        constexpr int kFrames = 10 * kRateFps;
+        ucodec_test::YuvFrame yuv;
+        yuv.alloc(320, 240);
+        ucodec_test::PacketSink sink;
+        for (int i = 0; i < kFrames; ++i) {
+            ucodec_test::fill_blocks(&yuv, i);
+            ASSERT_EQ(UCODEC_OK,
+                      ucodec_encoder_encode_ram(e, &yuv.frame, PacketSink::cb,
+                                                &sink))
+                << codec << " frame " << i;
+        }
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink))
+            << codec;
+        ucodec_encoder_destroy(e);
+
+        ASSERT_EQ(static_cast<size_t>(kFrames), sink.packets.size())
+            << codec;
+        for (size_t i = 1; i < sink.packets.size(); ++i)
+            EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts)
+                << codec << " packet " << i;
+        long long total = 0;
+        for (const auto& p : sink.packets) total += p.bytes.size();
+        const double kbps = total * 8.0 / (kFrames / kRateFps) / 1000.0;
+        EXPECT_NEAR(kbps, 2000.0, 0.3 * 2000.0) << codec;
+        EXPECT_EQ(static_cast<size_t>(kFrames),
+                  decode_sw_stream(codec, sink.packets).size())
+            << codec;
+    }
+}
+
+/* SVT-AV1 1.7 has no VBV buffer knob (vbv_bufsize was removed in
+ * 1.5.0): the request is refused whole and the session still encodes -
+ * never silently ignored. */
+TEST(EncoderRam, Av1VbvTuningRefusedHonestly) {
+    ucodec_encoder* e = make_enc("av1", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t{};
+    t.fields = UCODEC_SW_TUNING_VBV;
+    t.vbv_ms = 500;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 10, &sink));
+    EXPECT_EQ(10u, decode_sw_stream("av1", sink.packets).size());
+    ucodec_encoder_destroy(e);
+}
+
+/* A complexity swing (noise seconds interleaved with gradient seconds)
+ * is where the rate-control shape becomes observable: the average must
+ * stay near the target through the swing. libvpx's plain VBR overshoots
+ * to ~1090 kbps at an 800 kbps target on this content (measured
+ * 2026-11-27, 60 s) while VPX_CBR holds ~845; SVT-AV1 and x264/x265
+ * already track the target in either shape, their CBR structure is
+ * pinned by the bucket gate below. */
+TEST(EncoderRam, RateControlSwingAverage) {
+    constexpr int kSeconds = 20;
+    constexpr int kFrames = kRateFps * kSeconds;
+    for (const char* codec : {"h264", "hevc", "vp9", "av1"}) {
+        ucodec_enc_config c{};
+        c.codec = codec;
+        c.width = 320;
+        c.height = 240;
+        c.fps = kRateFps;
+        c.bitrate = kRateTarget;
+        c.low_latency = 1;
+        c.prefer_hw = 0;
+        c.allow_sw_fallback = 1;
+        ucodec_encoder* e = nullptr;
+        if (ucodec_encoder_create(&c, &e) != UCODEC_OK) {
+            GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+        }
+        ucodec_test::YuvFrame yuv;
+        yuv.alloc(320, 240);
+        ucodec_test::PacketSink sink;
+        for (int i = 0; i < kFrames; ++i) {
+            ucodec_test::fill_swing(&yuv, i);
+            ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                           PacketSink::cb,
+                                                           &sink))
+                << codec << " frame " << i;
+        }
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink))
+            << codec;
+        ucodec_encoder_destroy(e);
+
+        ASSERT_EQ(static_cast<size_t>(kFrames), sink.packets.size())
+            << codec;
+        long long total = 0;
+        for (const auto& p : sink.packets) total += p.bytes.size();
+        const double kbps = total * 8.0 / kSeconds / 1000.0;
+        EXPECT_NEAR(kbps, kRateTarget / 1000.0,
+                    0.2 * kRateTarget / 1000.0)
+            << codec << " swing average";
+    }
+}
+
+namespace {
+
+/* Minimum occupancy of the 1 s / 90 % leaky decoder bucket the CBR
+ * engines model (x264 i_vbv_buffer_size + f_vbv_buffer_init, x265
+ * rc.vbvBufferSize + vbvBufferInit): the bucket fills at the target
+ * rate every frame period and drains by the frame's bits. Negative =
+ * the decoder would have starved. */
+double vbv_min_occupancy_kbits(
+    const std::vector<ucodec_test::Packet>& packets) {
+    const double buffer = static_cast<double>(kRateTarget); /* 1 s, bits */
+    double occupancy = 0.9 * buffer;
+    double low = occupancy;
+    for (const auto& p : packets) {
+        occupancy = std::min(buffer,
+                             occupancy + static_cast<double>(kRateTarget) /
+                                             kRateFps);
+        occupancy -= static_cast<double>(p.bytes.size()) * 8.0;
+        low = std::min(low, occupancy);
+    }
+    return low / 1000.0;
+}
+
+} // namespace
+
+/* The CBR shape's own contract: the decoder bucket never underflows on
+ * the swing content. Plain ABR (no VBV) underflows on the hard seconds
+ * - 1019 frames (x264) and 131 frames (x265) over 60 s, minimum
+ * occupancy -0.84 s / -0.28 s (measured 2026-11-27) - while the shipped
+ * CBR sessions stay >= +0.15 s. A VBV that is not actually applied
+ * fails here even though the average rate still looks right. */
+TEST(EncoderRam, RateControlVbvHoldsDecoderBuffer) {
+    constexpr int kSeconds = 10;
+    constexpr int kFrames = kRateFps * kSeconds;
+    for (const char* codec : {"h264", "hevc"}) {
+        ucodec_enc_config c{};
+        c.codec = codec;
+        c.width = 320;
+        c.height = 240;
+        c.fps = kRateFps;
+        c.bitrate = kRateTarget;
+        c.low_latency = 1;
+        c.prefer_hw = 0;
+        c.allow_sw_fallback = 1;
+        ucodec_encoder* e = nullptr;
+        if (ucodec_encoder_create(&c, &e) != UCODEC_OK) {
+            GTEST_SKIP() << std::string(codec) + " SW encoder not in build";
+        }
+        ucodec_test::YuvFrame yuv;
+        yuv.alloc(320, 240);
+        ucodec_test::PacketSink sink;
+        for (int i = 0; i < kFrames; ++i) {
+            ucodec_test::fill_swing(&yuv, i);
+            ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                           PacketSink::cb,
+                                                           &sink))
+                << codec << " frame " << i;
+        }
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink))
+            << codec;
+        ucodec_encoder_destroy(e);
+
+        ASSERT_EQ(static_cast<size_t>(kFrames), sink.packets.size())
+            << codec;
+        const double min_kbits = vbv_min_occupancy_kbits(sink.packets);
+        EXPECT_GE(min_kbits, 0.0)
+            << codec << " 1 s VBV underflowed on the complexity swing "
+            << "(min occupancy " << min_kbits << " kbit)";
+    }
 }

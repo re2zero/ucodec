@@ -180,6 +180,71 @@ inline void fill_textured(YuvFrame* f, int index) {
     f->sync(index);
 }
 
+/* Per-frame blocky texture for rate-control gates: 16x16 blocks move
+ * with the frame index and the pixel value mixes both axes, so the
+ * content is incompressible enough that every software encoder can
+ * reach an 800 kbps CBR target at 320x240 (measured 2026-11-27:
+ * x264 805 / x265 802 / vp9 800 / av1 801 kbps over 60 s). A smooth
+ * gradient undershoots at QP 0 (x264: ~500 kbps at an 800 kbps
+ * target), which would hide a rate-control regression instead of
+ * exposing it. Deterministic, so the rate windows are reproducible. */
+inline void fill_blocks(YuvFrame* f, int index) {
+    for (int row = 0; row < f->height; ++row) {
+        for (int col = 0; col < f->width; ++col) {
+            const int bx = (col + index * 4) / 16;
+            const int by = (row + index * 2) / 16;
+            f->y[static_cast<size_t>(row) * f->width + col] =
+                static_cast<uint8_t>(((bx * 37 + by * 53) ^
+                                      (col * 7 + row * 11)) & 0xff);
+        }
+    }
+    for (size_t k = 0; k < f->u.size(); ++k) {
+        f->u[k] = static_cast<uint8_t>(
+            128 + (k * 3 + static_cast<size_t>(index)) % 32);
+        f->v[k] = static_cast<uint8_t>(
+            128 - (k * 5 + static_cast<size_t>(index)) % 32);
+    }
+    f->sync(index);
+}
+
+/* Second-alternating complexity texture (rate control under a scene
+ * swing): even seconds are full-range per-frame noise, odd seconds a
+ * smooth moving gradient. Steady content cannot show what a VBV is for
+ * - with low-latency CBR the leaky decoder bucket never underflows on
+ * this content, while plain ABR underflows on every hard second
+ * (measured 2026-11-27, 60 s at 800 kbps: x264 1019 / x265 131
+ * underflows without VBV, 0 with it; VP9's realtime CBR is only
+ * observable through the average rate, 845 vs 1090 kbps). */
+inline void fill_swing(YuvFrame* f, int index) {
+    if ((index / 30) % 2 == 0) {
+        /* Hard second: spatially incompressible, different every frame
+         * (a repeated noise frame would become a cheap P picture). */
+        uint32_t s = 4242u + static_cast<uint32_t>(index) * 2654435761u;
+        if (s == 0) s = 1;
+        for (size_t k = 0; k < f->y.size(); ++k) {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            f->y[k] = static_cast<uint8_t>(s & 0xff);
+        }
+    } else {
+        for (int row = 0; row < f->height; ++row) {
+            for (int col = 0; col < f->width; ++col) {
+                f->y[static_cast<size_t>(row) * f->width + col] =
+                    static_cast<uint8_t>(
+                        (col * 7 + row * 13 + index * 3) & 0xff);
+            }
+        }
+    }
+    for (size_t k = 0; k < f->u.size(); ++k) {
+        f->u[k] = static_cast<uint8_t>(
+            128 + (k * 3 + static_cast<size_t>(index)) % 32);
+        f->v[k] = static_cast<uint8_t>(
+            128 - (k * 5 + static_cast<size_t>(index)) % 32);
+    }
+    f->sync(index);
+}
+
 /* -------- synthetic YUV420P10 frame (10 bits in the low bits) -------- */
 /* Planar, one 16-bit little-endian sample per value - the software
  * decoder output face (ucodec.h). P1-5 encoder input. */

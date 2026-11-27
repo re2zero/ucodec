@@ -16,17 +16,18 @@ namespace ucodec {
 using PacketCb = void (*)(const uint8_t* data, int size, int64_t pts,
                           int64_t dts, int key, void* user);
 
-/* Software-encoder tuning (P1-7) in library-owned form: the public
+/* Software-encoder tuning (P1-7/P1-8) in library-owned form: the public
  * ucodec_sw_tuning carries a caller-owned preset string, this copy
  * survives the call so a P1-3 rebuild opens the same shape. Sentinel
  * values keep the profile default (threads 0, lookahead -1, bframes -1,
- * empty preset). */
+ * vbv_ms -1, empty preset). */
 struct SwTuning {
     bool has = false;
     std::string preset;
     int threads = 0;
     int lookahead = -1;
     int bframes = -1;
+    int vbv_ms = -1;
 };
 
 struct EncConfig {

@@ -26,7 +26,16 @@
  * bitrate (upstream reconfig only carries VBV/CBR and CRF; measured
  * 2026-11-25: it returns 0 and keeps the old target), so the engine
  * drains and reopens the encoder at the next submission; that picture
- * starts the new session as its IDR. */
+ * starts the new session as its IDR.
+ *
+ * P1-8 rate control: low-latency sessions are constant bitrate. x264
+ * has no X264_RC_CBR in its public API (the enum is CQP/CRF/ABR), its
+ * CBR shape is ABR with a VBV whose peak rate equals the target, so
+ * that is what the low-latency profile sets (one-second buffer).
+ * Recording sessions keep plain ABR; ucodec_sw_tuning.vbv_ms adds a
+ * VBV there to bound the swing without pinning the bitrate. The buffer
+ * never reorders pictures (bf=0 on low latency), so dts == pts is
+ * unchanged. */
 #include "../encode/encoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -97,10 +106,7 @@ public:
             if (reason) *reason = err_;
             return false;
         }
-        p.rc.i_bitrate = static_cast<int>(kbps(bitrate_));
-        p.rc.i_rc_method = X264_RC_ABR;
-        /* No vbv: the SW wrapper never sets rc_buffer_size (that is a
-         * VAAPI/NVENC session field) - x264 runs pure ABR here. */
+        apply_rate_control(&p);
         p.i_width = cfg_.width;
         p.i_height = cfg_.height;
         p.i_keyint_max = cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10;
@@ -167,6 +173,37 @@ public:
      * visible). Only called with a positive tuning.threads. */
     int tuning_threads() const {
         return std::min(cfg_.sw_tuning.threads, sw::kX264MaxFrameThreads);
+    }
+
+    /* P1-8: the VBV buffer duration this session carries. Low latency
+     * is CBR-shaped with a one-second buffer; recording has no VBV
+     * unless the caller asks for one. */
+    int vbv_ms() const {
+        if (cfg_.sw_tuning.has && cfg_.sw_tuning.vbv_ms >= 0)
+            return cfg_.sw_tuning.vbv_ms;
+        return cfg_.low_latency ? sw::kLowLatencyVbvMs : 0;
+    }
+
+    /* P1-8: rate-control fields derived from the live target. x264 has
+     * no X264_RC_CBR - its CBR shape is ABR with the VBV peak rate
+     * equal to the target (the CLI's --bitrate X --vbv-maxrate X
+     * --vbv-bufsize X), which is what the low-latency profile sets.
+     * The buffer is duration-based so a P1-2 retarget keeps the same
+     * one-second model at the new bitrate. */
+    void apply_rate_control(x264_param_t* p) const {
+        const int target = static_cast<int>(kbps(bitrate_));
+        p->rc.i_bitrate = target;
+        p->rc.i_rc_method = X264_RC_ABR;
+        const int ms = vbv_ms();
+        if (ms > 0) {
+            p->rc.i_vbv_max_bitrate = target;
+            p->rc.i_vbv_buffer_size = sw::vbv_kbits(bitrate_, ms);
+            p->rc.f_vbv_buffer_init = 0.9f; /* x264 default */
+        } else {
+            /* No VBV: pure ABR (the historical recording shape). */
+            p->rc.i_vbv_max_bitrate = 0;
+            p->rc.i_vbv_buffer_size = 0;
+        }
     }
 
     ~X264Encoder() override {
@@ -245,7 +282,9 @@ public:
             opened_ = false;
             bitrate_ = pending_bitrate_;
             pending_bitrate_ = 0;
-            params_.rc.i_bitrate = static_cast<int>(kbps(bitrate_));
+            /* The VBV peak rate and buffer follow the new target (the
+             * buffer's one-second model is bitrate-relative). */
+            apply_rate_control(&params_);
             if (pending_keyframes_ != 0) --pending_keyframes_;
         }
         if (!opened_) {
@@ -323,7 +362,7 @@ public:
             /* Lazy-open session: the target is written before open. */
             bitrate_ = bps;
             pending_bitrate_ = 0;
-            params_.rc.i_bitrate = static_cast<int>(kbps(bps));
+            apply_rate_control(&params_);
             return UCODEC_OK;
         }
         if (bps == bitrate_) {

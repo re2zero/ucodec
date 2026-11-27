@@ -375,6 +375,7 @@ ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
  *   UCODEC_SW_TUNING_THREADS   - threads is a request.
  *   UCODEC_SW_TUNING_LOOKAHEAD - lookahead is a request.
  *   UCODEC_SW_TUNING_BFRAMES   - bframes is a request.
+ *   UCODEC_SW_TUNING_VBV       - vbv_ms is a request.
  *
  * Members whose bit is clear are ignored, so a zero-initialised struct
  * means "change nothing" and returns OK. Filling a member without its
@@ -394,11 +395,28 @@ ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
  *   lookahead - rate-control lookahead in frames, 0..250; 0 disables
  *               the lookahead (no frame pool held).
  *   bframes   - consecutive B-frames, 0..16; 0 disables B-frames.
+ *   vbv_ms    - rate-control VBV (decoder) buffer duration in
+ *               milliseconds, 1..10000. The buffer caps how far the
+ *               bitrate may swing around the target; see the rate
+ *               control paragraph below for the profile defaults.
  *
- * Engines: x264 and x265 implement all four knobs. SVT-AV1 implements
- * preset and threads only; libvpx VP9 implements preset, threads and
- * lookahead. A request containing a knob the engine does not have
- * answers UCODEC_ERR_UNSUPPORTED and applies nothing - SVT-AV1's
+ * Rate control (P1-8): a low_latency=1 session is constant bitrate.
+ * x264 and x265 have no separate CBR rate-control mode in their public
+ * API - their CBR shape is ABR with a VBV whose peak rate equals the
+ * target - while libvpx runs VPX_CBR and SVT-AV1 runs
+ * SVT_AV1_RC_MODE_CBR; all four use a one-second buffer by default.
+ * A low_latency=0 (recording) session keeps its quality-oriented
+ * VBR/ABR shape without a VBV unless vbv_ms is requested, which then
+ * bounds the swing without pinning the bitrate. The buffer constrains
+ * the bitrate, not the reorder: the low-latency contract (no B-frames,
+ * dts == pts) is unchanged. SVT-AV1 1.7 has no VBV buffer knob
+ * (upstream removed vbv_bufsize in 1.5), so a vbv_ms request on that
+ * engine answers UCODEC_ERR_UNSUPPORTED and applies nothing.
+ *
+ * Engines: x264 and x265 implement all five knobs. SVT-AV1 implements
+ * preset and threads only; libvpx VP9 implements preset, threads,
+ * lookahead and vbv. A request containing a knob the engine does not
+ * have answers UCODEC_ERR_UNSUPPORTED and applies nothing - SVT-AV1's
  * lookahead cannot be cut below its mini-GOP without changing the
  * prediction structure, and neither it nor VP9 has a consecutive-B-
  * frame knob (on a low_latency session, lookahead 0 / bframes 0 is
@@ -421,9 +439,9 @@ ucodec_status ucodec_encoder_set_color_info(ucodec_encoder* enc,
  * picture back. x264 (sliced threads under zerolatency), SVT-AV1 and
  * libvpx stay latency-free at any count.
  *
- * The call must happen before the first picture is submitted: a preset
- * or lookahead change reopens the library session, which is only
- * lossless while nothing has been coded. Afterwards INVALID_ARG,
+ * The call must happen before the first picture is submitted: a preset,
+ * lookahead or vbv_ms change rebuilds the library configuration, which
+ * is only lossless while nothing has been coded. Afterwards INVALID_ARG,
  * nothing changes. Out-of-range values and presets the engine does not
  * know are INVALID_ARG. The tuning is implemented by the direct software
  * engines (x264, x265, SVT-AV1, libvpx VP9); hardware sessions answer
@@ -435,7 +453,8 @@ enum {
     UCODEC_SW_TUNING_PRESET = 1u << 0,
     UCODEC_SW_TUNING_THREADS = 1u << 1,
     UCODEC_SW_TUNING_LOOKAHEAD = 1u << 2,
-    UCODEC_SW_TUNING_BFRAMES = 1u << 3
+    UCODEC_SW_TUNING_BFRAMES = 1u << 3,
+    UCODEC_SW_TUNING_VBV = 1u << 4
 };
 
 typedef struct {
@@ -444,6 +463,7 @@ typedef struct {
     int threads;
     int lookahead;
     int bframes;
+    int vbv_ms; /* rate-control VBV buffer duration in ms, 1..10000 */
 } ucodec_sw_tuning;
 
 ucodec_status ucodec_encoder_set_sw_tuning(ucodec_encoder* enc,

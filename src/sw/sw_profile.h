@@ -83,6 +83,33 @@ constexpr int kSvtRecordingMaxLogicalProcessors = 4;
 constexpr int kSvtMaxEncMode = 13;
 constexpr int kVpxMaxCpuUsed = 8;
 
+/* ---- Rate control (P1-8) ------------------------------------------
+ *
+ * Low-latency sessions are constant bitrate: a VBV (decoder) buffer of
+ * one second keeps the short-term rate near the target, which is what a
+ * real-time transport needs. x264 and x265 have no CBR mode in their
+ * public API - their CBR shape is ABR with a VBV whose peak rate
+ * equals the target - libvpx and SVT-AV1 have native CBR.
+ *
+ * Recording sessions keep the quality-oriented VBR/ABR shape; a
+ * ucodec_sw_tuning vbv_ms request adds (or resizes) the buffer there
+ * without pinning the bitrate. */
+constexpr int kLowLatencyVbvMs = 1000;
+
+/* Public range of ucodec_sw_tuning.vbv_ms. The upper bound keeps the
+ * kbit conversion inside the engines' int fields at the maximum
+ * accepted bitrate (2147483647 bps * 10 s = 2.1e7 kbit). */
+constexpr int kMaxVbvMs = 10000;
+
+/* VBV buffer size in kbit for an engine whose field is kbit/s and kbit
+ * (x264 i_vbv_buffer_size, x265 rc.vbvBufferSize). Never zero: both
+ * libraries require a positive buffer once VBV is enabled. */
+inline int vbv_kbits(int64_t bitrate, int vbv_ms) {
+    const int64_t kbps = bitrate / 1000 > 0 ? bitrate / 1000 : 1;
+    const int64_t kbits = kbps * vbv_ms / 1000;
+    return kbits > 0 ? static_cast<int>(kbits) : 1;
+}
+
 /* Strict decimal parser for the numeric preset vocabularies above:
  * digits only, no sign, no trailing characters. */
 inline bool parse_decimal(const std::string& text, int* out) {

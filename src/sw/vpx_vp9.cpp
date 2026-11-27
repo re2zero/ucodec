@@ -25,6 +25,12 @@
  * rc_target_bitrate in place (measured 2026-11-25: the next window
  * follows the new target, pts/DPB continue, no forced key frame).
  *
+ * P1-8 rate control: low-latency sessions run VPX_CBR with a
+ * one-second decoder buffer; recording keeps VPX_VBR, and
+ * ucodec_sw_tuning.vbv_ms adds a bounded buffer there without pinning
+ * the bitrate. libvpx expresses the buffer in milliseconds, so a P1-2
+ * retarget keeps the same one-second model at the new bitrate.
+ *
  * Decoder PTS (TD-14/P0-3b): vpx_image_t carries no timestamp, so the
  * adapter numbers the frames of each decode() call itself: the k-th
  * displayed frame of a packet carries pts + k. Superframes (several
@@ -47,6 +53,7 @@
 #include <vpx/vp8cx.h>
 #include <vpx/vp8dx.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <unistd.h>
 #include <cstring>
@@ -127,8 +134,7 @@ public:
         enccfg_.g_timebase.num = 1;
         enccfg_.g_timebase.den = static_cast<unsigned int>(cfg_.fps);
         enccfg_.g_threads = vpx_threads();
-        enccfg_.rc_target_bitrate =
-            static_cast<unsigned int>(kbps(cfg_.bitrate)); /* kbps */
+        apply_rate_control(&enccfg_);
         enccfg_.kf_max_dist = static_cast<unsigned int>(
             cfg_.low_latency ? cfg_.fps * 2 : cfg_.fps * 10);
         /* P1-1 measured: libvpx's default g_lag_in_frames (25) applies
@@ -237,6 +243,10 @@ public:
         vpx_codec_enc_cfg_t next = enccfg_;
         if (tuning.threads > 0) next.g_threads = tuning.threads;
         if (tuning.lookahead >= 0) next.g_lag_in_frames = tuning.lookahead;
+        /* P1-8: the rate-control shape is part of the request too
+         * (replacement semantics: a tuning without vbv_ms goes back to
+         * the profile default). */
+        apply_rate_control(&next, tuning);
         const int next_cpu = cpu >= 0 ? cpu : cpu_used_;
         vpx_codec_ctx_t reopened{};
         const vpx_codec_err_t err =
@@ -345,12 +355,28 @@ public:
     }
 
     ucodec_status flush(PacketCb cb, void* user) override {
-        if (vpx_codec_encode(&encoder_, nullptr, 0, 1, 0, deadline_) !=
-            VPX_CODEC_OK) {
-            err_ = "vpx_codec_encode(EOF) failed";
-            return UCODEC_ERR_SW_FAILED;
+        /* A recording session holds the lookahead/reorder tail, and
+         * libvpx's EOS drains it in stages: one encode(NULL) call emits
+         * the ready pictures but can leave the tail queued (measured
+         * 2026-11-27: a 300-frame VP9 recording session emitted 18
+         * packets on the first EOS call, 6 on the second and none on the
+         * third, i.e. a single-call flush lost 6 frames). Keep calling
+         * until a call yields no packet - the x264/x265 drain shape.
+         * Low-latency sessions hold nothing, so their first call yields
+         * nothing and the loop stops immediately. */
+        for (int i = 0; i < 1000; ++i) {
+            if (vpx_codec_encode(&encoder_, nullptr, 0, 1, 0, deadline_) !=
+                VPX_CODEC_OK) {
+                err_ = "vpx_codec_encode(EOF) failed";
+                return UCODEC_ERR_SW_FAILED;
+            }
+            const uint64_t before = packets_delivered_;
+            const ucodec_status st = drain(cb, user);
+            if (st != UCODEC_OK) return st;
+            if (packets_delivered_ == before) return UCODEC_OK;
         }
-        return drain(cb, user);
+        err_ = "vpx EOS did not drain within 1000 calls";
+        return UCODEC_ERR_SW_FAILED;
     }
 
     ucodec_path path() const override { return UCODEC_PATH_SW; }
@@ -382,6 +408,40 @@ public:
 private:
     static int64_t kbps(int64_t bps) {
         return bps / 1000 > 0 ? bps / 1000 : 1; /* libvpx field is kbit/s */
+    }
+
+    /* P1-8: the VBV (decoder) buffer duration this session carries.
+     * Low latency is CBR-shaped with a one-second buffer; recording has
+     * no explicit buffer request and keeps libvpx's VBR default. */
+    int vbv_ms_for(const SwTuning& t) const {
+        if (t.has && t.vbv_ms >= 0) return t.vbv_ms;
+        return cfg_.low_latency ? sw::kLowLatencyVbvMs : 0;
+    }
+    int vbv_ms() const { return vbv_ms_for(cfg_.sw_tuning); }
+
+    /* P1-8: rate-control fields derived from the live target. libvpx
+     * has native CBR (VPX_CBR) and expresses the buffer in
+     * milliseconds, so the one-second model survives a P1-2 retarget
+     * without recomputation. A recording session stays VPX_VBR; a
+     * vbv_ms request only bounds its swing. */
+    void apply_rate_control(vpx_codec_enc_cfg_t* cfg,
+                            const SwTuning& tuning) const {
+        cfg->rc_target_bitrate =
+            static_cast<unsigned int>(kbps(bitrate_)); /* kbps */
+        const int ms = vbv_ms_for(tuning);
+        cfg->rc_end_usage = cfg_.low_latency ? VPX_CBR : VPX_VBR;
+        if (ms > 0) {
+            cfg->rc_buf_sz = static_cast<unsigned int>(ms);
+            cfg->rc_buf_initial_sz =
+                static_cast<unsigned int>(std::max(1, ms / 2));
+            cfg->rc_buf_optimal_sz =
+                static_cast<unsigned int>(std::max(1, ms * 6 / 10));
+        }
+        /* ms == 0 (recording default): rc_buf_* keep libvpx's own
+         * defaults - VPX_VBR does not need an explicit buffer. */
+    }
+    void apply_rate_control(vpx_codec_enc_cfg_t* cfg) const {
+        apply_rate_control(cfg, cfg_.sw_tuning);
     }
 
     /* H.273 triple -> VP9 color_space enum. Only the tuples the enum can
@@ -490,6 +550,7 @@ private:
             if (!pkt->data.frame.sz) continue;
             const int64_t pts = static_cast<int64_t>(pkt->data.frame.pts);
             const bool key = (pkt->data.frame.flags & VPX_FRAME_IS_KEY) != 0;
+            ++packets_delivered_;
             if (cb)
                 cb(static_cast<const uint8_t*>(pkt->data.frame.buf),
                    static_cast<int>(pkt->data.frame.sz), pts, pts,
@@ -507,6 +568,7 @@ private:
     int color_space_ = 0;            /* P1-6 VP9 color_space enum */
     int64_t bitrate_ = 0;            /* target the live config carries */
     uint32_t pending_keyframes_ = 0; /* P1-1 forced-IDR queue */
+    uint64_t packets_delivered_ = 0; /* flush loop: did EOS emit? */
     std::vector<uint8_t> p010_;      /* P010 -> planar 16-bit staging */
     std::string err_;
 };

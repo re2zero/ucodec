@@ -42,7 +42,15 @@
  * change but in a no-VBV ABR session RateControl::reconfigureRC() never
  * updates the target (measured 2026-11-25: identical output at 200 kbps
  * and 4 Mbps), so the engine drains and reopens the encoder at the next
- * submission; that picture starts the new session as its IDR. */
+ * submission; that picture starts the new session as its IDR.
+ *
+ * P1-8 rate control: low-latency sessions are constant bitrate. x265
+ * 3.5 has no X265_RC_CBR (the enum is ABR/CQP/CRF), its CBR shape is
+ * ABR with rc.vbvMaxBitrate equal to the target, so the low-latency
+ * profile sets that with a one-second rc.vbvBufferSize. Recording
+ * sessions keep plain ABR; ucodec_sw_tuning.vbv_ms adds a VBV there to
+ * bound the swing without pinning the bitrate. The buffer never
+ * reorders pictures (bf=0 on low latency), so dts == pts is unchanged. */
 #include "../encode/encoder_impl.h"
 
 #include "../common/codec_table.h"
@@ -136,9 +144,7 @@ public:
                 return false;
             }
         }
-        p->rc.bitrate = static_cast<int>(kbps(bitrate_));
-        p->rc.rateControlMode = X265_RC_ABR;
-        p->rc.vbvMaxBitrate = 0; /* wrapper: rc_max_rate unset */
+        apply_rate_control(p);
         p->bRepeatHeaders = 1;   /* wrapper: no GLOBAL_HEADER */
         p->sourceWidth = cfg_.width;
         p->sourceHeight = cfg_.height;
@@ -324,7 +330,8 @@ public:
             encoder_ = nullptr;
             bitrate_ = pending_bitrate_;
             pending_bitrate_ = 0;
-            params_->rc.bitrate = static_cast<int>(kbps(bitrate_));
+            /* The VBV peak rate and buffer follow the new target. */
+            apply_rate_control(params_);
             encoder_ = api_->encoder_open(params_);
             if (!encoder_) {
                 return fail(nullptr, UCODEC_ERR_SW_FAILED,
@@ -395,6 +402,36 @@ public:
 private:
     static int64_t kbps(int64_t bps) {
         return bps / 1000 > 0 ? bps / 1000 : 1; /* x265 field is kbit/s */
+    }
+
+    /* P1-8: the VBV buffer duration this session carries. Low latency
+     * is CBR-shaped with a one-second buffer; recording has no VBV
+     * unless the caller asks for one. */
+    int vbv_ms() const {
+        if (cfg_.sw_tuning.has && cfg_.sw_tuning.vbv_ms >= 0)
+            return cfg_.sw_tuning.vbv_ms;
+        return cfg_.low_latency ? sw::kLowLatencyVbvMs : 0;
+    }
+
+    /* P1-8: rate-control fields derived from the live target. x265 3.5
+     * has no X265_RC_CBR - its CBR shape is ABR with
+     * rc.vbvMaxBitrate equal to the target and a finite
+     * rc.vbvBufferSize (kbit). The buffer is duration-based so a P1-2
+     * retarget keeps the same one-second model at the new bitrate. */
+    void apply_rate_control(x265_param* p) const {
+        const int target = static_cast<int>(kbps(bitrate_));
+        p->rc.bitrate = target;
+        p->rc.rateControlMode = X265_RC_ABR;
+        const int ms = vbv_ms();
+        if (ms > 0) {
+            p->rc.vbvMaxBitrate = target;
+            p->rc.vbvBufferSize = sw::vbv_kbits(bitrate_, ms);
+            p->rc.vbvBufferInit = 0.9; /* x265 default */
+        } else {
+            /* No VBV: pure ABR (the historical recording shape). */
+            p->rc.vbvMaxBitrate = 0;
+            p->rc.vbvBufferSize = 0;
+        }
     }
 
     /* Opens params_ and keeps the recording default inside the frame-pool

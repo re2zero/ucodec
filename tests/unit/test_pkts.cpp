@@ -304,13 +304,16 @@ TEST(Pkts, ConfigRejections) {
         "bsf accepts malformed extradata with a warning";
     ASSERT_NE(nullptr, d);
     {
-        /* one real sample, parameter sets stripped (they are nowhere) */
-        auto packets = encode_samples("h264", 1);
-        ASSERT_EQ(1u, packets.size());
-        const auto nals = split_nals(packets[0].bytes.data(),
-                                     packets[0].bytes.size(), false);
-        const auto sample = mp4_sample(nals, false);
-        ASSERT_FALSE(sample.empty());
+        /* The all-zero avcC parses as lengthSizeMinusOne=0, so the
+         * converter reads one-byte NAL lengths while a real h264 sample
+         * carries four-byte prefixes. Whether that misparse refuses or
+         * survives depends on the encoder's payload bytes (a P1-8 CBR
+         * bitstream change flipped it), so pin the deferred config
+         * error with a sample whose declared size cannot fit no matter
+         * what an encoder produced: the walk reads five zero bytes
+         * (each a "0-length NAL", skipped) and then a declared 127-byte
+         * NAL with nothing behind it. */
+        const std::vector<uint8_t> sample = {0, 0, 0, 0, 0x7f};
         FrameSink fs;
         ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
         const ucodec_status st = ucodec_decoder_decode(

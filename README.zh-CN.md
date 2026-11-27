@@ -146,15 +146,18 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
   已提供：SDR 三要素/range 全引擎；HDR10 静态元数据（mastering display +
   content light level）由 x265、SVT-AV1、VAAPI h264/hevc 承载，
   x264/libvpx/NVENC（SDK 12.1）对 HDR10 返回 `UNSUPPORTED`（见 API.md）。
-- 每会话线程预算已提供：`ucodec_encoder_set_sw_tuning`（x264/x265/SVT-AV1/
-  libvpx VP9 的 preset/threads/lookahead/bframes）与
-  `ucodec_decoder_set_threads`（libde265/dav1d/libvpx），均在首帧/首包前
-  调用。预算是上限，且不改变解码画面。软件录屏档位默认内存有界
-  （x264/x265 帧线程按帧池预算、SVT-AV1 最多 4 个逻辑处理器）。OpenH264
-  与硬件会话没有解码线程旋钮（`UNSUPPORTED`）；dav1d 默认的帧线程会缓冲
-  若干张图，最低延迟请传 `1`（见 API.md）。AV1 录屏档位（SVT-AV1 随机
-  访问）既非实时也不省内存——16 核桌面 1080p 约 1.4 GB / 12 fps
-  （TECH-DEBT TD-34）。
+- 每会话线程预算与码率控制已提供：`ucodec_encoder_set_sw_tuning`
+  （x264/x265/libvpx VP9 的 preset/threads/lookahead/bframes/vbv_ms，
+  SVT-AV1 的 preset/threads）与 `ucodec_decoder_set_threads`
+  （libde265/dav1d/libvpx），均在首帧/首包前调用。预算是上限，且不改变
+  解码画面。低延迟软件会话是 CBR（1 秒 VBV：libvpx/SVT-AV1 原生 CBR，
+  x264/x265 用 ABR+VBV 的 CBR 形状），录屏会话保持 VBR/ABR，`vbv_ms`
+  可选地给摆幅加上限；SVT-AV1 1.7 没有 VBV 旋钮。软件录屏档位默认内存
+  有界（x264/x265 帧线程按帧池预算、SVT-AV1 最多 4 个逻辑处理器）。
+  OpenH264 与硬件会话没有解码线程旋钮（`UNSUPPORTED`）；dav1d 默认的
+  帧线程会缓冲若干张图，最低延迟请传 `1`（见 API.md）。AV1 录屏档位
+  （SVT-AV1 随机访问）既非实时也不省内存——16 核桌面 1080p 约 1.4 GB /
+  12 fps（TECH-DEBT TD-34）。
 - 默认构建直链 GPL x264/x265；GPL-free 构建开关尚未落地。
 - `src/parse/` provenance/许可审计未完成。
 

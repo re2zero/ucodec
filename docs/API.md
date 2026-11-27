@@ -72,7 +72,7 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 | `width/height` | >0，≤8192 |
 | `fps` | 1..240 |
 | `bitrate` | bits/s，>0 |
-| `low_latency` | 1=低延迟（无 B、`dts==pts`）；0=录屏（允许 B；软件档位默认 `veryfast` + 前视 10 帧 + 按帧池预算限线程，见「软件编码调参（P1-7）」） |
+| `low_latency` | 1=低延迟（无 B、`dts==pts`、软件档位 CBR + 1 s VBV）；0=录屏（允许 B；软件档位默认 `veryfast` + 前视 10 帧 + 按帧池预算限线程，VBR/ABR 无 VBV，见「软件编码调参（P1-7 / P1-8）」） |
 | `prefer_hw` | 1=先试硬件；0=直接软件 |
 | `allow_sw_fallback` | 0=禁止软件腿（不禁止 hw→hw）；运行期硬件失败时的软件重建也受它约束（见「运行期回退（P1-3）」） |
 | `bit_depth` | 0/8=8-bit（历史默认）；10=10-bit 会话（P1-5，加性字段）；其他值 `INVALID_ARG` |
@@ -176,18 +176,19 @@ SOVERSION 0）；`bps` 取 1..2147483647 bits/s（每个引擎的 RC 字段都�
   `set_bitrate` 返回 `HW_FAILED`/`SW_FAILED`（NVENC/libvpx 恢复旧目标
   后返回）。
 
-### 软件编码调参（P1-7）
+### 软件编码调参（P1-7 / P1-8）
 
 `ucodec_encoder_set_sw_tuning(enc, const ucodec_sw_tuning*)` 是加性 API
 （新的函数与结构，SOVERSION 0 不变），给直调软件编码器一个**按会话**覆盖
-编码档位、线程预算与内存形状的入口：
+编码档位、线程预算、内存形状与码率控制缓冲的入口：
 
 ```c
 enum {
     UCODEC_SW_TUNING_PRESET    = 1u << 0,
     UCODEC_SW_TUNING_THREADS   = 1u << 1,
     UCODEC_SW_TUNING_LOOKAHEAD = 1u << 2,
-    UCODEC_SW_TUNING_BFRAMES   = 1u << 3
+    UCODEC_SW_TUNING_BFRAMES   = 1u << 3,
+    UCODEC_SW_TUNING_VBV       = 1u << 4    /* P1-8 */
 };
 typedef struct {
     uint32_t fields;    /* 哪些成员是本次请求（UCODEC_SW_TUNING_*） */
@@ -195,6 +196,7 @@ typedef struct {
     int threads;        /* 线程上限 0..256；0=引擎默认           */
     int lookahead;      /* 前视帧 0..250；0=关闭                 */
     int bframes;        /* B 帧 0..16；0=关闭                    */
+    int vbv_ms;         /* VBV 缓冲时长 1..10000 ms（P1-8）      */
 } ucodec_sw_tuning;
 ```
 
@@ -215,12 +217,21 @@ ucodec_sw_tuning t = {.fields = UCODEC_SW_TUNING_THREADS |
 **引擎与旋钮**（请求里含有该引擎没有的旋钮 → 整个请求 `UNSUPPORTED`，
 什么都不改）：
 
-| 引擎 | `preset` | `threads` | `lookahead` | `bframes` |
-|---|---|---|---|---|
-| x264 | 预设名（`ultrafast`..`placebo`） | 帧线程 | `rc-lookahead` | `i_bframe` |
-| x265 | 预设名 | 帧线程 | `rc-lookahead` | `bframes` |
-| SVT-AV1 | `enc_mode`，十进制 `"0"`..`"13"` | `logical_processors` | ✘ | ✘ |
-| libvpx VP9 | `cpu-used`，十进制 `"0"`..`"8"` | `g_threads` | `g_lag_in_frames` | ✘（`0` 视作成立：VP9 无 B 帧） |
+| 引擎 | `preset` | `threads` | `lookahead` | `bframes` | `vbv_ms` |
+|---|---|---|---|---|---|
+| x264 | 预设名（`ultrafast`..`placebo`） | 帧线程 | `rc-lookahead` | `i_bframe` | ✔ |
+| x265 | 预设名 | 帧线程 | `rc-lookahead` | `bframes` | ✔ |
+| SVT-AV1 | `enc_mode`，十进制 `"0"`..`"13"` | `logical_processors` | ✘ | ✘ | ✘（1.7 无 VBV 旋钮） |
+| libvpx VP9 | `cpu-used`，十进制 `"0"`..`"8"` | `g_threads` | `g_lag_in_frames` | ✘（`0` 视作成立：VP9 无 B 帧） | ✔ |
+
+**码率控制（P1-8）**：`low_latency=1` 的会话是 **CBR**（x264/x265 的
+公共 API 没有 CBR 枚举，CBR 形状 = ABR + VBV 且峰值率等于目标；libvpx
+用 `VPX_CBR`、SVT-AV1 用 `SVT_AV1_RC_MODE_CBR`），默认缓冲 1 秒；
+`low_latency=0`（录屏）会话保持 **VBR/ABR**，默认无 VBV，`vbv_ms` 给它
+加一个缓冲上限（只压缩摆幅，不把码率钉死）。缓冲按**时长**表达：P1-2
+改目标时引擎按新目标重算 kbit 字段，1 秒模型保持。SVT-AV1 1.7 在 1.5.0
+移除了 `vbv_bufsize`，`vbv_ms` 请求在该引擎上整单 `UNSUPPORTED`。
+VBV 不增加帧延迟：低延迟契约（无 B、`dts==pts`）不变。
 
 - SVT-AV1 的预测结构由 `pred_structure` + `hierarchical_levels` 固定，
   `look_ahead_distance` 压到 mini-GOP 以下会改变编码形状而不是只换质量
@@ -246,14 +257,15 @@ ucodec_sw_tuning t = {.fields = UCODEC_SW_TUNING_THREADS |
   尚未编码时无损）；之后调用 → `INVALID_ARG` 且不改变任何东西。x264 在
   首帧惰性打开；x265/SVT-AV1/libvpx 在 create 时打开，setter 会重建并
   重开（尚无图像，无损；排队的关键帧请求与待生效码率目标保留）。
-- **取值**：`threads` 0..256、`lookahead` 0..250、`bframes` 0..16（只对置位
-  的字段校验），越界或空 preset 字符串 → `INVALID_ARG`；引擎不认识的
-  preset（名字或数值范围）→ `INVALID_ARG`，会话保持原形状。`low_latency=1`
-  的会话契约是无 B、逐帧出包、`dts==pts`：请求 `lookahead>0`/`bframes>0`
-  → `INVALID_ARG`；x265 上 `threads>1` 同样 `INVALID_ARG`（x265 帧线程会
-  把当前图像压到后续调用才出包：1080p 零延迟会话 2 个帧线程时 240 帧里
-  0 帧在自己的调用内交付）。x264（zerolatency 用 sliced 线程）、SVT-AV1
-  与 libvpx 的任意线程数都不增加延迟。
+- **取值**：`threads` 0..256、`lookahead` 0..250、`bframes` 0..16、`vbv_ms`
+  1..10000（只对置位的字段校验），越界或空 preset 字符串 → `INVALID_ARG`；
+  引擎不认识的 preset（名字或数值范围）→ `INVALID_ARG`，会话保持原形状。
+  `low_latency=1` 的会话契约是无 B、逐帧出包、`dts==pts`：请求
+  `lookahead>0`/`bframes>0` → `INVALID_ARG`；x265 上 `threads>1` 同样
+  `INVALID_ARG`（x265 帧线程会把当前图像压到后续调用才出包：1080p 零延迟
+  会话 2 个帧线程时 240 帧里 0 帧在自己的调用内交付）。x264（zerolatency
+  用 sliced 线程）、SVT-AV1 与 libvpx 的任意线程数都不增加延迟。`vbv_ms`
+  只改变码率/缓冲，不改变出包时序。
 - **引擎范围**：上表四个软件引擎实现；硬件会话（VAAPI/NVENC）回答
   `UNSUPPORTED` 且不改任何东西。被接受的调参随 `EncConfig` 进入 P1-3
   软件重建。会话 API 单线程，勿与 encode/destroy 并发。
