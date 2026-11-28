@@ -393,7 +393,9 @@ preset / threads / lookahead / bframes 中哪些是本次请求；零初始化 =
   （`MALLOC_PERTURB_`）时 0/1/2/4/8 worker 的输出哈希一致并与 FFmpeg
   原生解码器逐像素相同——worker 线程逐位精确。但 libde265 1.0.16 读未
   初始化堆（B 帧时域 MV 预测），worker 一开，被回收的字节随时序变化，
-  这个上游读就从“每个进程形状一次”变成“逐次运行不同”（TD-35）。
+  这个上游读就从“每个进程形状一次”变成“逐次运行不同”（TD-35）。上游
+  libde265 1.1.3 已修复该读取（2026-11-29 复验：120 帧 B-pyramid 语料
+  单线程与 4 worker 均与 FFmpeg 逐像素一致）；当前发行版仍是 1.0.16。
 - **dav1d**：1/2/4/8/16/auto 线程与 `max_frame_delay` 0/1 的输出哈希
   一致；帧线程带来吞吐（交错 A/B，1080p 4 tile：1 线程 140 fps，auto
   254 fps；4K 36 → 61）但缓冲最多 `dav1d_get_frame_delay()` 张图（16 线程为 4），纯 tile
