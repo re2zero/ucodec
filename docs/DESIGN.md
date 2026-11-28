@@ -207,8 +207,8 @@ codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）�
   并在原因中指明包名。加载插件使组合进程成为 GPL-3.0-or-later。
 - `parse/` 的 H.264/HEVC/VP9 解析与 MP4→AnnexB 已按公开规范重写
   （P0-5/TD-36）；规范条款映射、表来源与验证证据见
-  `docs/PROVENANCE.md`。法律意义上的 clean-room 仍需独立实现者与法务
-  确认。
+  `docs/PROVENANCE.md`。项目负责人已于 2026-11-28 确认接受该
+  provenance，过程限制保留在文档中。
 
 ## 9. 文档权威性
 

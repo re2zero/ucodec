@@ -738,6 +738,6 @@ cc app.c $(pkg-config --cflags --libs ucodec) -o app
   TECH-DEBT TD-35）。库内不改进程的分配器行为。
 - 默认构建的 `libucodec.so` 不链 x264/x265；GPL 编码器只在可选的
   `ucodec-26x` 插件中，未安装时对应链位返回 `UNSUPPORTED`。
-- `parse/` 已按公开规范重写（P0-5/TD-36），provenance 与 clean-room
-  限制见 `docs/PROVENANCE.md`。
+- `parse/` 已按公开规范重写（P0-5/TD-36），provenance、过程限制与
+  验收记录见 `docs/PROVENANCE.md`。
 - 解码 PTS 的上述路径偏差。

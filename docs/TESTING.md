@@ -26,7 +26,7 @@
 | `build-nv` | `UCODEC_WERROR=ON`，`UCODEC_ENABLE_NVENC=ON` | NVENC/NVDEC 门禁（P600 / RTX 5090） |
 | `build-asan` | `UCODEC_ENABLE_ASAN=ON`，Debug | 内存/句柄/fd 生命周期 |
 | `build-asan-nv`（RTX） | `UCODEC_ENABLE_ASAN=ON`，`UCODEC_ENABLE_NVENC=ON`，Debug | NV 真机 ASan；运行时需 `ASAN_OPTIONS=protect_shadow_gap=0`（否则 `cuInit` 报 `CUDA_ERROR_OUT_OF_MEMORY`） |
-| `build-lgpl` | `UCODEC_BUILD_26X_PLUGIN=OFF`，`UCODEC_BUILD_TESTS=OFF` | 无 x264/x265 的 LGPL 核心构建 + `readelf` 检查（TD-17） |
+| `build-lgpl` | `UCODEC_BUILD_26X_PLUGIN=OFF`，`UCODEC_BUILD_TESTS=OFF` | 无 x264/x265 的 LGPL 核心构建 + `readelf` 检查（P0-4） |
 
 ```bash
 cmake -B build-all -DUCODEC_WERROR=ON

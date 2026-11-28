@@ -1,7 +1,8 @@
 # Parse-layer provenance (P0-5 / TD-36)
 
-Status: **engineering rewrite complete (2026-11-28)**. Legal clean-room
-sign-off is still open; see "Clean-room limitation" below.
+Status: **engineering rewrite complete and accepted by the project owner
+(2026-11-28)**. The process limitation below is retained for
+transparency.
 
 This document records how `src/parse/` was reimplemented, which
 normative clauses each file follows, where the embedded tables come
@@ -165,8 +166,11 @@ This is a **specification-based reimplementation**, not a certified
 clean-room rewrite. The authors had read the previous FFmpeg-derived
 revision and had used FFmpeg n6.1 as a behavioural reference in earlier
 sessions; the rewrite was not performed by an isolated implementer and
-was not reviewed by counsel. The code contains no FFmpeg source and the
-provenance of every table is recorded above, but whether the result is
-legally non-derivative must be confirmed by an independent clean-room
-process and legal review. TD-36 remains open for that sign-off; P0-5's
-engineering acceptance (rewrite + conformance/fuzz + audit) is met.
+no independent clean-room certification is claimed. The code contains
+no FFmpeg source and the provenance of every table is recorded above.
+
+The project owner reviewed this record and confirmed on 2026-11-28 that
+the result is accepted for the project's licensing purposes; TD-17 and
+TD-36 are closed on that basis. This acceptance does not assert an
+independent clean-room process; the description above is kept as an
+accurate record.
