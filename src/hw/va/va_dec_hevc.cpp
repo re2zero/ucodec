@@ -8,12 +8,12 @@
  * the VA hevc parameter buffers and drives the
  * vaBeginPicture/vaRenderPicture/vaEndPicture pipeline.
  *
- * ABI per the recorded evidence (FFmpeg n6.1 vaapi_hevc.c): the slice
+ * ABI per the recorded evidence (libva va.h + iHD DDI): the slice
  * data buffer carries the raw slice NAL (2-byte NAL header included,
  * emulation prevention bytes intact, no start code);
  * slice_data_byte_offset counts bytes from the NAL header over the
- * EP-removed stream, +1 for the byte_alignment bit (the
- * (get_bits_count + 1 + 7) / 8 shape); ReferenceFrames holds 15
+ * EP-removed stream, +1 for the byte_alignment bit (bit count plus
+ * alignment, rounded up to bytes); ReferenceFrames holds 15
  * entries in DPB order annotated with the RPS-kind bits, and the
  * slice RefPicList stores indices into it (surface+POC match);
  * prediction weights arrive as deltas against 1 << denom; entry
@@ -24,7 +24,7 @@
  * including temporal sub-layers (anything else fails the session
  * honestly with UNSUPPORTED and the caller sees it - the create-time
  * dispatch already fell through to the wrapper once); output in
- * presentation order under the FFmpeg output policy (num_reorder_pics
+ * presentation order under the wrapper's output policy (num_reorder_pics
  * window, bumping, sequence counters); missing RPS references alias
  * the previous reference's surface (section 5.10 concealment policy);
  * RASL frames at a CRA join are skipped like the wrapper does. */
@@ -65,7 +65,7 @@ constexpr int kMinSurfaces = 8;
 /* consecutive undeliverable frames before the session reports
  * HW_FAILED (the fallback machine rebuilds on a working engine) */
 constexpr int kDeliveryFailureLimit = 8;
-/* FFmpeg INT_MAX marker for the RASL random-access window */
+/* INT_MAX marker for the RASL random-access window */
 constexpr int kMaxRaInitial = 0x7fffffff;
 
 /* Probe the slice header prefix (first-slice flag, IRAP
@@ -117,8 +117,8 @@ public:
                        : -1;
         };
 
-        /* FFmpeg decode_nal_units: last_eos carries from the
-         * previous packet's trailing EOS; the pre-scan then marks
+        /* last_eos carries from the previous packet's trailing EOS;
+         * the pre-scan then marks
          * leading EOS/EOB for this packet and arms trailing ones for
          * the next (s->eos). */
         last_eos_ = eos_pending_;
@@ -145,7 +145,7 @@ public:
             const int ntype = nal_type_of(nal);
             if (ntype == parse::HEVC_NAL_EOS_NUT ||
                 ntype == parse::HEVC_NAL_EOB_NUT) {
-                /* sequence bump + RASL window reset (FFmpeg case) */
+                /* sequence bump + RASL window reset */
                 dpb_.bump_seq_decode();
                 max_ra_ = kMaxRaInitial;
                 continue;
@@ -154,7 +154,7 @@ public:
             {
                 parse::BitReader hb(nal.data, nal.size >= 2 ? 2 : nal.size);
                 if (!parse::parse_hevc_nal_header(&hb, &nh))
-                    continue; /* malformed header: skip (FFmpeg shape) */
+                    continue; /* malformed header: skip */
             }
             if (nh.layer_id != 0) continue; /* multi-layer: out of contract */
             int rbsp_size = 0;
@@ -172,8 +172,8 @@ public:
                               ? ps_.put_sps(&rb)
                               : ps_.put_pps(&rb);
                 if (!ok) {
-                    /* FFmpeg shape: a rejected parameter set is a
-                     * per-NAL error - log and go on. The robustness
+                    /* A rejected parameter set is a per-NAL error -
+                     * log and go on. The robustness
                      * vectors re-send corrected sets mid-stream
                      * (RPS_C_ericsson_5 ships a PPS before its SPS);
                      * treating it as a packet error would surface a
@@ -221,14 +221,14 @@ public:
                 break;
             }
             if (cur_pic_ && probe_.first_slice) {
-                /* FFmpeg: two slices reporting first in one frame */
+                /* Two slices reporting first in one frame is an error. */
                 packet_ok = false;
                 packet_err = "two first-slice markers in one picture";
                 break;
             }
 
-            /* SPS switch (FFmpeg: pointer identity of the active SPS
-             * - a different store id or different content switches) */
+            /* SPS switch (identity of the active SPS: a different store id
+             * or different content switches) */
             if (!have_sps_ || active_sps_id_ != pps->sps_id ||
                 std::memcmp(&active_sps_, sps, sizeof(HevcSps)) != 0) {
                 if (cur_pic_) {
@@ -259,16 +259,15 @@ public:
                 active_sps_id_ = pps->sps_id;
                 have_sps_ = true;
                 dpb_.bump_seq_decode();
-                /* FFmpeg set_sps: max_ra re-arms on the SPS switch
-                 * (hls_slice_header, line 641 shape). */
+                /* max_ra re-arms whenever a new SPS takes effect. */
                 max_ra_ = kMaxRaInitial;
             }
             if ((parse::hevc_is_idr(ntype) ||
                  parse::hevc_is_bla(ntype)) &&
                 probe_.first_slice) {
-                dpb_.bump_seq_decode(); /* FFmpeg hls_slice_header */
-                /* FFmpeg hls_slice_header re-arms the RASL window at
-                 * every IDR/BLA first slice (max_ra = INT_MAX), so the
+                dpb_.bump_seq_decode(); /* IDR/BLA first slice */
+                /* The RASL window re-arms at every IDR/BLA first slice
+                 * (max_ra = INT_MAX), so the
                  * pin block below re-pins per random access - the
                  * temporal-sublayer robustness vectors chain multiple
                  * CRA/BLA joins (NUT_A_ericsson, section 5.13). */
@@ -294,7 +293,7 @@ public:
             slice_idx_ = view.slice_idx;
             if (!sh.dependent_slice_segment_flag) last_indep_ = sh;
 
-            /* RASL random-access skip (FFmpeg max_ra machinery) */
+            /* RASL random-access skip (the max_ra window) */
             if (sh.first_slice_in_pic_flag) {
                 if (max_ra_ == kMaxRaInitial) {
                     if (ntype == parse::HEVC_NAL_CRA_NUT ||
@@ -497,7 +496,7 @@ private:
             return UCODEC_ERR_UNSUPPORTED;
         }
         /* Main 10 (declared profile) keys the VA config even for its
-         * 8-bit streams - the FFmpeg avctx->profile mapping. The bit
+         * 8-bit streams - the declared profile keys the config. The bit
          * depth picks the surface format (NV12 vs P010). */
         const VAProfile va_profile =
             sps.ptl.profile_idc == 2 ? VAProfileHEVCMain10
@@ -733,12 +732,12 @@ private:
 
         /* Dependent slice segments parse only the prefix; their VA
          * parameters inherit the last independent segment's decoded
-         * values (FFmpeg persists SliceHeader across segments). */
+         * values (SliceHeader state persists across segments). */
         const HevcSliceHeader& eff =
             sh.dependent_slice_segment_flag ? last_indep_ : sh;
 
-        /* FFmpeg: reference lists are built per independent inter
-         * slice; dependent segments reuse the previous slice's. */
+        /* Reference lists are built per independent inter slice;
+         * dependent segments reuse the previous slice's. */
         if (!sh.dependent_slice_segment_flag && !eff.is_i()) {
             HevcRefEntry rpl[2][parse::HevcDpb::kMaxRpl];
             if (!dpb_.build_slice_rpl(eff, rpl)) {
@@ -826,8 +825,8 @@ private:
         return true;
     }
 
-    /* ReferenceFrames index for a picture (surface + POC match, the
-     * FFmpeg get_ref_pic_index shape); -1 when absent. */
+    /* ReferenceFrames index for a picture (surface + POC match);
+     * -1 when absent. */
     int ref_index_of(int slot, int poc) const {
         for (int i = 0; i < 15; ++i) {
             if (ref_index_slot_[i] == slot && ref_index_poc_[i] == poc)
@@ -1010,7 +1009,7 @@ private:
         pp.num_extra_slice_header_bits =
             static_cast<uint8_t>(pps.num_extra_slice_header_bits);
         /* the driver skips the in-SS short-term RPS when re-parsing
-         * (the recorded vaapi_hevc shape) */
+         * (the recorded driver shape) */
         pp.st_rps_bits = sh.short_term_ref_pic_set_sps_flag
                              ? 0u
                              : static_cast<uint32_t>(
@@ -1025,7 +1024,7 @@ private:
         bufs[0] = pic_buf;
 
         /* IQ matrix when scaling lists are on (PPS data or the SPS's,
-         * already defaulted; the FFmpeg send shape) */
+         * already defaulted) */
         const parse::HevcScalingList* sl =
             pps.scaling_list_data_present_flag ? &pps.scaling_list
             : sps.scaling_list_enable_flag     ? &sps.scaling_list
@@ -1059,8 +1058,8 @@ private:
         return true;
     }
 
-    /* FFmpeg fill_pred_weight_table: deltas against 1 << denom, or a
-     * zeroed table when weighting is off for this slice type. */
+    /* Pred weight table: deltas against 1 << denom, or a zeroed
+     * table when weighting is off for this slice type. */
     static void fill_pred_weight_table(const HevcSliceHeader& sh,
                                        VASliceParameterBufferHEVC* sp) {
         std::memset(sp->delta_luma_weight_l0, 0,
@@ -1195,8 +1194,8 @@ private:
     int nsurfaces_ = 0;
     std::vector<int> slot_refs_;
     bool begun_ = false;
-    std::vector<VABufferID> slice_bufs_; /* one picture's buffers, the
-                                            FFmpeg issue shape */
+    std::vector<VABufferID> slice_bufs_; /* one picture's buffers, issued
+                                            together */
 
     parse::HevcParamSets ps_;
     parse::HevcDpb dpb_;

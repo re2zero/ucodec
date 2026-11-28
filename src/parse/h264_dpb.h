@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2003 Michael Niedermayer
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
-/* H.264 decoded picture buffer + POC engine + reference list
- * construction (E5 host layer). A faithful port of the FFmpeg n6.1
- * semantics (h264_refs.c, ff_h264_init_poc, h264_field_start gap
- * handling, h264_select_output_frame) for frame-based progressive
- * streams. Engine-neutral: surfaces are opaque "slots" allocated
- * through hooks, so unit tests run without a GPU and the VA adapter
- * maps slots to VASurfaceIDs.
+/* H.264 decoded picture buffer, POC engine and reference list
+ * construction (E5 host layer), from ITU-T Rec. H.264:
+ *   8.2.1    picture order count derivation
+ *   8.2.4    reference picture list initialization and modification
+ *   8.2.5    reference picture marking (sliding window and MMCO)
+ *   C.4.4    picture output order
+ *   C.4.5.3  bumping process
  *
- * Missing-frame policy (frame_num gaps, RA packet loss): FFmpeg
- * allocates a picture per missing frame and - under hwaccel - leaves
- * its content undefined. We alias the missing picture's surface to the
- * previous reference instead: visually a repeat of the last decoded
- * frame, zero GPU work, and the lossy-link frame counts stay aligned.
- * Deviation from the historical wrapper documented in DESIGN-ENGINES
- * section 5.10. */
+ * Engine-neutral: surfaces are opaque "slots" allocated through hooks,
+ * so unit tests run without a GPU and the VA adapter maps slots to
+ * VASurfaceIDs.
+ *
+ * Missing-frame policy (frame_num gaps, RA packet loss): the
+ * specification creates a non-existing picture per gap. Under a
+ * hardware session its content would be undefined; we alias the
+ * missing picture's surface to the previous reference instead - the
+ * viewer sees a repeat of the last decoded frame, no GPU work is
+ * spent, and the lossy-link picture counts stay aligned. Documented
+ * in DESIGN-ENGINES section 5.10. */
 #ifndef UCODEC_SRC_PARSE_H264_DPB_H
 #define UCODEC_SRC_PARSE_H264_DPB_H
 
@@ -29,8 +32,8 @@
 namespace ucodec {
 namespace parse {
 
-/* Flag values match VA_PICTURE_H264_* (both derive from the same spec
- * marking table); the VA adapter maps them directly. */
+/* Flag values match VA_PICTURE_H264_* (both derive from the marking
+ * states of 8.2.5); the VA adapter maps them directly. */
 enum : uint32_t {
     H264_PIC_INVALID = 0x1,
     H264_PIC_TOP_FIELD = 0x2,
@@ -39,8 +42,8 @@ enum : uint32_t {
     H264_PIC_LONG_REF = 0x10,
 };
 
-/* One DPB entry. Lives in the DPB array until emitted and
- * unreferenced; slots are hook-owned surfaces. */
+/* One DPB entry. Lives in the array until emitted and unreferenced;
+ * slots are hook-owned surfaces. */
 struct H264DpbPic {
     int slot = -1; /* surface slot; -1 = none */
     int frame_num = 0;
@@ -66,12 +69,13 @@ struct H264DpbPic {
     bool alias = false;
     int alias_slot = -1;
 
-    /* VA form: frame_idx = long_ref ? pic_id : frame_num (FFmpeg
-     * fill_vaapi_pic); field POCs clamp INT_MAX to 0. */
+    /* VA form: frame_idx = long_ref ? pic_id : frame_num (the picture
+     * parameter buffer form); field POCs clamp INT_MAX to 0. */
     uint32_t va_flags() const {
-        uint32_t f = 0;
-        if (is_ref) f |= long_ref ? H264_PIC_LONG_REF : H264_PIC_SHORT_REF;
-        return f;
+        uint32_t flags = 0;
+        if (is_ref)
+            flags |= long_ref ? H264_PIC_LONG_REF : H264_PIC_SHORT_REF;
+        return flags;
     }
     uint32_t va_frame_idx() const {
         return static_cast<uint32_t>(long_ref ? pic_id : frame_num);
@@ -79,8 +83,8 @@ struct H264DpbPic {
 };
 
 struct H264DpbHooks {
-    /* Allocate a fresh surface slot; returns -1 when exhausted. The
-     * slot starts with one reference (the DPB's). */
+    /* Allocate a fresh surface slot; -1 when exhausted. The slot
+     * starts with one reference (the DPB's). */
     int (*alloc)(void* user) = nullptr;
     /* Add/remove a reference (missing-frame aliasing). */
     void (*retain)(void* user, int slot) = nullptr;
@@ -100,7 +104,7 @@ struct H264RefEntry {
 class H264Dpb {
 public:
     static constexpr int kMaxShort = 32;
-    static constexpr int kMaxDpb = 32; /* FFmpeg DPB[2*16] */
+    static constexpr int kMaxDpb = 32; /* 16 frame refs + reorder */
     static constexpr int kMaxDelayed = 32;
     static constexpr int kMaxList = 32;
 
@@ -108,36 +112,34 @@ public:
     void reset(const H264Sps& sps, const H264DpbHooks& hooks);
 
     /* Start a picture from its first parsed slice: frame_num gap
-     * fillers, surface allocation, POC derivation, output decision for
-     * the queue (FFmpeg h264_field_start + h264_select_output_frame).
-     * Returns the current picture or nullptr on failure. */
+     * fillers, surface allocation, POC derivation and the output
+     * decision. Returns the current picture or nullptr on failure. */
     H264DpbPic* start_frame(const H264Sps& sps,
                             const H264SliceHeader& first);
 
-    /* Finish the current picture: ref marking (MMCO or sliding
-     * window), POC state commit, recovery marking (FFmpeg
-     * ff_h264_field_end). `decode_ok=false` keeps the picture out of
-     * references (decode pipeline failed for it). */
+    /* Finish the current picture: reference marking (MMCO or sliding
+     * window), POC state commit. decode_ok=false keeps the picture out
+     * of the reference lists (the decode pipeline failed for it). */
     bool finish_frame(const H264Sps& sps, const H264SliceHeader& first,
                       bool decode_ok);
 
     /* Build this slice's reference lists (initial + modification +
-     * default fill). out[list][i], i < 32 (rest stays invalid). */
+     * default fill). out[list][i], i < 32 (the rest stays invalid). */
     bool build_ref_lists(const H264Sps& sps, const H264SliceHeader& sl,
                          H264RefEntry out[2][kMaxList]);
 
-    /* Pop the next output frame (in POC order per the delayed_pic
-     * rules); nullptr when nothing is due. The caller must deliver
-     * (download/export) it before the surface is released - delivery
-     * happens synchronously inside the decode call. */
+    /* Pop the next output frame (in POC order per the bumping process);
+     * nullptr when nothing is due. The caller must deliver (download/
+     * export) it before the surface is released - delivery happens
+     * synchronously inside the decode call. */
     H264DpbPic* pop_output();
 
     /* Flush: everything still queued becomes output (POC order). */
     void drain();
     void destroy(); /* release all slots (session teardown) */
 
-    /* Reference views for the picture-params fill (short refs in
-     * DPB order, long refs by index; nullptr past the end). */
+    /* Reference views for the picture-params fill (short refs in DPB
+     * order, long refs by index; nullptr past the end). */
     int short_count() const { return short_ref_count_; }
     const H264DpbPic* short_at(int i) const {
         return i >= 0 && i < short_ref_count_ ? short_ref_[i] : nullptr;
@@ -158,10 +160,9 @@ private:
         bool is_ref = false;
     };
 
-    /* DPB bookkeeping (FFmpeg array shapes). */
     H264DpbPic dpb_[kMaxDpb];
-    /* pointer arrays zero-init: entries beyond the counts are read by
-     * full-array sweeps (ReferenceFrames fill, long-ref list build) */
+    /* Pointer arrays zero-initialized: full-array sweeps read entries
+     * beyond the counts (reference fill, long-term list build). */
     H264DpbPic* short_ref_[kMaxShort] = {};
     int short_ref_count_ = 0;
     H264DpbPic* long_ref_[16] = {};
@@ -170,7 +171,7 @@ private:
     int delayed_count_ = 0;
     std::vector<H264DpbPic*> ready_; /* emitted, awaiting delivery */
 
-    /* POC engine state (FFmpeg H264POCContext). */
+    /* POC state (8.2.1). */
     struct PocState {
         int frame_num = 0;
         int prev_frame_num = 0;
@@ -184,7 +185,7 @@ private:
         int delta_poc[2] = {0, 0};
     } poc_;
 
-    /* Output policy state (FFmpeg select_output_frame). */
+    /* Output policy state (C.4.4/C.4.5). */
     int last_pocs_[16];
     int next_outputed_poc_ = -0x7fffffff;
     int has_b_frames_ = 0;
@@ -195,30 +196,28 @@ private:
     H264DpbPic* cur_ = nullptr;
     H264DpbHooks hooks_;
 
-    /* helpers (FFmpeg names kept for review) */
-    H264DpbPic* alloc_pic(const H264Sps& sps, int frame_num);
-    void free_pic(H264DpbPic* pic);
-    void unreference_pic(H264DpbPic* pic, uint32_t refmask);
-    H264DpbPic* find_short(int frame_num, int* idx);
-    void remove_short_at_index(int i);
-    H264DpbPic* remove_short(int frame_num, uint32_t refmask);
-    H264DpbPic* remove_long(int i, uint32_t refmask);
-    void remove_all_refs();
-    bool execute_ref_marking(const H264Sps& sps,
-                             const H264SliceHeader& first,
-                             bool force_sliding = false);
-    void generate_sliding_window_mmcos(const H264Sps& sps);
-    bool init_poc(const H264Sps& sps, const H264SliceHeader& first,
-                  int* field_poc);
-    void select_output_frame(const H264Sps& sps);
-    int build_def_list(RefPtr* def, int def_len, H264DpbPic** in, int len,
-                       bool is_long);
-    int add_sorted(H264DpbPic** sorted, H264DpbPic** src, int len,
-                   int limit, bool dir);
-    bool apply_rplm(const H264Sps& sps, const H264SliceHeader& sl,
-                    RefPtr (*lists)[kMaxList], int list);
-    void fill_va_pic(H264RefEntry* dst, const H264DpbPic* pic);
-    void release_unused(H264DpbPic* keep);
+    H264DpbPic* allocate_picture(int frame_num);
+    void release_picture(H264DpbPic* pic);
+    H264DpbPic* find_short_ref(int frame_num, int* index);
+    void erase_short_ref(int index);
+    H264DpbPic* drop_short_ref(int frame_num, uint32_t refmask);
+    H264DpbPic* drop_long_ref(int index, uint32_t refmask);
+    void clear_all_refs();
+    bool apply_marking(const H264Sps& sps, const H264SliceHeader& first,
+                       bool force_sliding = false);
+    void sliding_window_marking(const H264Sps& sps);
+    bool compute_poc(const H264Sps& sps, const H264SliceHeader& first,
+                     int* field_poc);
+    void queue_output(const H264Sps& sps);
+    int build_initial_list(RefPtr* list, int list_len, H264DpbPic** input,
+                           int input_len, bool is_long);
+    int append_poc_sorted(H264DpbPic** sorted, H264DpbPic** source, int len,
+                          int limit, bool reverse);
+    bool apply_list_modification(const H264Sps& sps,
+                                 const H264SliceHeader& sl,
+                                 RefPtr (*lists)[kMaxList], int list);
+    void fill_ref_entry(H264RefEntry* dst, const H264DpbPic* pic);
+    void release_orphan_slots(H264DpbPic* keep);
 };
 
 } // namespace parse

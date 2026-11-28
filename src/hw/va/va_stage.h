@@ -4,8 +4,8 @@
  * depth and the surface -> RAM download used by the direct decoders.
  * The 8-bit face is NV12 (1 byte/sample, interleaved UV); the 10-bit
  * face is P010 (2 bytes/sample, 10 bits in the high bits, interleaved
- * UV) - the two shapes the removed FFmpeg hwcontext delivered, kept so
- * the public frames match the historical wrapper's layouts.
+ * UV) - the two layouts the public frame API has always exposed, kept
+ * so frames match the documented wrapper layouts.
  *
  * Surface attributes: the driver picks the exact tiling from the
  * (rt_format, fourcc) pair; VA_RT_FORMAT_YUV420_10 + VA_FOURCC_P010 is
@@ -41,7 +41,7 @@ inline int public_fmt_for_bpp(int bpp) {
 
 /* The VAImageFormat to create the download image with. Drivers differ
  * in the bits_per_pixel they advertise; vaQueryImageFormats is the
- * authority (FFmpeg hwcontext does the same fourcc match). The
+ * authority (the fourcc match is the portable test). The
  * fallback is the value the 8-bit path has always used. */
 inline VAImageFormat image_format_for(VADisplay dpy, int bpp) {
     const unsigned want = fourcc_for_bpp(bpp);

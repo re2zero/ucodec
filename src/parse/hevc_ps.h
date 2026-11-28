@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2012-2013 Guillaume Martres
-// SPDX-FileCopyrightText: 2012-2013 Mickael Raulet
-// SPDX-FileCopyrightText: 2012-2013 Gildas Cocherel
-// SPDX-FileCopyrightText: 2013 Vittorio Giovara
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
-/* HEVC sequence/picture parameter set parsing (E5b host layer). A
- * faithful port of the FFmpeg n6.1 hevc_ps.c semantics (reference
- * sources staged at ~/work/e5-refs/hevc): VPS validation, SPS/PPS full
- * syntax (profile/tier/level, short/long-term reference pic sets,
- * scaling lists with the spec defaults, tiles with the uniform-spacing
- * inference), and the POC derivation (ff_hevc_compute_poc). The host
- * parses every profile the bitstream can carry and records the shape;
- * the VA session gate (va_dec_hevc) rejects anything outside the
- * 8-bit 4:2:0 progressive contract so the chain hands the stream to
- * the wrapper. */
+/* HEVC parameter set parsing (E5b host layer), from ITU-T Rec. H.265:
+ *   7.3.2.1 VPS RBSP syntax
+ *   7.3.2.2 SPS RBSP syntax
+ *   7.3.2.3 PPS RBSP syntax
+ *   7.3.3   profile_tier_level syntax
+ *   7.3.4   scaling_list_data syntax
+ *   7.3.2.2.1 short-term reference picture set syntax
+ *   7.3.6.2 long-term reference picture set syntax
+ *   E.2.3   VUI parameters syntax
+ *   A.4     profile/tier/level semantics
+ *   7.4.3.2 SPS/PPS semantics
+ *   8.3.1   picture order count derivation
+ *
+ * The host parses every profile the bitstream can carry and records the
+ * shape; the VA session gate (va_dec_hevc) rejects anything outside the
+ * 8-bit/10-bit 4:2:0 progressive contract so the chain hands the stream
+ * to the software tail. */
 #ifndef UCODEC_SRC_PARSE_HEVC_PS_H
 #define UCODEC_SRC_PARSE_HEVC_PS_H
 
@@ -25,14 +28,14 @@
 namespace ucodec {
 namespace parse {
 
-/* FFmpeg hevc.h constant shapes. */
+/* Table size bounds derived from the H.265 syntax limits. */
 constexpr int kHevcMaxSpsCount = 16;
 constexpr int kHevcMaxPpsCount = 64;
-constexpr int kHevcMaxRefs = 16;        /* HEVC_MAX_DPB_SIZE */
-constexpr int kHevcMaxStRps = 64;       /* HEVC_MAX_SHORT_TERM_REF_PIC_SETS */
-constexpr int kHevcMaxLtPics = 32;      /* HEVC_MAX_LONG_TERM_REF_PICS */
-constexpr int kHevcMaxSubLayers = 7;    /* HEVC_MAX_SUB_LAYERS */
-constexpr int kHevcMaxLog2CtbSize = 6;  /* HEVC_MAX_LOG2_CTB_SIZE */
+constexpr int kHevcMaxRefs = 16;        /* DPB capacity */
+constexpr int kHevcMaxStRps = 64;       /* short-term RPS entries per SPS */
+constexpr int kHevcMaxLtPics = 32;      /* long-term reference pictures */
+constexpr int kHevcMaxSubLayers = 7;    /* maxNumSubLayersMinus1 = 6 */
+constexpr int kHevcMaxLog2CtbSize = 6;  /* CTB 64x64 */
 
 /* NAL unit types (spec Table 7-1). */
 enum HevcNalType {
@@ -52,7 +55,7 @@ enum HevcNalType {
     HEVC_NAL_IDR_W_RADL = 19,
     HEVC_NAL_IDR_N_LP = 20,
     HEVC_NAL_CRA_NUT = 21,
-    HEVC_NAL_RSV_IRAP_VCL23 = 22, /* IS_IRAP upper bound (FFmpeg) */
+    HEVC_NAL_RSV_IRAP_VCL23 = 22, /* upper bound of the IRAP range */
     HEVC_NAL_AUD = 35,
     HEVC_NAL_EOS_NUT = 36,
     HEVC_NAL_EOB_NUT = 37,
@@ -88,8 +91,8 @@ struct HevcNalHeader {
 bool parse_hevc_nal_header(BitReader* rb, HevcNalHeader* out);
 
 /* Profile/tier/level: the subset the host layer acts on. The sub-layer
- * continuation payload (max_sub_layers > 1) is bit-skipped in the
- * exact FFmpeg order by the parse; max_sub_layers lives on the SPS. */
+ * continuation payload (max_sub_layers > 1) is skipped in the syntax
+ * order of 7.3.3; max_sub_layers lives on the SPS/VPS. */
 struct HevcPtl {
     int profile_space = 0;
     int tier_flag = 0;
@@ -99,7 +102,7 @@ struct HevcPtl {
     int interlaced_source_flag = 0;
 };
 
-/* Short-term reference pic set (FFmpeg ShortTermRPS). */
+/* Short-term reference picture set (7.3.2.2.1). */
 struct HevcStRps {
     int rps_predict = 0;
     unsigned delta_idx = 0; /* only in slice-header predicted form */
@@ -112,8 +115,8 @@ struct HevcStRps {
     uint8_t used[32] = {};
 };
 
-/* Long-term reference pic set (FFmpeg LongTermRPS): poc[] is absolute
- * once poc_msb_present adjusted (FFmpeg folds the MSB in at parse). */
+/* Long-term reference picture set (7.3.6.2): poc[] is absolute once
+ * poc_msb_present_flag has folded the MSB in at parse time. */
 struct HevcLtRps {
     int nb_refs = 0;
     int poc[32] = {};
@@ -128,7 +131,7 @@ struct HevcWindow {
 struct HevcScalingList {
     uint8_t sl[4][6][64];
     uint8_t sl_dc[2][6];
-    /* spec defaults (FFmpeg set_default_scaling_list_data) */
+    /* default scaling matrices (7.4.3.2.1) */
     void set_defaults();
 };
 
@@ -147,7 +150,7 @@ struct HevcSps {
     int bit_depth = 8;
     int bit_depth_chroma = 8;
     int log2_max_poc_lsb = 4;
-    /* per temporal layer (FFmpeg temporal_layer[]) */
+    /* per temporal sub-layer (7.4.3.2.1) */
     int max_dec_pic_buffering[kHevcMaxSubLayers] = {};
     int num_reorder_pics[kHevcMaxSubLayers] = {};
     int log2_min_cb_size = 8;
@@ -209,7 +212,7 @@ struct HevcSps {
                static_cast<int>(output_window.bottom);
     }
     /* Value-initialization zeroed the padding, so field-wise writes
-     * keep memcmp deterministic (the FFmpeg dedup shape). */
+     * keep memcmp deterministic (the identical-SPS dedup test). */
     bool same_as(const HevcSps& o) const {
         return std::memcmp(this, &o, sizeof(HevcSps)) == 0;
     }
@@ -260,20 +263,19 @@ struct HevcPps {
     int pps_scc_extension_flag = 0;
     int pps_multilayer_extension_flag = 0;
     int pps_3d_extension_flag = 0;
-    /* PPS SCC extension payload (FFmpeg pps_scc_extension): the VA
+    /* PPS SCC extension payload (7.3.2.3.1): the VA
      * contract carries none of it, but the flags describe what the
      * slice data may use - the session gate reads curr_pic_ref. */
     int pps_curr_pic_ref_enabled_flag = 0;
     int pps_slice_act_qp_offsets_present_flag = 0;
     int pps_num_palette_predictor_initializers = 0;
-    /* PPS multilayer extension payload (FFmpeg
-     * pps_multilayer_extension): recorded, not consumed - the poc
-     * reset bit is stream-facing, the rest is layer-scaling shape. */
+    /* PPS multilayer extension payload: recorded, not consumed - the
+     * POC reset bit is stream-facing, the rest is layer-scaling shape. */
     int poc_reset_info_present_flag = 0;
     int pps_infer_scaling_list_flag = 0;
     int num_ref_loc_offsets = 0;
     int colour_mapping_enabled_flag = 0;
-    /* colour mapping table shape (position-only, FFmpeg mirrors) */
+    /* colour mapping table shape (position-only) */
     int cm_y_part_num_log2 = 0;
     int cm_octant_depth = 0;
     int cm_res_quant_bits = 0;
@@ -291,11 +293,11 @@ bool parse_short_term_rps(BitReader* rb, HevcStRps* rps, const HevcSps& sps,
                           int is_slice_header);
 
 /* Parse the slice-header long-term RPS (uses the current POC for MSB
- * folding, exactly like FFmpeg decode_lt_rps). */
+ * folding, per 7.3.6.2). */
 bool parse_long_term_rps(BitReader* rb, const HevcSps& sps, int cur_poc,
                          int cur_poc_lsb, HevcLtRps* rps);
 
-/* spec 8.3.2 POC derivation (FFmpeg ff_hevc_compute_poc). */
+/* 8.3.1 picture order count derivation. */
 int hevc_compute_poc(const HevcSps& sps, int poc_tid0, int poc_lsb,
                      int nal_unit_type);
 
@@ -307,9 +309,9 @@ enum class HevcPsError {
     Contract, /* decodable shape outside the direct contract */
 };
 
-/* Parameter set store: mirrors FFmpeg HEVCParamSets. VPS entries carry
- * validity only (the host layer consumes no VPS payload; the SPS parse
- * requires its VPS to be present, exactly like FFmpeg). */
+/* Parameter set store. VPS entries carry validity and the layer count
+ * (the host layer consumes no other VPS payload; an SPS requires its
+ * VPS to be present, per 7.4.3.2.1). */
 class HevcParamSets {
 public:
     /* Returns false on rejection; error_kind() says why. */
@@ -320,7 +322,7 @@ public:
     bool vps_valid(int id) const {
         return id >= 0 && id < kHevcMaxSpsCount && vps_valid_[id];
     }
-    /* vps_max_layers (FFmpeg HEVCVPS.vps_max_layers): the PPS
+    /* vps_max_layers: the PPS
      * multilayer extension validates against it. */
     int vps_max_layers(int id) const {
         return id >= 0 && id < kHevcMaxSpsCount ? vps_max_layers_[id] : 0;

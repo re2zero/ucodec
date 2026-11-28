@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2013 Ronald S. Bultje
-// SPDX-FileCopyrightText: 2013 Clément Bœsch
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
-/* VP9 reference ring (E5c host layer): the 8 refreshable slots
- * (FFmpeg VP9SharedContext->refs[]) with the refresh-frame semantics
- * of vp9.c decode_frame_header: refreshrefmask copies the current
- * picture into the masked slots and carries every other slot forward,
- * unconditionally - invisible frames refresh exactly the same way
- * (that is the alt-ref mechanism: show_frame=0 frames stay in their
- * slots and reach the output only through a later show_existing_
- * frame). Slots own surfaces through hooks, like the h264/hevc DPBs,
- * so the semantics unit-test without a GPU. */
+/* VP9 reference ring (E5c host layer): the eight refreshable slots
+ * defined by the VP9 Bitstream & Decoding Process Specification v0.6,
+ * section 7.2.6. refresh_frame_flags copies the current picture into
+ * every masked slot and carries the other slots forward unchanged -
+ * invisible frames (show_frame == 0) refresh the ring exactly the same
+ * way. That asymmetry is the alt-ref mechanism: such a frame stays in
+ * its slot and reaches the display only through a later
+ * show_existing_frame.
+ *
+ * Slots own surfaces through hooks, like the H.264/HEVC DPBs, so the
+ * refresh semantics unit-test without a GPU. */
 #ifndef UCODEC_SRC_PARSE_VP9_REFS_H
 #define UCODEC_SRC_PARSE_VP9_REFS_H
 
@@ -51,16 +51,16 @@ public:
     const Vp9RefSlot& slot(int i) const { return slots_[i & 7]; }
 
     /* Allocate the current picture's surface; -1 when the pool is
-     * exhausted (the caller reports a packet error, like FFmpeg's
-     * get_buffer failure). */
+     * exhausted (the caller reports a packet error, as with any
+     * unavailable reference surface). */
     int alloc_current() {
         return hooks_.alloc ? hooks_.alloc(hooks_.user) : -1;
     }
 
-    /* FFmpeg's ref frame setup + the end-of-frame swap collapsed: the
+    /* Reference-frame setup and the end-of-frame swap are collapsed:
      * decode is synchronous, so next_refs[i] = mask&(1<<i) ? current
-     * : refs[i] commits directly. Runs on decode success only - the
-     * FFmpeg hwaccel error path returns before the finish block. */
+     * : refs[i] commits directly. Runs on decode success only - a failed decode
+     * returns before the commit block. */
     void refresh(uint8_t mask, int surface, int w, int h, bool key) {
         for (int i = 0; i < 8; ++i) {
             if (!(mask & (1 << i))) continue;

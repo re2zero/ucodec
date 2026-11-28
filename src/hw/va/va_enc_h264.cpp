@@ -9,8 +9,8 @@
  * driver's entropy/transform/frame-type state, and the PPS field
  * order must follow spec 7.3.2.2 (second_chroma last).
  *
- * Session shapes covered = the historical libavcodec wrapper's
- * effective ones (E2/E4 evidence): bf=0 (iHD quirk, VAAPI bf=0 per
+ * Session shapes covered = the historical wrapper's effective ones
+ * (E2/E4 evidence): bf=0 (iHD quirk, VAAPI bf=0 per
  * DESIGN 3.10), one slice per frame, POC type 2, log2_max_frame_num
  * 12 bits (GOP wrap-free), intra_idr_period = session GOP, High
  * profile (CABAC + 8x8), VBR with per-session VBV (LL sessions: one-frame
@@ -20,7 +20,7 @@
  * gate does not need them, and the wrapper's SEI set was not
  * parity-tested.
  *
- * Flow per frame (libavutil/vaapi_encode.c shape): vaBeginPicture on
+ * Flow per frame: vaBeginPicture on
  * the input surface -> render misc/seq params, picture params, packed
  * headers (SPS/PPS at IDR) + slice header + slice params ->
  * vaEndPicture -> vaSyncBuffer(coded) -> vaMapBuffer(coded) -> deliver
@@ -627,7 +627,7 @@ private:
             return UCODEC_ERR_HW_FAILED;
         }
         /* libva 2.22 has no vaMapImage: the image's own buffer maps
-         * through the generic vaMapBuffer (FFmpeg n6.1 upload shape). */
+         * through the generic vaMapBuffer. */
         void* mapped = nullptr;
         if (vaMapBuffer(dpy_, image.buf, &mapped) != VA_STATUS_SUCCESS) {
             vaDestroyImage(dpy_, image.image_id);
@@ -694,8 +694,8 @@ private:
                 if (id != VA_INVALID_ID) vaDestroyBuffer(dpy_, id);
         };
 
-        /* Misc RC/HRD/FrameRate first (FFmpeg renders global params
-         * ahead of the packed headers, picture params last). */
+        /* Misc RC/HRD/FrameRate first (global params render ahead of
+         * the packed headers, picture params last). */
         {
             VAEncMiscParameterRateControl rc{};
             rc.bits_per_second = static_cast<uint32_t>(bitrate_);
@@ -791,8 +791,7 @@ private:
          * from these bits, NOT from the packed headers (E4 卡点, now
          * resolved). Copy every field from the PPS semantics the
          * packed writer emits - the wrapper's init_sequence_params
-         * does the same pps->pic_fields copy (FFmpeg n6.1
-         * vaapi_encode_h264.c). A zero pic_fields told the driver
+         * does the same pps->pic_fields copy. A zero pic_fields told the driver
          * CAVLC/4x4 while our PPS declares CABAC/8x8: the slice data
          * it produced did not parse under the declared header
          * ("illegal intra prediction mode" on the first IDR). */

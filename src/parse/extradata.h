@@ -1,14 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2007 Benoit Fouet
-// SPDX-FileCopyrightText: 2015 Anton Khirnov
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
-/* Bitstream parsing services (E3, docs/DESIGN-ENGINES.md section 5):
- * engine-neutral MP4/Matroska sample -> Annex-B conversion, replacing
- * the libavcodec h264/hevc_mp4toannexb bsf relay. A byte-exact mirror
- * of the FFmpeg n6.1 filter semantics, cross-validated by the PktsBsfx
- * tests. The B2 error semantics live in the caller (decoder.cpp):
- * init failure = create-time INVALID_ARG; convert failure = deferred
- * config error (INVALID_ARG, bypasses the error machine). */
+/* Sample framing services for the direct decode engines (E3,
+ * docs/DESIGN-ENGINES.md section 5): engine-neutral conversion of
+ * length-prefixed container samples (MP4/Matroska) into the Annex-B
+ * elementary form.
+ *
+ * The two families differ in how out-of-band parameter sets are
+ * recovered:
+ *   - H.264: an AVCDecoderConfigurationRecord (ISO/IEC 14496-15,
+ *     clause 5.3.3.1) carries the SPS and PPS. The converter remembers
+ *     them and splices the missing group in front of the first IDR
+ *     slice of a packet, because an in-band stream may omit either
+ *     group after the first access unit.
+ *   - HEVC: an HEVCDecoderConfigurationRecord (ISO/IEC 14496-15,
+ *     clause 8.3.3.1) carries VPS/SPS/PPS arrays. The converter
+ *     splices the whole parameter-set blob in front of the first IRAP
+ *     NAL of every packet.
+ *
+ * A blob that already starts with an Annex-B start code switches the
+ * converter to pass-through: the sample is relayed untouched (the
+ * container did not use length prefixes).
+ *
+ * Error semantics live in the caller (src/decode/decoder.cpp): an
+ * init failure is a create-time INVALID_ARG; a convert failure is a
+ * deferred config error (INVALID_ARG, bypassing the decode-health
+ * machine). */
 #ifndef UCODEC_SRC_PARSE_EXTRADATA_H
 #define UCODEC_SRC_PARSE_EXTRADATA_H
 
@@ -23,18 +39,17 @@ public:
     enum class Family { H264, Hevc };
 
     /* Parse the extradata blob (avcC/hvcC). false = malformed -> the
-     * create-time refusal. Blobs that already look like Annex-B (start
-     * code prefix) switch the converter to pass-through, exactly like
-     * the bsf's "looks like it is Annex B already" branch. */
+     * create-time refusal. An Annex-B-looking blob (start code prefix)
+     * or an empty one enables pass-through. */
     bool init(Family family, const uint8_t* xd, int xd_size);
 
     /* Convert one length-prefixed sample into Annex-B. false =
      * malformed sample framing -> the conversion-time refusal. One
-     * input sample maps to one output packet (1:1, like the bsf). */
+     * input sample maps to one output packet. */
     bool convert(const uint8_t* in, int size, std::vector<uint8_t>* out);
 
-    /* Session flush: the h264 state machine resets (bsf flush shape);
-     * the hevc converter is stateless per packet. */
+    /* Session flush: the H.264 per-packet state machine re-arms (the
+     * HEVC converter carries no cross-packet state). */
     void reset();
 
 private:
@@ -44,17 +59,20 @@ private:
     bool convert_hevc(const uint8_t* in, int size, std::vector<uint8_t>* out);
 
     Family family_ = Family::H264;
-    bool parsed_ = false; /* false = pass-through mode */
+    bool structured_ = false; /* false = pass-through mode */
     unsigned length_size_ = 4;
-    /* Parameter-set blob(s), each NAL already prefixed with a 4-byte
-     * start code (the bsf's par_out->extradata shape). */
-    std::vector<uint8_t> ps_; /* hevc: whole blob; h264: sps+pps */
-    std::vector<uint8_t> sps_; /* h264 split copies (count_or_copy -1) */
-    std::vector<uint8_t> pps_;
-    /* h264 cross-packet state machine (bsf priv_data shape). */
-    uint8_t new_idr_ = 0;
-    uint8_t idr_sps_seen_ = 0;
-    uint8_t idr_pps_seen_ = 0;
+    /* Parameter-set blobs, each NAL already prefixed with its 4-byte
+     * start code (the form the splice points expect). H.264 keeps the
+     * two groups separately: the in-band recovery rules depend on
+     * which group the stream itself delivered. */
+    std::vector<uint8_t> h264_ps_;   /* SPS group followed by PPS group */
+    std::vector<uint8_t> h264_sps_;  /* SPS group only */
+    std::vector<uint8_t> h264_pps_;  /* PPS group only */
+    std::vector<uint8_t> hevc_ps_;   /* one blob, all arrays */
+    /* H.264 per-packet state (carried across packets until flush). */
+    bool awaiting_idr_ = false;   /* an IDR's parameter sets may be due */
+    bool sps_in_stream_ = false;  /* SPS arrived in-band this AU */
+    bool pps_in_stream_ = false;  /* PPS arrived in-band this AU */
 };
 
 } // namespace parse

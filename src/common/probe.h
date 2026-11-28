@@ -56,7 +56,6 @@ struct ProbeDetail {
 /* Thread-safe, computed once per process. */
 const ProbeDetail& probe_cached();
 
-/* FFmpeg-level ... */
 /* Direct-engine trials on `render_node` filling the VAAPI bits of `caps`
  * (rows[0..count) in codec table order); reason gets the trial trail. */
 void run_hw_trials(const char* render_node, ucodec_codec_caps* caps, int count,

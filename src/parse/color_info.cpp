@@ -406,9 +406,8 @@ bool parse_av1_metadata(const uint8_t* p, int size, ucodec_color_info* c) {
             raw_y[i] = av1_chroma_to_sei(be16(p + k + 2));
             k += 4;
         }
-        /* The AV1 HDR_MDCV carries R, G, B in that order (dav1d/FFmpeg
-         * interpretation); the public struct follows the H.265 SEI's
-         * G, B, R order. */
+        /* The AV1 HDR_MDCV carries R, G, B in that order; the public
+         * struct follows the H.265 SEI's G, B, R order. */
         c->display_primaries_x[0] = raw_x[1];
         c->display_primaries_y[0] = raw_y[1];
         c->display_primaries_x[1] = raw_x[2];

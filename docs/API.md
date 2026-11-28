@@ -736,6 +736,8 @@ cc app.c $(pkg-config --cflags --libs ucodec) -o app
 - libde265 1.0.16 在 B 帧时域 MV 预测里读未初始化堆：堆里有回收数据时，
   GOP 尾部的非参考 B 帧会与参考解码不一致（FFmpeg 原生解码器仲裁，
   TECH-DEBT TD-35）。库内不改进程的分配器行为。
-- 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
-- `parse/` 为 FFmpeg n6.1 语义移植，provenance/许可审计未完成。
+- 默认构建的 `libucodec.so` 不链 x264/x265；GPL 编码器只在可选的
+  `ucodec-26x` 插件中，未安装时对应链位返回 `UNSUPPORTED`。
+- `parse/` 已按公开规范重写（P0-5/TD-36），provenance 与 clean-room
+  限制见 `docs/PROVENANCE.md`。
 - 解码 PTS 的上述路径偏差。

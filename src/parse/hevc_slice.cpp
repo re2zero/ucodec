@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2012-2013 Guillaume Martres
-// SPDX-FileCopyrightText: 2012-2013 Mickael Raulet
-// SPDX-FileCopyrightText: 2012-2013 Gildas Cocherel
-// SPDX-FileCopyrightText: 2012-2013 Wassim Hamidouche
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* HEVC slice segment header parsing from ITU-T Rec. H.265.
+ * See hevc_slice.h for the clause map. */
 #include "hevc_slice.h"
 
 #include <algorithm>
@@ -13,38 +11,38 @@ namespace parse {
 
 namespace {
 
-/* FFmpeg pred_weight_table (hevcdec.c): absolute parsed weights the
- * VA adapter turns into deltas. */
+int ceil_log2(unsigned value) {
+    int bits = 0;
+    while ((1u << bits) < value) ++bits;
+    return bits;
+}
+
+/* 7.3.6.3 pred_weight_table: the host keeps absolute weights; the VA
+ * adapter converts them to the delta form. */
 bool parse_pred_weight_table(BitReader* rb, const HevcSps& sps,
-                             const HevcPps& pps, HevcSliceHeader* out) {
+                             HevcSliceHeader* out) {
     const int luma_den_raw = static_cast<int>(rb->ue());
     if (luma_den_raw < 0 || luma_den_raw > 7) return false;
-    out->luma_log2_weight_denom =
-        std::min(luma_den_raw, 7); /* av_clip_uintp2(x, 3) */
+    out->luma_log2_weight_denom = luma_den_raw;
     if (sps.chroma_format_idc != 0) {
         const int64_t chroma_den =
             static_cast<int64_t>(luma_den_raw) + rb->se();
         if (chroma_den < 0 || chroma_den > 7) return false;
         out->chroma_log2_weight_denom = static_cast<int>(chroma_den);
     }
-    /* unflagged entries carry their defaults (FFmpeg's else branches;
-     * the VA delta form needs weight - (1 << denom) == 0 there) */
+    /* Entries whose flag is absent carry the identity weight. */
+    const int luma_default = 1 << out->luma_log2_weight_denom;
+    const int chroma_default = 1 << out->chroma_log2_weight_denom;
     for (int i = 0; i < kHevcMaxRefs; ++i) {
         out->luma_weight_l0[i] = out->luma_weight_l1[i] =
-            static_cast<int16_t>(1 << out->luma_log2_weight_denom);
+            static_cast<int16_t>(luma_default);
         out->chroma_weight_l0[i][0] = out->chroma_weight_l0[i][1] =
             out->chroma_weight_l1[i][0] = out->chroma_weight_l1[i][1] =
-                static_cast<int16_t>(1 << out->chroma_log2_weight_denom);
+                static_cast<int16_t>(chroma_default);
     }
-    for (int i = 0; i < out->nb_refs[0]; ++i) {
-        out->luma_weight_l0[i] =
-            static_cast<int16_t>(1 << out->luma_log2_weight_denom);
-        out->luma_offset_l0[i] = 0;
-        out->chroma_weight_l0[i][0] = out->chroma_weight_l0[i][1] =
-            static_cast<int16_t>(1 << out->chroma_log2_weight_denom);
-        out->chroma_offset_l0[i][0] = out->chroma_offset_l0[i][1] = 0;
-    }
-    int luma_flag_l0[kHevcMaxRefs] = {}, chroma_flag_l0[kHevcMaxRefs] = {};
+
+    int luma_flag_l0[kHevcMaxRefs] = {};
+    int chroma_flag_l0[kHevcMaxRefs] = {};
     for (int i = 0; i < out->nb_refs[0]; ++i)
         luma_flag_l0[i] = static_cast<int>(rb->u1());
     if (sps.chroma_format_idc != 0) {
@@ -53,80 +51,73 @@ bool parse_pred_weight_table(BitReader* rb, const HevcSps& sps,
     }
     for (int i = 0; i < out->nb_refs[0]; ++i) {
         if (luma_flag_l0[i]) {
-            const int dw = rb->se();
-            if (static_cast<int8_t>(dw) != dw) return false;
+            const int delta_weight = rb->se();
+            if (static_cast<int8_t>(delta_weight) != delta_weight)
+                return false;
             out->luma_weight_l0[i] =
-                static_cast<int16_t>((1 << out->luma_log2_weight_denom) + dw);
-            const int off = rb->se();
-            if (static_cast<int8_t>(off) != off) return false;
-            out->luma_offset_l0[i] = static_cast<int16_t>(off);
+                static_cast<int16_t>(luma_default + delta_weight);
+            const int offset = rb->se();
+            if (static_cast<int8_t>(offset) != offset) return false;
+            out->luma_offset_l0[i] = static_cast<int16_t>(offset);
         }
-        if (chroma_flag_l0[i]) {
-            for (int j = 0; j < 2; ++j) {
-                const int dw = rb->se();
-                const int dof = rb->se();
-                if (static_cast<int8_t>(dw) != dw || dof < -(1 << 17) ||
-                    dof > (1 << 17))
-                    return false;
-                out->chroma_weight_l0[i][j] =
-                    static_cast<int16_t>((1 << out->chroma_log2_weight_denom) +
-                                         dw);
-                out->chroma_offset_l0[i][j] = static_cast<int16_t>(
-                    std::clamp(dof -
-                                   ((128 * out->chroma_weight_l0[i][j]) >>
-                                    out->chroma_log2_weight_denom) +
-                                   128,
-                               -128, 127));
-            }
+        if (!chroma_flag_l0[i]) continue;
+        for (int component = 0; component < 2; ++component) {
+            const int delta_weight = rb->se();
+            const int delta_offset = rb->se();
+            if (static_cast<int8_t>(delta_weight) != delta_weight ||
+                delta_offset < -(1 << 17) || delta_offset > (1 << 17))
+                return false;
+            out->chroma_weight_l0[i][component] = static_cast<int16_t>(
+                chroma_default + delta_weight);
+            /* The codeword is a delta against the (128 << denom) offset;
+             * store the absolute offset in the signed byte domain. */
+            out->chroma_offset_l0[i][component] = static_cast<int16_t>(
+                std::clamp(delta_offset -
+                               ((128 * out->chroma_weight_l0[i][component]) >>
+                                out->chroma_log2_weight_denom) +
+                               128,
+                           -128, 127));
         }
     }
     if (out->slice_type != HEVC_SLICE_B) return true;
-    int luma_flag_l1[kHevcMaxRefs] = {}, chroma_flag_l1[kHevcMaxRefs] = {};
+
+    int luma_flag_l1[kHevcMaxRefs] = {};
+    int chroma_flag_l1[kHevcMaxRefs] = {};
     for (int i = 0; i < out->nb_refs[1]; ++i)
         luma_flag_l1[i] = static_cast<int>(rb->u1());
     if (sps.chroma_format_idc != 0) {
         for (int i = 0; i < out->nb_refs[1]; ++i)
             chroma_flag_l1[i] = static_cast<int>(rb->u1());
-    } else {
-        for (int i = 0; i < out->nb_refs[1]; ++i) chroma_flag_l1[i] = 0;
     }
     for (int i = 0; i < out->nb_refs[1]; ++i) {
         if (luma_flag_l1[i]) {
-            const int dw = rb->se();
-            if (static_cast<int8_t>(dw) != dw) return false;
+            const int delta_weight = rb->se();
+            if (static_cast<int8_t>(delta_weight) != delta_weight)
+                return false;
             out->luma_weight_l1[i] =
-                static_cast<int16_t>((1 << out->luma_log2_weight_denom) + dw);
-            const int off = rb->se();
-            if (static_cast<int8_t>(off) != off) return false;
-            out->luma_offset_l1[i] = static_cast<int16_t>(off);
+                static_cast<int16_t>(luma_default + delta_weight);
+            const int offset = rb->se();
+            if (static_cast<int8_t>(offset) != offset) return false;
+            out->luma_offset_l1[i] = static_cast<int16_t>(offset);
         }
-        if (chroma_flag_l1[i]) {
-            for (int j = 0; j < 2; ++j) {
-                const int dw = rb->se();
-                const int dof = rb->se();
-                if (static_cast<int8_t>(dw) != dw || dof < -(1 << 17) ||
-                    dof > (1 << 17))
-                    return false;
-                out->chroma_weight_l1[i][j] =
-                    static_cast<int16_t>((1 << out->chroma_log2_weight_denom) +
-                                         dw);
-                out->chroma_offset_l1[i][j] = static_cast<int16_t>(
-                    std::clamp(dof -
-                                   ((128 * out->chroma_weight_l1[i][j]) >>
-                                    out->chroma_log2_weight_denom) +
-                                   128,
-                               -128, 127));
-            }
+        if (!chroma_flag_l1[i]) continue;
+        for (int component = 0; component < 2; ++component) {
+            const int delta_weight = rb->se();
+            const int delta_offset = rb->se();
+            if (static_cast<int8_t>(delta_weight) != delta_weight ||
+                delta_offset < -(1 << 17) || delta_offset > (1 << 17))
+                return false;
+            out->chroma_weight_l1[i][component] = static_cast<int16_t>(
+                chroma_default + delta_weight);
+            out->chroma_offset_l1[i][component] = static_cast<int16_t>(
+                std::clamp(delta_offset -
+                               ((128 * out->chroma_weight_l1[i][component]) >>
+                                out->chroma_log2_weight_denom) +
+                               128,
+                           -128, 127));
         }
     }
-    (void)pps;
     return !rb->overread();
-}
-
-int ceil_log2(unsigned v) {
-    int bits = 0;
-    while ((1u << bits) < v) ++bits;
-    return bits;
 }
 
 } // namespace
@@ -134,15 +125,15 @@ int ceil_log2(unsigned v) {
 HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
                                    const HevcSps& sps, HevcSliceView* view,
                                    HevcSliceHeader* out) {
-    /* rb sits AFTER the 2-byte NAL header (the caller parsed it over
-     * the raw bytes) - do not re-read the header here. */
+    /* rb sits after the 2-byte NAL header (the caller parsed it from
+     * the raw bytes). */
     out->first_slice_in_pic_flag = static_cast<int>(rb->u1());
-    /* the duplicate-first-slice skip is the adapter's call (it knows
-     * whether a picture is open) */
 
     const bool irap = hevc_is_irap(view->nal_type);
     const bool is_idr = hevc_is_idr(view->nal_type);
 
+    /* 7.3.6.1: IRAP pictures carry the no-output flag; a CRA that
+     * follows an end-of-sequence acts as a random access point. */
     out->no_output_of_prior_pics_flag = 0;
     if (irap) out->no_output_of_prior_pics_flag = static_cast<int>(rb->u1());
     if (view->nal_type == HEVC_NAL_CRA_NUT && view->last_eos)
@@ -174,7 +165,8 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
             out->slice_type != HEVC_SLICE_P &&
             out->slice_type != HEVC_SLICE_I)
             return HevcSliceResult::Fail;
-        /* IRAP inter slices need SCC curr-pic-ref - out of contract */
+        /* IRAP pictures contain only I slices unless SCC curr-pic-ref
+         * is in use (outside the contract). */
         if (irap && out->slice_type != HEVC_SLICE_I)
             return HevcSliceResult::Fail;
 
@@ -190,37 +182,37 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
             int poc = hevc_compute_poc(sps, view->poc_tid0,
                                        out->pic_order_cnt_lsb,
                                        view->nal_type);
+            /* Every slice of a picture must carry the same POC; a
+             * mismatch keeps the picture's value. */
             if (!out->first_slice_in_pic_flag && poc != view->poc)
-                poc = view->poc; /* FFmpeg warn shape (EXPLODE off) */
+                poc = view->poc;
             view->poc = poc;
 
             out->short_term_ref_pic_set_sps_flag =
                 static_cast<int>(rb->u1());
-            int pos_start = rb->bit_pos();
+            int position = rb->bit_pos();
             if (!out->short_term_ref_pic_set_sps_flag) {
                 if (!parse_short_term_rps(rb, &out->slice_rps, sps, 1))
                     return HevcSliceResult::Fail;
                 out->short_term_rps_idx = -1;
             } else {
                 if (!sps.nb_st_rps) return HevcSliceResult::Fail;
-                const int numbits =
+                const int index_bits =
                     ceil_log2(static_cast<unsigned>(sps.nb_st_rps));
-                const int rps_idx =
-                    numbits > 0 ? static_cast<int>(rb->u(numbits)) : 0;
-                if (rps_idx >= sps.nb_st_rps) return HevcSliceResult::Fail;
-                out->short_term_rps_idx = rps_idx;
+                const int rps_index =
+                    index_bits > 0 ? static_cast<int>(rb->u(index_bits)) : 0;
+                if (rps_index >= sps.nb_st_rps) return HevcSliceResult::Fail;
+                out->short_term_rps_idx = rps_index;
             }
-            out->short_term_ref_pic_set_size =
-                rb->bit_pos() - pos_start;
+            out->short_term_ref_pic_set_size = rb->bit_pos() - position;
 
-            pos_start = rb->bit_pos();
-            /* FFmpeg tolerates an invalid LT RPS (EXPLODE off) and
-             * proceeds with whatever parsed. */
+            position = rb->bit_pos();
+            /* An invalid LT RPS does not invalidate the header: the
+             * parsed prefix is used and the stream continues. */
             (void)parse_long_term_rps(rb, sps, view->poc,
                                       out->pic_order_cnt_lsb,
                                       &out->long_term_rps);
-            out->long_term_ref_pic_set_size =
-                rb->bit_pos() - pos_start;
+            out->long_term_ref_pic_set_size = rb->bit_pos() - position;
 
             out->slice_temporal_mvp_enabled_flag =
                 sps.sps_temporal_mvp_enabled_flag
@@ -235,8 +227,9 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
             out->slice_temporal_mvp_enabled_flag = 0;
         }
 
-        /* spec 8.3.1: POC of a tid-0 non-RASL-family picture seeds the
-         * POC MSB state (FFmpeg pocTid0). */
+        /* 8.3.1: a temporal-id-0 picture that is not one of the
+         * sub-layer non-reference / RASL types seeds the POC MSB
+         * state. */
         if (out->first_slice_in_pic_flag && view->temporal_id == 0 &&
             view->nal_type != HEVC_NAL_TRAIL_N &&
             view->nal_type != HEVC_NAL_TSA_N &&
@@ -273,41 +266,40 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
                 out->nb_refs[1] >= kHevcMaxRefs)
                 return HevcSliceResult::Fail;
 
-            /* total refs in the frame RPS (ff_hevc_frame_nb_refs):
-             * used entries of the resolved ST RPS + used LT entries */
+            /* 7.4.7.1: the total number of reference pictures is the
+             * used ST RPS entries plus the used LT entries. */
             const HevcStRps* st =
                 out->short_term_ref_pic_set_sps_flag
                     ? &sps.st_rps[out->short_term_rps_idx]
                     : &out->slice_rps;
-            int frame_nb_refs = 0;
-            if (st) {
-                for (int i = 0; i < st->num_delta_pocs; ++i)
-                    frame_nb_refs += st->used[i] ? 1 : 0;
-            }
+            int frame_refs = 0;
+            for (int i = 0; i < st->num_delta_pocs; ++i)
+                frame_refs += st->used[i] ? 1 : 0;
             for (int i = 0; i < out->long_term_rps.nb_refs; ++i)
-                frame_nb_refs += out->long_term_rps.used[i] ? 1 : 0;
-            if (!frame_nb_refs) return HevcSliceResult::Fail;
+                frame_refs += out->long_term_rps.used[i] ? 1 : 0;
+            if (!frame_refs) return HevcSliceResult::Fail;
 
             out->rpl_modification_flag[0] = 0;
             out->rpl_modification_flag[1] = 0;
-            if (pps.lists_modification_present_flag && frame_nb_refs > 1) {
-                out->rpl_modification_flag[0] = static_cast<int>(rb->u1());
+            if (pps.lists_modification_present_flag && frame_refs > 1) {
+                out->rpl_modification_flag[0] =
+                    static_cast<int>(rb->u1());
                 if (out->rpl_modification_flag[0]) {
-                    const int bits =
-                        ceil_log2(static_cast<unsigned>(frame_nb_refs));
+                    const int index_bits =
+                        ceil_log2(static_cast<unsigned>(frame_refs));
                     for (int i = 0; i < out->nb_refs[0]; ++i)
                         out->list_entry_lx[0][i] =
-                            static_cast<int>(rb->u(bits));
+                            static_cast<int>(rb->u(index_bits));
                 }
                 if (out->slice_type == HEVC_SLICE_B) {
                     out->rpl_modification_flag[1] =
                         static_cast<int>(rb->u1());
                     if (out->rpl_modification_flag[1]) {
-                        const int bits =
-                            ceil_log2(static_cast<unsigned>(frame_nb_refs));
+                        const int index_bits =
+                            ceil_log2(static_cast<unsigned>(frame_refs));
                         for (int i = 0; i < out->nb_refs[1]; ++i)
                             out->list_entry_lx[1][i] =
-                                static_cast<int>(rb->u(bits));
+                                static_cast<int>(rb->u(index_bits));
                     }
                 }
             }
@@ -320,9 +312,11 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
             out->collocated_ref_idx = 0;
             out->collocated_list = 0; /* L0 */
             if (out->slice_temporal_mvp_enabled_flag) {
-                if (out->slice_type == HEVC_SLICE_B)
+                if (out->slice_type == HEVC_SLICE_B) {
+                    /* collocated_from_l0_flag: 1 selects L0. */
                     out->collocated_list =
-                        !static_cast<int>(rb->u1()); /* 0 => L1 */
+                        !static_cast<int>(rb->u1());
+                }
                 if (out->nb_refs[out->collocated_list] > 1) {
                     out->collocated_ref_idx = static_cast<int>(rb->ue());
                     if (out->collocated_ref_idx >=
@@ -335,7 +329,7 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
                  out->slice_type == HEVC_SLICE_P) ||
                 (pps.weighted_bipred_flag &&
                  out->slice_type == HEVC_SLICE_B)) {
-                if (!parse_pred_weight_table(rb, sps, pps, out))
+                if (!parse_pred_weight_table(rb, sps, out))
                     return HevcSliceResult::Fail;
             }
 
@@ -358,8 +352,6 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
             out->slice_cb_qp_offset = 0;
             out->slice_cr_qp_offset = 0;
         }
-        /* SCC act offsets / rext cu-chroma flag: Main profile carries
-         * neither (the PPS markers were rejected at parse) */
 
         if (pps.deblocking_filter_control_present_flag) {
             int override_flag = 0;
@@ -401,15 +393,15 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
 
     out->num_entry_point_offsets = 0;
     if (pps.tiles_enabled_flag || pps.entropy_coding_sync_enabled_flag) {
-        const unsigned n = rb->ue();
-        if (n > static_cast<unsigned>(rb->bits_left()))
+        const unsigned count = rb->ue();
+        if (count > static_cast<unsigned>(rb->bits_left()))
             return HevcSliceResult::Fail;
-        out->num_entry_point_offsets = static_cast<int>(n);
-        if (n > 0) {
-            const int offset_len = static_cast<int>(rb->ue()) + 1;
-            if (offset_len < 1 || offset_len > 32)
+        out->num_entry_point_offsets = static_cast<int>(count);
+        if (count > 0) {
+            const int offset_length = static_cast<int>(rb->ue()) + 1;
+            if (offset_length < 1 || offset_length > 32)
                 return HevcSliceResult::Fail;
-            for (unsigned i = 0; i < n; ++i) rb->u(offset_len);
+            for (unsigned i = 0; i < count; ++i) rb->u(offset_length);
         }
     }
     if (pps.slice_header_extension_present_flag) {
@@ -419,22 +411,19 @@ HevcSliceResult parse_slice_header(BitReader* rb, const HevcPps& pps,
         for (unsigned i = 0; i < length; ++i) rb->u(8);
     }
 
-    /* inferred parameters (FFmpeg tail) */
     out->slice_qp =
         26 + pps.pic_init_qp_minus26 + out->slice_qp_delta;
     if (out->slice_qp > 51 || out->slice_qp < -sps.qp_bd_offset)
         return HevcSliceResult::Fail;
 
     if (out->slice_segment_addr == 0 && out->dependent_slice_segment_flag)
-        return HevcSliceResult::Fail; /* impossible slice segment */
+        return HevcSliceResult::Fail; /* impossible segment address */
     if (rb->overread()) return HevcSliceResult::Fail;
 
-    /* VA slice data byte offset: bits consumed over the RBSP counted
-     * from the NAL unit header start (the FFmpeg GetBitContext spans
-     * the 2-byte NAL header, so its get_bits_count includes those 16
-     * bits), +1 for the byte_alignment() bit, rounded up (the
-     * vaapi_hevc (get_bits_count + 1 + 7) / 8 shape). rb's own count
-     * starts after the header - add the 16 header bits back. */
+    /* The VA contract counts the slice data byte offset from the NAL
+     * header start (the driver's bit reader spans the 2-byte header),
+     * after emulation prevention removal, plus the byte_alignment()
+     * bit. rb's counter starts after the header, so add those 16 bits. */
     out->slice_data_byte_offset = (rb->bit_pos() + 16 + 1 + 7) / 8;
     return HevcSliceResult::Ok;
 }

@@ -8,7 +8,7 @@
  * stay driver-owned: VADecPictureParameterBufferVP9 conveys only the
  * sizes, and the whole frame rides one slice data buffer.
  *
- * ABI per the recorded evidence (FFmpeg n6.1 vaapi_vp9.c + the iHD
+ * ABI per the recorded evidence (libva va.h + the iHD
  * media_ddi_decode_vp9.cpp): the slice data buffer carries the WHOLE
  * frame from its first byte (uncompressed header included -
  * BSBytesInBuffer = slice_data_size, and the hardware BSD object
@@ -22,8 +22,8 @@
  * session honestly with UNSUPPORTED, like the h264/hevc shapes).
  * Visible frames deliver immediately in decode order; show_frame=0
  * frames hold in their refresh slots and surface only through a
- * later show_existing_frame (the wrapper's observable shape - FFmpeg
- * never outputs invisible frames). Frame geometry changes rebuild the
+ * later show_existing_frame (the wrapper's observable shape: invisible
+ * frames are never output). Frame geometry changes rebuild the
  * session; references lost with the pool surface as packet errors
  * (the fallback machine's usual diet).
  *
@@ -118,8 +118,8 @@ public:
             }
             hdr_ = st;
             /* per-segment qmul/lflvl from the parsed quantizer +
-             * loopfilter syntax (the VA seg_param rows; FFmpeg derives
-             * these right after the header parse) */
+             * loopfilter syntax (the VA seg_param rows, derived right after
+             * the header parse) */
             parse::derive_vp9_seg_params(&hdr_);
 
             const int64_t frame_pts = pts + display_ordinal;
@@ -152,8 +152,8 @@ public:
             }
 
             /* geometry or session shape change (inter frames may take
-             * a ref's size): rebuild, like the wrapper's hwaccel
-             * re-init. Depth/profile pick the VA config and surface
+             * a ref's size): rebuild (the session is re-initialized).
+             * Depth/profile pick the VA config and surface
              * format, so they ride the same check. */
             if (nsurfaces_ > 0 &&
                 (hdr_.width != geom_w_ || hdr_.height != geom_h_ ||
@@ -195,7 +195,7 @@ public:
 
     ucodec_status flush(const FrameCb& cb) override {
         /* VP9 output is decode-ordered and already delivered; flush
-         * just drops state (FFmpeg vp9_decode_flush shape). */
+         * just drops state. */
         (void)cb;
         return UCODEC_OK;
     }
@@ -383,8 +383,8 @@ private:
             return false;
         }
 
-        /* FFmpeg vaapi_vp9 start_frame + decode_slice + end_frame:
-         * one pic param, one slice param, one slice data (whole
+        /* One picture: one pic param, one slice param, one slice data
+         * (whole
          * frame, header byte included - the iHD DDI ignores extras). */
         if (vaBeginPicture(dpy_, context_, surfaces_[surface]) !=
                 VA_STATUS_SUCCESS ||
@@ -434,7 +434,7 @@ private:
         pp.pic_fields.bits.allow_high_precision_mv =
             hdr_.keyframe ? 0u : (hdr_.highprecisionmvs ? 1u : 0u);
         /* the wrapper's mapping: VA values are the libvpx INTERP_
-         * FILTER numbers, the header syntax the FFmpeg FilterMode */
+         * FILTER numbers, the header syntax the spec's FilterMode */
         pp.pic_fields.bits.mcomp_filter_type = static_cast<uint32_t>(
             hdr_.filtermode ^ (hdr_.filtermode <= 1 ? 1 : 0));
         pp.pic_fields.bits.frame_parallel_decoding_mode =
@@ -527,8 +527,8 @@ private:
     bool render_slice_data(const uint8_t* frame, int size) {
         VASliceParameterBufferVP9 sl{};
 
-        /* FFmpeg vaapi_vp9 decode_slice: size = the whole frame
-         * (starting at the uncompressed header), offset 0. */
+        /* Slice size = the whole frame (starting at the uncompressed
+         * header), offset 0. */
         sl.slice_data_size = static_cast<uint32_t>(size);
         sl.slice_data_offset = 0;
         sl.slice_data_flag = VA_SLICE_DATA_FLAG_ALL;
@@ -593,8 +593,7 @@ private:
                           int64_t frame_pts) {
         const parse::Vp9RefSlot& s = ring_.slot(slot_index);
         if (!s.valid || s.surface < 0) {
-            /* FFmpeg: "Requested reference %d not available" -> the
-             * packet errors (AVERROR_INVALIDDATA shape) */
+            /* An unavailable reference surface is a packet error. */
             err_ = "show_existing references an empty slot";
             ULOG_WARN("va-direct-dec: %s (%d)", err_.c_str(), slot_index);
             return false;

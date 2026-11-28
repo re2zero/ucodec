@@ -25,9 +25,10 @@
   `ucodec-26x` 用 `(= ${binary:Version})` 钉住核心，避免“旧头 + 新库”
   或“新插件 + 旧核心 ABI”的组合。版本号本身由用户拍板，打包改不自动
   bump。
-- **许可文件**：`debian/copyright` 按文件段落列出 LGPL/GPL 与 FFmpeg
-  派生文件的原始版权（见仓库根 `NOTICE`、`LICENSES/`）。debhelper 把
-  `copyright` 装进每个包（`/usr/share/doc/<pkg>/copyright`）。
+- **许可文件**：`debian/copyright` 按文件段落列出 LGPL/GPL；`src/parse/`
+  为规范重写，provenance 见 `docs/PROVENANCE.md`（另见仓库根 `NOTICE`、
+  `LICENSES/`）。debhelper 把 `copyright` 装进每个包
+  （`/usr/share/doc/<pkg>/copyright`）。
 - **EGL 辅助**：`libucodec-egl.so` 始终单独成 `.so` 并随 `libucodec0`
   发布；核心库不链 EGL/GLESv2（NVENC 构建启用 NVDEC dma-buf 导出时例外，
   由 CMake 选项决定）。

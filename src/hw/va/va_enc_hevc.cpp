@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct VAAPI HEVC encoder: vaCreateConfig/Context + self-generated
  * VPS/SPS/PPS (HEVC bit writer) + VAEnc*ParameterBuffer submission,
- * serving the "va" chain slot for hevc. Replaces the libavcodec
+ * serving the "va" chain slot for hevc. Replaces the generic
  * wrapper that used to back this slot.
  *
  * Session shape: Main profile, 8-bit 4:2:0, one slice per picture,
@@ -19,8 +19,8 @@
  * dmabuf input is DRM_FORMAT_P010. A driver without the Main 10 encode
  * entrypoint refuses at create with UCODEC_ERR_UNSUPPORTED.
  *
- * Flow per frame mirrors va_enc_h264.cpp (libavutil/vaapi_encode.c
- * shape): upload or import the input surface -> render misc/seq
+ * Flow per frame mirrors va_enc_h264.cpp: upload or import the input
+ * surface -> render misc/seq
  * params, picture params, packed headers (VPS/SPS/PPS at IDR) + slice
  * header + slice params -> vaEndPicture -> vaSyncBuffer(coded) ->
  * vaMapBuffer(coded) -> deliver segments.
@@ -174,7 +174,7 @@ std::vector<uint8_t> write_sps(int width, int height, int disp_w,
     w.ue(static_cast<uint32_t>(height));
     /* The coded surface is min-CB (16) aligned; the conformance window
      * crops back to the display size (4:2:0 -> chroma units, >>1). This
-     * is the FFmpeg VAAPI shape and what iHD wants for heights such as
+     * is the packed-VUI shape iHD wants for heights such as
      * 360 (the driver rejects unaligned surface heights). */
     if (width != disp_w || height != disp_h) {
         w.u1(1);       /* conformance_window_flag */
@@ -873,8 +873,7 @@ private:
             vseq.max_transform_hierarchy_depth_inter = 3;
             vseq.max_transform_hierarchy_depth_intra = 3;
             /* VUI lives in the packed SPS; the VA sequence buffer keeps
-             * it off (the FFmpeg VAAPI shape - iHD rejected the
-             * duplicated VUI). */
+             * it off (iHD rejected the duplicated VUI). */
             vseq.vui_parameters_present_flag = 0;
             VABufferID seq_buf = VA_INVALID_ID;
             vaCreateBuffer(dpy_, context_, VAEncSequenceParameterBufferType,
@@ -955,8 +954,7 @@ private:
         };
         if (idr) {
             /* VAEncPackedHeaderSequence carries the complete parameter
-             * set: VPS + SPS + PPS concatenated (the FFmpeg VAAPI shape,
-             * and what iHD expects). */
+             * set: VPS + SPS + PPS concatenated (what iHD expects). */
             std::vector<uint8_t> seq =
                 with_sc(write_vps(level_, profile_idc));
             const std::vector<uint8_t> sps =

@@ -76,9 +76,9 @@ public:
     }
     int bit_pos() const { return pos_; }
     bool overread() const { return overread_; }
-    /* Bits remaining (FFmpeg get_bits_left). */
+    /* Bits remaining in the buffer. */
     int bits_left() const { return size_ * 8 - pos_; }
-    /* Read the next `bits` bits WITHOUT consuming (FFmpeg show_bits):
+    /* Read the next `bits` bits WITHOUT consuming:
      * zero-padded past the end, never sets overread. bits <= 25. */
     uint32_t peek(int bits) const {
         uint32_t v = 0;

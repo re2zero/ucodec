@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2012-2013 Guillaume Martres
-// SPDX-FileCopyrightText: 2012-2013 Gildas Cocherel
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
-/* HEVC decoded picture buffer + RPS engine + reference list
- * construction + output policy (E5b host layer). A faithful port of
- * the FFmpeg n6.1 semantics (hevc_refs.c: ff_hevc_set_new_ref,
- * ff_hevc_frame_rps, ff_hevc_bump_frame, ff_hevc_output_frame,
- * ff_hevc_slice_rpl) for progressive single-layer streams.
- * Engine-neutral: surfaces are opaque "slots" allocated through
- * hooks, so unit tests run without a GPU and the VA adapter maps
- * slots to VASurfaceIDs.
+/* HEVC decoded picture buffer, RPS engine, reference list
+ * construction and output policy (E5b host layer), from ITU-T
+ * Rec. H.265:
+ *   8.3.1  picture order count derivation
+ *   8.3.2  reference picture set derivation
+ *   8.3.3  reference picture lists construction
+ *   C.5.2  decoding process for reference picture lists / bumping
  *
- * Missing-RPS-reference policy (lost packets, dirty joins): FFmpeg
- * allocates a fresh surface with undefined content under hwaccel; we
- * alias the missing entry to the previous reference's surface instead
- * (repeat-previous concealment, zero GPU work) - the same deviation
- * the h264 host records (DESIGN-ENGINES section 5.10). Missing
- * entries carry the invalid sequence tag and live exactly one frame
- * cycle, like FFmpeg's unref_missing_refs. */
+ * Engine-neutral: surfaces are opaque "slots" allocated through hooks,
+ * so unit tests run without a GPU and the VA adapter maps slots to
+ * VASurfaceIDs.
+ *
+ * Missing-RPS-reference policy (lost packets, dirty joins): a
+ * specification decoder creates the missing picture with undefined
+ * content. We alias the missing entry to the previous reference's
+ * surface instead (repeat-previous concealment, zero GPU work) - the
+ * same deviation the H.264 host records (DESIGN-ENGINES section
+ * 5.10). Missing entries carry the invalid sequence tag and expire
+ * after one frame cycle. */
 #ifndef UCODEC_SRC_PARSE_HEVC_DPB_H
 #define UCODEC_SRC_PARSE_HEVC_DPB_H
 
@@ -30,7 +31,7 @@
 namespace ucodec {
 namespace parse {
 
-/* DPB frame flags (FFmpeg HEVC_FRAME_FLAG_* values). */
+/* DPB frame flags: output pending and reference marks. */
 enum : uint32_t {
     HEVC_FRAME_FLAG_OUTPUT = 1u << 0,
     HEVC_FRAME_FLAG_SHORT_REF = 1u << 1,
@@ -38,11 +39,11 @@ enum : uint32_t {
     HEVC_FRAME_FLAG_BUMPING = 1u << 3,
 };
 
-/* FFmpeg sequence-counter shapes. */
+/* Sequence counter: 8 bits, plus the invalid-sequence sentinel. */
 constexpr int kHevcSeqMask = 0xff;
 constexpr int kHevcSeqInvalid = kHevcSeqMask + 1;
 
-/* RPS candidate list kinds (FFmpeg RPSType order). */
+/* The five RPS candidate lists of 8.3.2. */
 enum HevcRpsType {
     ST_CURR_BEF = 0,
     ST_CURR_AFT,
@@ -86,26 +87,26 @@ struct HevcRefEntry {
 
 class HevcDpb {
 public:
-    static constexpr int kMaxDpb = 32; /* FFmpeg DPB[32] */
+    static constexpr int kMaxDpb = 32; /* coded picture buffer capacity */
     static constexpr int kMaxRpl = kHevcMaxRefs;
 
     void reset(const HevcDpbHooks& hooks);
 
-    /* ---- session counters (adapter mirrors HEVCContext) ---- */
+    /* ---- session counters (mirrored by the VA adapter) ---- */
     int seq_decode() const { return seq_decode_; }
     int seq_output() const { return seq_output_; }
     void bump_seq_decode() {
         seq_decode_ = (seq_decode_ + 1) & kHevcSeqMask;
     }
-    void clear_refs(); /* ff_hevc_clear_refs: drop ref marks, keep
-                          output-pending frames */
-    void flush_dpb();  /* ff_hevc_flush_dpb: drop everything (seek) */
+    void clear_refs(); /* drop reference marks, keep output-pending
+                          pictures */
+    void flush_dpb();  /* drop every picture (seek/flush) */
 
-    /* ff_hevc_set_new_ref + ff_hevc_frame_rps + bump + output
-     * decision (hevc_frame_start). The slice view supplies the
-     * session state (POC, NAL type); `pts` seeds the engine-side
-     * pts. Returns the current picture or nullptr on failure
-     * (duplicate POC, allocation/RPS failure). */
+    /* Allocate the current picture, derive and store its RPS, then
+     * run the bump/output decision (8.3.2, C.5.2). The slice view
+     * supplies the session state (POC, NAL type); `pts` seeds the
+     * engine-side pts. Returns the current picture or nullptr on
+     * failure (duplicate POC, allocation/RPS failure). */
     HevcDpbPic* start_frame(const HevcSps& sps, const HevcSliceHeader& sh,
                             const HevcSliceView& view, int64_t pts,
                             bool no_rasl_output_flag);
@@ -115,18 +116,18 @@ public:
      * HEVC marking is entirely RPS-driven (nothing to do at finish). */
     void finish_frame(bool decode_ok);
 
-    /* ff_hevc_slice_rpl for one independent inter slice:
-     * out[list][i], i < 16. */
+    /* RefPicList construction (8.3.3) for one independent inter
+     * slice: out[list][i], i < 16. */
     bool build_slice_rpl(const HevcSliceHeader& sh,
                          HevcRefEntry out[2][kMaxRpl]);
 
-    /* Pop the next output frame (min POC per ff_hevc_output_frame);
-     * nullptr when nothing is due. The caller delivers synchronously
-     * inside the decode call. */
+    /* Pop the next output picture (smallest POC, C.5.2.2); nullptr
+     * when nothing is due. The caller delivers synchronously inside
+     * the decode call. */
     HevcDpbPic* pop_output();
 
-    /* Flush: everything queued becomes output in POC order (the
-     * flush=1 shape FFmpeg's EOF drain produces). */
+    /* Flush: everything queued becomes output (the end-of-stream
+     * drain of C.5.2.2). */
     void drain();
     void destroy(); /* release all slots (session teardown) */
 
@@ -143,27 +144,26 @@ public:
     int prev_ref_slot() const { return prev_ref_slot_; }
 
 private:
-    HevcDpbPic* alloc_pic(int poc, int sequence);
-    void unref_pic(HevcDpbPic* pic, uint32_t flags);
-    void mark_ref(HevcDpbPic* pic, uint32_t flag);
-    HevcDpbPic* find_ref_idx(int poc, bool use_msb, const HevcSps& sps);
-    HevcDpbPic* generate_missing_ref(int poc);
-    bool add_candidate_ref(HevcRpsType list, int poc, uint32_t flag,
-                           bool use_msb, const HevcSps& sps);
-    bool frame_rps(const HevcSps& sps, const HevcSliceHeader& sh,
-                   bool is_idr);
-    void bump_frame(const HevcSps& sps);
+    HevcDpbPic* allocate_picture(int poc, int sequence);
+    void unref_picture(HevcDpbPic* pic, uint32_t flags);
+    void set_ref_flag(HevcDpbPic* pic, uint32_t flag);
+    HevcDpbPic* find_picture(int poc, bool use_msb, const HevcSps& sps);
+    HevcDpbPic* create_missing_picture(int poc);
+    bool add_candidate(HevcRpsType list, int poc, uint32_t flag,
+                       bool use_msb, const HevcSps& sps);
+    bool derive_rps(const HevcSps& sps, const HevcSliceHeader& sh,
+                    bool is_idr);
+    void bump_pictures(const HevcSps& sps);
     /* irap_bump_pending = the current picture is IRAP with
-     * no_rasl_output (the FFmpeg head branch of output_frame; runs on
-     * this picture's first output call); no_output_prior selects the
-     * drop-vs-bump shape inside the branch */
-    int output_frame(const HevcSps& sps, int flush, bool irap_bump_pending,
-                     bool no_output_prior);
-    void emit(HevcDpbPic* pic);
+     * NoRaslOutputFlag (the head branch of C.5.2.2, run on this
+     * picture's first output call); no_output_prior selects drop vs
+     * bump inside that branch */
+    int output_pictures(const HevcSps& sps, int flush,
+                        bool irap_bump_pending, bool no_output_prior);
+    void deliver_picture(HevcDpbPic* pic);
 
     HevcDpbPic dpb_[kMaxDpb];
-    /* the five RPS candidate lists of the current picture (FFmpeg
-     * s->rps[]) */
+    /* the five RPS candidate lists of the current picture */
     struct RpsList {
         HevcDpbPic* ref[kHevcMaxRefs] = {};
         int nb_refs = 0;

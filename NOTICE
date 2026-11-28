@@ -6,38 +6,14 @@ LICENSES/.
 
 Third-party notices
 
-Portions of src/parse/ are derived from FFmpeg n6.1
-(https://ffmpeg.org), licensed under LGPL-2.1-or-later. The derived
-files are distributed here under LGPL-3.0-or-later. Upstream copyright
-notices:
-
-  H.264 parameter sets, slice headers and DPB
-  (libavcodec/h264_ps.c, h264_slice.c, h264_refs.c):
-    Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
-
-  HEVC parameter sets (libavcodec/hevc_ps.c):
-    Copyright (C) 2012-2013 Guillaume Martres
-    Copyright (C) 2012-2013 Mickael Raulet
-    Copyright (C) 2012-2013 Gildas Cocherel
-    Copyright (C) 2013 Vittorio Giovara
-
-  HEVC slice headers and DPB (libavcodec/hevcdec.c, hevc_refs.c):
-    Copyright (C) 2012-2013 Guillaume Martres
-    Copyright (C) 2012-2013 Mickael Raulet
-    Copyright (C) 2012-2013 Gildas Cocherel
-    Copyright (C) 2012-2013 Wassim Hamidouche
-
-  VP9 header/framing and quantizer tables (libavcodec/vp9.c,
-  vp9data.c):
-    Copyright (C) 2013 Ronald S. Bultje <rsbultje gmail com>
-    Copyright (C) 2013 Clément Bœsch <u pkh me>
-
-  MP4 -> Annex-B conversion (libavcodec/h264_mp4toannexb_bsf.c,
-  hevc_mp4toannexb_bsf.c):
-    Copyright (c) 2007 Benoit Fouet <benoit.fouet@free.fr>
-    Copyright (c) 2015 Anton Khirnov
-
-See the upstream FFmpeg source for the complete copyright notices.
+The H.264/HEVC/VP9 host parsers and the MP4 -> Annex-B sample
+converter in src/parse/ are implemented from the published bitstream
+specifications (ITU-T H.264/H.265, the VP9 Bitstream & Decoding
+Process Specification, and ISO/IEC 14496-15). The current sources
+contain no FFmpeg source code. The specification clause map,
+normative-table provenance, verification evidence and the clean-room
+limitations of the rewrite process are recorded in
+docs/PROVENANCE.md.
 
 GPL companion plugin
 

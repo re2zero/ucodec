@@ -40,8 +40,8 @@ public:
         put(1);
         align_zero();
     }
-    /* FFmpeg-style byte count including the trailing bits written so
-     * far (the caller appends the emulation-prevention copy). */
+    /* Byte count including the trailing bits written so far (the caller
+     * appends the emulation-prevention copy). */
     size_t bit_count() const { return bit_count_; }
     const std::vector<uint8_t>& bits() const { return bits_; }
 

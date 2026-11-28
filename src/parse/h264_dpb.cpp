@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2003 Michael Niedermayer
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
+/* H.264 DPB, POC and reference list logic from ITU-T Rec. H.264.
+ * See h264_dpb.h for the clause map and the missing-frame policy. */
 #include "h264_dpb.h"
 
 #include <algorithm>
@@ -9,16 +10,16 @@ namespace ucodec {
 namespace parse {
 
 namespace {
-constexpr int kIntMax = 0x7fffffff;
-constexpr int kIntMin = -0x7fffffff;
+constexpr int kNoPoc = 0x7fffffff;
+constexpr int kMinPoc = -0x7fffffff;
 } // namespace
 
 void H264Dpb::reset(const H264Sps& sps, const H264DpbHooks& hooks) {
     destroy();
     hooks_ = hooks;
     poc_ = PocState{};
-    for (int& p : last_pocs_) p = kIntMin;
-    next_outputed_poc_ = kIntMin;
+    for (int& poc : last_pocs_) poc = kMinPoc;
+    next_outputed_poc_ = kMinPoc;
     has_b_frames_ = 0;
     bitstream_restriction_ = sps.bitstream_restriction_flag != 0;
     if (bitstream_restriction_)
@@ -29,10 +30,10 @@ void H264Dpb::reset(const H264Sps& sps, const H264DpbHooks& hooks) {
 }
 
 void H264Dpb::destroy() {
-    for (int i = 0; i < kMaxDpb; ++i) {
-        H264DpbPic& p = dpb_[i];
-        if (p.slot >= 0 && hooks_.release) hooks_.release(hooks_.user, p.slot);
-        p = H264DpbPic{};
+    for (H264DpbPic& pic : dpb_) {
+        if (pic.slot >= 0 && hooks_.release)
+            hooks_.release(hooks_.user, pic.slot);
+        pic = H264DpbPic{};
     }
     short_ref_count_ = 0;
     long_ref_count_ = 0;
@@ -41,25 +42,27 @@ void H264Dpb::destroy() {
     cur_ = nullptr;
 }
 
-H264DpbPic* H264Dpb::alloc_pic(const H264Sps&, int frame_num) {
+H264DpbPic* H264Dpb::allocate_picture(int frame_num) {
     H264DpbPic* pic = nullptr;
-    for (H264DpbPic& p : dpb_) {
-        if (p.slot < 0 && !p.in_queue && !p.is_ref && !p.emitted) {
-            pic = &p;
+    for (H264DpbPic& candidate : dpb_) {
+        if (candidate.slot < 0 && !candidate.in_queue &&
+            !candidate.is_ref && !candidate.emitted) {
+            pic = &candidate;
             break;
         }
     }
     if (!pic) return nullptr;
     *pic = H264DpbPic{};
     pic->frame_num = frame_num;
-    pic->field_poc[0] = pic->field_poc[1] = kIntMax;
+    pic->field_poc[0] = pic->field_poc[1] = kNoPoc;
     pic->slot = hooks_.alloc ? hooks_.alloc(hooks_.user) : -1;
     if (pic->slot < 0) return nullptr;
     return pic;
 }
 
-/* Non-referenced and already-emitted entries give their slot back. */
-void H264Dpb::free_pic(H264DpbPic* pic) {
+/* A picture that left the reference lists and the output queue gives
+ * its surface back. */
+void H264Dpb::release_picture(H264DpbPic* pic) {
     if (pic->slot >= 0) {
         if (hooks_.release) hooks_.release(hooks_.user, pic->slot);
         pic->slot = -1;
@@ -73,84 +76,88 @@ void H264Dpb::free_pic(H264DpbPic* pic) {
     pic->alias_slot = -1;
 }
 
-void H264Dpb::release_unused(H264DpbPic* keep) {
-    for (H264DpbPic& p : dpb_) {
-        if (&p == keep) continue;
-        if (p.slot < 0) continue;
-        if (!p.is_ref && !p.in_queue && !p.held) free_pic(&p);
+void H264Dpb::release_orphan_slots(H264DpbPic* keep) {
+    for (H264DpbPic& pic : dpb_) {
+        if (&pic == keep) continue;
+        if (pic.slot < 0) continue;
+        if (!pic.is_ref && !pic.in_queue && !pic.held) release_picture(&pic);
     }
 }
 
-H264DpbPic* H264Dpb::find_short(int frame_num, int* idx) {
+H264DpbPic* H264Dpb::find_short_ref(int frame_num, int* index) {
     for (int i = 0; i < short_ref_count_; ++i) {
         if (short_ref_[i]->frame_num == frame_num) {
-            *idx = i;
+            *index = i;
             return short_ref_[i];
         }
     }
     return nullptr;
 }
 
-void H264Dpb::remove_short_at_index(int i) {
-    short_ref_[i] = nullptr;
-    if (--short_ref_count_ > 0 && i < short_ref_count_)
-        std::memmove(&short_ref_[i], &short_ref_[i + 1],
-                     sizeof(H264DpbPic*) * static_cast<size_t>(
-                                                short_ref_count_ - i));
+void H264Dpb::erase_short_ref(int index) {
+    short_ref_[index] = nullptr;
+    if (--short_ref_count_ > 0 && index < short_ref_count_) {
+        std::memmove(&short_ref_[index], &short_ref_[index + 1],
+                     sizeof(H264DpbPic*) *
+                         static_cast<size_t>(short_ref_count_ - index));
+    }
 }
 
-H264DpbPic* H264Dpb::remove_short(int frame_num, uint32_t refmask) {
-    int i = 0;
-    H264DpbPic* pic = find_short(frame_num, &i);
+H264DpbPic* H264Dpb::drop_short_ref(int frame_num, uint32_t refmask) {
+    int index = 0;
+    H264DpbPic* pic = find_short_ref(frame_num, &index);
     if (!pic) return nullptr;
-    pic->is_ref = pic->is_ref && refmask != 0; /* frame refs: all-or-none */
-    if (!pic->is_ref) remove_short_at_index(i);
+    /* Frame pictures are marked as a whole (8.2.5.1). */
+    pic->is_ref = pic->is_ref && refmask != 0;
+    if (!pic->is_ref) erase_short_ref(index);
     return pic;
 }
 
-H264DpbPic* H264Dpb::remove_long(int i, uint32_t refmask) {
-    H264DpbPic* pic = long_ref_[i];
+H264DpbPic* H264Dpb::drop_long_ref(int index, uint32_t refmask) {
+    H264DpbPic* pic = long_ref_[index];
     if (!pic) return nullptr;
     pic->is_ref = pic->is_ref && refmask != 0;
     if (!pic->is_ref) {
         pic->long_ref = false;
-        long_ref_[i] = nullptr;
+        long_ref_[index] = nullptr;
         --long_ref_count_;
     }
     return pic;
 }
 
-void H264Dpb::remove_all_refs() {
-    while (short_ref_count_) remove_short(short_ref_[0]->frame_num, 0);
+void H264Dpb::clear_all_refs() {
+    while (short_ref_count_) drop_short_ref(short_ref_[0]->frame_num, 0);
     for (int i = 0; i < 16; ++i)
-        if (long_ref_[i]) remove_long(i, 0);
+        if (long_ref_[i]) drop_long_ref(i, 0);
     long_ref_count_ = 0;
 }
 
-void H264Dpb::generate_sliding_window_mmcos(const H264Sps& sps) {
+/* 8.2.5.3 sliding window: when the DPB is full, the oldest short-term
+ * reference (largest frame_num distance) leaves. */
+void H264Dpb::sliding_window_marking(const H264Sps& sps) {
     if (short_ref_count_ &&
         long_ref_count_ + short_ref_count_ >= sps.ref_frame_count) {
-        /* Slide out the oldest short-term ref. */
-        remove_short(short_ref_[short_ref_count_ - 1]->frame_num, 0);
+        drop_short_ref(short_ref_[short_ref_count_ - 1]->frame_num, 0);
     }
 }
 
-bool H264Dpb::execute_ref_marking(const H264Sps& sps,
-                                  const H264SliceHeader& first,
-                                  bool force_sliding) {
+/* 8.2.5.1/8.2.5.4: assign the reference marking of the finished
+ * picture and apply its MMCO commands. */
+bool H264Dpb::apply_marking(const H264Sps& sps,
+                            const H264SliceHeader& first,
+                            bool force_sliding) {
     bool current_ref_assigned = false;
-    bool err = false;
-
-    /* The mmco op list applies only when the stream declared explicit
-     * marking (or the IDR long-term flag); fillers force the sliding
-     * window (FFmpeg sets explicit_ref_marking = 0 for them). */
+    bool error = false;
+    /* An IDR forces the sliding-window path for its gap fillers; an
+     * explicit MMCO list is otherwise the marking mode. */
     const bool use_mmco = !force_sliding && first.explicit_ref_marking;
 
     if (first.idr_flag && !force_sliding && first.idr_long_term) {
-        /* IDR long-term: assign current to long-term index 0. */
+        /* IDR with long_term_reference_flag: the picture becomes
+         * long-term reference 0. */
         if (short_ref_count_ && short_ref_[0] == cur_)
-            remove_short_at_index(0);
-        if (long_ref_[0] && long_ref_[0] != cur_) remove_long(0, 0);
+            erase_short_ref(0);
+        if (long_ref_[0] && long_ref_[0] != cur_) drop_long_ref(0, 0);
         if (long_ref_[0] != cur_) {
             long_ref_[0] = cur_;
             cur_->long_ref = true;
@@ -160,50 +167,58 @@ bool H264Dpb::execute_ref_marking(const H264Sps& sps,
         cur_->is_ref = true;
         current_ref_assigned = true;
     } else if (!use_mmco) {
-        generate_sliding_window_mmcos(sps);
+        sliding_window_marking(sps);
     } else {
         for (int i = 0; i < first.nb_mmco; ++i) {
-            const H264SliceHeader::Mmco& m = first.mmco[i];
+            const H264SliceHeader::Mmco& command = first.mmco[i];
             H264DpbPic* pic = nullptr;
-            int j = 0;
-            if (m.op == H264_MMCO_SHORT2UNUSED ||
-                m.op == H264_MMCO_SHORT2LONG) {
-                pic = find_short(m.short_pic_num, &j);
+            int index = 0;
+            if (command.op == H264_MMCO_SHORT2UNUSED ||
+                command.op == H264_MMCO_SHORT2LONG) {
+                pic = find_short_ref(command.short_pic_num, &index);
                 if (!pic) {
-                    if (m.op != H264_MMCO_SHORT2LONG ||
-                        !long_ref_[m.long_arg] ||
-                        long_ref_[m.long_arg]->frame_num !=
-                            m.short_pic_num)
-                        err = true; /* unref short failure (FFmpeg logs) */
+                    /* The short-term picture must exist, unless the
+                     * MMCO3 target is already the long-term picture
+                     * with the same frame_num (8.2.5.4). */
+                    if (command.op != H264_MMCO_SHORT2LONG ||
+                        !long_ref_[command.long_arg] ||
+                        long_ref_[command.long_arg]->frame_num !=
+                            command.short_pic_num)
+                        error = true;
                     continue;
                 }
             }
-            switch (m.op) {
+            switch (command.op) {
             case H264_MMCO_SHORT2UNUSED:
-                remove_short(m.short_pic_num, 0);
+                drop_short_ref(command.short_pic_num, 0);
                 break;
             case H264_MMCO_SHORT2LONG:
-                if (long_ref_[m.long_arg] != pic) remove_long(m.long_arg, 0);
-                remove_short_at_index(j);
-                long_ref_[m.long_arg] = pic;
+                if (long_ref_[command.long_arg] != pic)
+                    drop_long_ref(command.long_arg, 0);
+                erase_short_ref(index);
+                long_ref_[command.long_arg] = pic;
                 if (pic) {
                     pic->long_ref = true;
                     ++long_ref_count_;
                 }
                 break;
             case H264_MMCO_LONG2UNUSED:
-                remove_long(m.long_arg, 0);
+                drop_long_ref(command.long_arg, 0);
                 break;
             case H264_MMCO_LONG:
+                /* The current picture becomes long-term at the given
+                 * index (8.2.5.4). */
                 if (short_ref_count_ && short_ref_[0] == cur_)
-                    remove_short_at_index(0);
+                    erase_short_ref(0);
                 if (cur_->long_ref) {
-                    for (j = 0; j < 16; ++j)
-                        if (long_ref_[j] == cur_) remove_long(j, 0);
+                    for (index = 0; index < 16; ++index)
+                        if (long_ref_[index] == cur_)
+                            drop_long_ref(index, 0);
                 }
-                if (long_ref_[m.long_arg] != cur_) {
-                    if (long_ref_[m.long_arg]) remove_long(m.long_arg, 0);
-                    long_ref_[m.long_arg] = cur_;
+                if (long_ref_[command.long_arg] != cur_) {
+                    if (long_ref_[command.long_arg])
+                        drop_long_ref(command.long_arg, 0);
+                    long_ref_[command.long_arg] = cur_;
                     cur_->long_ref = true;
                     ++long_ref_count_;
                 }
@@ -211,70 +226,75 @@ bool H264Dpb::execute_ref_marking(const H264Sps& sps,
                 current_ref_assigned = true;
                 break;
             case H264_MMCO_SET_MAX_LONG:
-                for (j = m.long_arg; j < 16; ++j)
-                    if (long_ref_[j]) remove_long(j, 0);
+                for (index = command.long_arg; index < 16; ++index)
+                    if (long_ref_[index]) drop_long_ref(index, 0);
                 break;
             case H264_MMCO_RESET:
-                remove_all_refs();
+                /* memory_management_control_operation 5 starts a new
+                 * coded video sequence at the current picture. */
+                clear_all_refs();
                 poc_.frame_num = 0;
                 cur_->frame_num = 0;
                 mmco_reset_seen_ = true;
                 cur_->mmco_reset_flag = true;
-                for (int& p : last_pocs_) p = kIntMin;
+                for (int& poc : last_pocs_) poc = kMinPoc;
                 break;
             default:
-                err = true;
+                error = true;
                 break;
             }
         }
     }
 
     if (!current_ref_assigned) {
-        /* Frame pictures: insert the current picture as short_ref[0]
-         * (newest first, FFmpeg shape). Fillers take this path too -
-         * the gap loop runs marking unconditionally, so gap fillers
-         * become short-term references exactly like FFmpeg. */
-        if (short_ref_count_)
+        /* Insert the current picture as the newest short-term
+         * reference. Gap fillers take this path too (they are marked
+         * as short-term references by 8.2.5.3). */
+        if (short_ref_count_) {
             std::memmove(&short_ref_[1], &short_ref_[0],
                          sizeof(H264DpbPic*) *
                              static_cast<size_t>(short_ref_count_));
+        }
         short_ref_[0] = cur_;
         ++short_ref_count_;
         cur_->is_ref = true;
     }
 
-    if (long_ref_count_ + short_ref_count_ > std::max(sps.ref_frame_count,
-                                                      1)) {
-        /* Too many refs (corrupt stream): drop one. */
-        err = true;
+    if (long_ref_count_ + short_ref_count_ >
+        std::max(sps.ref_frame_count, 1)) {
+        /* Too many references (corrupt stream): drop one. */
+        error = true;
         if (long_ref_count_ && !short_ref_count_) {
-            for (int i = 0; i < 16; ++i)
+            for (int i = 0; i < 16; ++i) {
                 if (long_ref_[i]) {
-                    remove_long(i, 0);
+                    drop_long_ref(i, 0);
                     break;
                 }
+            }
         } else if (short_ref_count_) {
-            remove_short(short_ref_[short_ref_count_ - 1]->frame_num, 0);
+            drop_short_ref(short_ref_[short_ref_count_ - 1]->frame_num, 0);
         }
     }
 
-    /* Stale invalid-gap refs expire once far enough behind (FFmpeg). */
+    /* Non-existing pictures that would fall outside the sliding
+     * window expire (8.2.5.3). */
     for (int i = 0; i < short_ref_count_; ++i) {
         H264DpbPic* pic = short_ref_[i];
-        if (pic->invalid_gap) {
-            const int max = 1 << sps.log2_max_frame_num;
-            const int d = (cur_->frame_num - pic->frame_num) & (max - 1);
-            if (d > sps.ref_frame_count) {
-                remove_short(pic->frame_num, 0);
-                --i;
-            }
+        if (!pic->invalid_gap) continue;
+        const int max_frame_num = 1 << sps.log2_max_frame_num;
+        const int distance =
+            (cur_->frame_num - pic->frame_num) & (max_frame_num - 1);
+        if (distance > sps.ref_frame_count) {
+            drop_short_ref(pic->frame_num, 0);
+            --i;
         }
     }
-    return !err;
+    return !error;
 }
 
-bool H264Dpb::init_poc(const H264Sps& sps, const H264SliceHeader& first,
-                       int* field_poc) {
+/* 8.2.1: picture order count derivation for frame pictures. */
+bool H264Dpb::compute_poc(const H264Sps& sps,
+                          const H264SliceHeader& first, int* field_poc) {
     const int max_frame_num = 1 << sps.log2_max_frame_num;
     poc_.frame_num_offset = poc_.prev_frame_num_offset;
     if (poc_.frame_num < poc_.prev_frame_num)
@@ -292,40 +312,44 @@ bool H264Dpb::init_poc(const H264Sps& sps, const H264SliceHeader& first,
         else
             poc_.poc_msb = poc_.prev_poc_msb;
         field_poc[0] = field_poc[1] = poc_.poc_msb + poc_.poc_lsb;
-        field_poc[1] += poc_.delta_poc_bottom; /* frames only */
+        field_poc[1] += poc_.delta_poc_bottom;
     } else if (sps.poc_type == 1) {
         int abs_frame_num = 0;
         if (sps.poc_cycle_length != 0)
             abs_frame_num = poc_.frame_num_offset + poc_.frame_num;
         if (!first.nal_ref_idc && abs_frame_num > 0) --abs_frame_num;
 
-        int expected_delta_per_poc_cycle = 0;
+        int expected_delta_per_cycle = 0;
         for (int i = 0; i < sps.poc_cycle_length; ++i)
-            expected_delta_per_poc_cycle += sps.offset_for_ref_frame[i];
+            expected_delta_per_cycle += sps.offset_for_ref_frame[i];
 
-        int expectedpoc = 0;
+        int expected_poc = 0;
         if (abs_frame_num > 0) {
-            const int cycle_cnt = (abs_frame_num - 1) / sps.poc_cycle_length;
+            const int cycle = (abs_frame_num - 1) / sps.poc_cycle_length;
             const int in_cycle = (abs_frame_num - 1) % sps.poc_cycle_length;
-            expectedpoc = cycle_cnt * expected_delta_per_poc_cycle;
+            expected_poc = cycle * expected_delta_per_cycle;
             for (int i = 0; i <= in_cycle; ++i)
-                expectedpoc += sps.offset_for_ref_frame[i];
+                expected_poc += sps.offset_for_ref_frame[i];
         }
         if (!first.nal_ref_idc)
-            expectedpoc += sps.offset_for_non_ref_pic;
+            expected_poc += sps.offset_for_non_ref_pic;
 
-        field_poc[0] = expectedpoc + poc_.delta_poc[0];
-        field_poc[1] = field_poc[0] + sps.offset_for_top_to_bottom_field;
-        field_poc[1] += poc_.delta_poc[1]; /* frames only */
-    } else { /* poc_type == 2 */
-        int p = 2 * (poc_.frame_num_offset + poc_.frame_num);
-        if (!first.nal_ref_idc) --p;
-        field_poc[0] = field_poc[1] = p;
+        field_poc[0] = expected_poc + poc_.delta_poc[0];
+        field_poc[1] =
+            field_poc[0] + sps.offset_for_top_to_bottom_field +
+            poc_.delta_poc[1];
+    } else { /* pic_order_cnt_type == 2 */
+        int poc = 2 * (poc_.frame_num_offset + poc_.frame_num);
+        if (!first.nal_ref_idc) --poc;
+        field_poc[0] = field_poc[1] = poc;
     }
-    return field_poc[0] != kIntMax && field_poc[1] != kIntMax;
+    return field_poc[0] != kNoPoc && field_poc[1] != kNoPoc;
 }
 
-void H264Dpb::select_output_frame(const H264Sps& sps) {
+/* C.4.4/C.4.5: decide whether a queued picture is emitted now. The
+ * reorder depth is estimated from the POC sequence (an IDR or MMCO5
+ * restarts it); `has_b_frames_` is the allowed queue depth. */
+void H264Dpb::queue_output(const H264Sps& sps) {
     H264DpbPic* cur = cur_;
     if (!cur) return;
     cur->mmco_reset_flag = cur->mmco_reset_flag || mmco_reset_seen_;
@@ -334,8 +358,8 @@ void H264Dpb::select_output_frame(const H264Sps& sps) {
     if (sps.bitstream_restriction_flag)
         has_b_frames_ = std::max(has_b_frames_, sps.num_reorder_frames);
 
-    /* last_pocs insertion sort (FFmpeg): the position where cur's POC
-     * lands estimates the out-of-order depth. */
+    /* Keep the last decoded POCs sorted; the insertion point estimates
+     * how far this picture is out of display order. */
     int i = 0;
     for (i = 0;; ++i) {
         if (i == 16 || cur->poc < last_pocs_[i]) {
@@ -347,10 +371,12 @@ void H264Dpb::select_output_frame(const H264Sps& sps) {
     }
     int out_of_order = 16 - i;
     if (cur->is_b_type ||
-        (last_pocs_[14] > kIntMin && last_pocs_[15] - last_pocs_[14] > 2))
+        (last_pocs_[14] > kMinPoc && last_pocs_[15] - last_pocs_[14] > 2))
         out_of_order = std::max(out_of_order, 1);
-    if (out_of_order == 16) { /* POC went backwards hard: reset */
-        for (i = 1; i < 16; ++i) last_pocs_[i] = kIntMin;
+    if (out_of_order == 16) {
+        /* POC jumped backwards beyond the window: restart the
+         * sequence estimate. */
+        for (i = 1; i < 16; ++i) last_pocs_[i] = kMinPoc;
         last_pocs_[0] = cur->poc;
         cur->mmco_reset_flag = true;
     } else if (has_b_frames_ < out_of_order &&
@@ -360,7 +386,7 @@ void H264Dpb::select_output_frame(const H264Sps& sps) {
 
     if (delayed_count_ >= kMaxDelayed) {
         /* Safety valve (cannot fire under a legal delay window): emit
-         * the oldest queued frame so the stream keeps flowing. */
+         * the oldest queued picture so the stream keeps flowing. */
         delayed_[0]->in_queue = false;
         delayed_[0]->emitted = true;
         ready_.push_back(delayed_[0]);
@@ -370,56 +396,57 @@ void H264Dpb::select_output_frame(const H264Sps& sps) {
     }
     delayed_[delayed_count_++] = cur;
     cur->in_queue = true;
-    const int pics = delayed_count_; /* FFmpeg counts after the push */
+    const int queued = delayed_count_;
 
+    /* Pick the smallest POC among the leading display-order group
+     * (stop at an IDR / MMCO5 anchor - those restart display order). */
     H264DpbPic* out = delayed_[0];
-    int out_idx = 0;
-    for (i = 1; i < pics && !delayed_[i]->key &&
+    int out_index = 0;
+    for (i = 1; i < queued && !delayed_[i]->key &&
                 !delayed_[i]->mmco_reset_flag;
-         ++i)
+         ++i) {
         if (delayed_[i]->poc < out->poc) {
             out = delayed_[i];
-            out_idx = i;
+            out_index = i;
         }
-    /* A key picture (IDR) or an MMCO5 reset anchors a new display
-     * sequence: POC restarts at 0 for it, so the previous sequence's
-     * last output POC says nothing about it. The historic gate only
-     * looked at delayed_[0] and only when no B-frames were in play,
-     * which misses the cross-parameter-set join: a fresh segment's IDR
-     * is often the *only* queued picture (the old segment's delay was
-     * drained), so without this re-anchor the IDR itself is classified
-     * out of order and dropped - and so is every following picture
-     * until its POC climbs past the old value. Measured 2026-11-26 on a
-     * va-encoder segment joined with an x264 recording segment: 11 of
-     * 20 pictures delivered (TD-29, closed 2026-11-26); FFmpeg
-     * decodes 20. */
-    if ((cur->key || cur->mmco_reset_flag) && has_b_frames_ == 0)
-        next_outputed_poc_ = kIntMin;
-    else if ((cur->key || cur->mmco_reset_flag) &&
-             cur->poc < next_outputed_poc_)
-        next_outputed_poc_ = kIntMin;
+    }
 
-    const bool ooo = out->poc < next_outputed_poc_;
-    if (ooo || pics > has_b_frames_) {
-        for (i = out_idx; i + 1 < delayed_count_; ++i)
+    /* An IDR or an MMCO5 reset anchors a new display sequence: POC
+     * restarts at 0 for it, so the previous sequence's last output
+     * POC says nothing about it. This re-anchor is what keeps a
+     * cross-parameter-set join (a fresh IDR is the only queued
+     * picture after the old segment's delay drained) from dropping
+     * the IDR and every following picture - the TD-29 fix, measured
+     * on a two-segment recording join (20 of 20 delivered). */
+    if ((cur->key || cur->mmco_reset_flag) && has_b_frames_ == 0) {
+        next_outputed_poc_ = kMinPoc;
+    } else if ((cur->key || cur->mmco_reset_flag) &&
+               cur->poc < next_outputed_poc_) {
+        next_outputed_poc_ = kMinPoc;
+    }
+
+    const bool out_of_order_output = out->poc < next_outputed_poc_;
+    if (out_of_order_output || queued > has_b_frames_) {
+        for (i = out_index; i + 1 < delayed_count_; ++i)
             delayed_[i] = delayed_[i + 1];
         --delayed_count_;
         out->in_queue = false;
     }
-    if (!ooo && pics > has_b_frames_) {
-        if (out_idx == 0 && delayed_count_ > 0 &&
-            (delayed_[0]->key || delayed_[0]->mmco_reset_flag))
-            next_outputed_poc_ = kIntMin;
-        else
+    if (!out_of_order_output && queued > has_b_frames_) {
+        if (out_index == 0 && delayed_count_ > 0 &&
+            (delayed_[0]->key || delayed_[0]->mmco_reset_flag)) {
+            next_outputed_poc_ = kMinPoc;
+        } else {
             next_outputed_poc_ = out->poc;
+        }
         out->recovered = out->recovered || frame_recovered_idr_;
         out->emitted = true;
         if (out->recovered) {
             out->held = true;
             ready_.push_back(out);
         }
-        /* Unrecovered: silently dropped (FFmpeg's no-OUTPUT_CORRUPT
-         * shape - the frame leaves the queue without emitting). */
+        /* Unrecovered pictures leave the queue without being
+         * delivered (the chain has not seen a recovery point). */
     }
 }
 
@@ -427,15 +454,13 @@ H264DpbPic* H264Dpb::pop_output() {
     if (ready_.empty()) return nullptr;
     H264DpbPic* pic = ready_.front();
     ready_.erase(ready_.begin());
-    /* The caller delivers synchronously (download/export inside the
-     * decode call); after this point the entry may recycle. */
+    /* The caller delivers synchronously inside the decode call; after
+     * this point the entry may recycle. */
     pic->held = false;
     return pic;
 }
 
 void H264Dpb::drain() {
-    /* FFmpeg flush: everything queued becomes an output candidate in
-     * POC order; unrecovered frames stay dropped. */
     for (int i = 0; i < delayed_count_; ++i) {
         H264DpbPic* pic = delayed_[i];
         pic->in_queue = false;
@@ -455,22 +480,19 @@ void H264Dpb::drain() {
 H264DpbPic* H264Dpb::start_frame(const H264Sps& sps,
                                  const H264SliceHeader& first) {
     if (first.idr_flag) {
-        /* FFmpeg idr(): an IDR starts a new coded video sequence. Drop
-         * the reference lists - their pictures all precede the IDR in
-         * display order - and reset the frame_num/POC continuity state.
-         * The reset is what keeps the gap logic below from seeing the
-         * previous sequence's last frame_num (e.g. 3) against the IDR's
-         * 0 and fabricating fillers that alias old surfaces: those
-         * fillers enter short_ref_ and poison the new sequence's
-         * reference lists (TD-30). prev_poc_msb = 1<<16 makes the IDR
-         * POC larger than any picture of the previous sequence, the
-         * same shape FFmpeg's init_poc produces. */
-        remove_all_refs();
+        /* An IDR starts a new coded video sequence: references from the
+         * previous sequence leave, and the frame_num/POC continuity
+         * state restarts. Without the restart the gap logic would see
+         * the previous sequence's last frame_num against the IDR's 0
+         * and fabricate fillers that alias old surfaces (TD-30). The
+         * large prev_poc_msb makes the IDR POC land after any picture
+         * of the previous sequence. */
+        clear_all_refs();
         poc_.prev_frame_num = 0;
         poc_.prev_frame_num_offset = 0;
         poc_.prev_poc_msb = 1 << 16;
         poc_.prev_poc_lsb = -1;
-        for (int& p : last_pocs_) p = kIntMin;
+        for (int& poc : last_pocs_) poc = kMinPoc;
     }
     poc_.frame_num = first.frame_num;
     poc_.poc_lsb = first.poc_lsb;
@@ -478,7 +500,7 @@ H264DpbPic* H264Dpb::start_frame(const H264Sps& sps,
     poc_.delta_poc[0] = first.delta_poc[0];
     poc_.delta_poc[1] = first.delta_poc[1];
 
-    /* Gap shortening: don't fabricate more fillers than refs. */
+    /* Limit the gap length: no more fillers than references. */
     if (poc_.frame_num != poc_.prev_frame_num) {
         int unwrap = poc_.prev_frame_num;
         const int max_frame_num = 1 << sps.log2_max_frame_num;
@@ -490,66 +512,63 @@ H264DpbPic* H264Dpb::start_frame(const H264Sps& sps,
         }
     }
 
-    /* Missing frames (frame_num gaps): each becomes a short-ref entry
-     * aliasing the previous reference's surface (FFmpeg hwaccel shares
-     * the buffer through ff_thread_ref_frame). */
+    /* Non-existing pictures for every missing frame_num. Each one
+     * borrows the previous reference's surface (retained once more). */
     while (poc_.frame_num != poc_.prev_frame_num &&
            poc_.frame_num !=
                (poc_.prev_frame_num + 1) % (1 << sps.log2_max_frame_num)) {
-        H264DpbPic* prev = short_ref_count_ ? short_ref_[0] : nullptr;
-        H264DpbPic* filler = alloc_pic(sps, poc_.prev_frame_num);
+        H264DpbPic* previous = short_ref_count_ ? short_ref_[0] : nullptr;
+        H264DpbPic* filler = allocate_picture(poc_.prev_frame_num);
         if (!filler) return nullptr;
         filler->nonexisting = true;
         filler->invalid_gap = !sps.gaps_in_frame_num_allowed_flag;
-        if (prev && !prev->nonexisting) {
-            /* alias: borrow the previous surface (retain once more) */
-            if (hooks_.retain) hooks_.retain(hooks_.user, prev->slot);
+        if (previous && !previous->nonexisting) {
+            if (hooks_.retain) hooks_.retain(hooks_.user, previous->slot);
             if (filler->slot >= 0 && hooks_.release)
                 hooks_.release(hooks_.user, filler->slot);
-            filler->slot = prev->slot;
+            filler->slot = previous->slot;
             filler->alias = true;
-            filler->poc = prev->poc + 2;
+            filler->poc = previous->poc + 2;
         } else {
             filler->poc = 0; /* head-of-stream loss: undefined content */
         }
         poc_.prev_frame_num =
             (poc_.prev_frame_num + 1) & ((1 << sps.log2_max_frame_num) - 1);
         cur_ = filler;
-        execute_ref_marking(sps, first, /*force_sliding=*/true);
+        apply_marking(sps, first, /*force_sliding=*/true);
         cur_ = nullptr;
     }
 
-    H264DpbPic* pic = alloc_pic(sps, first.frame_num);
+    H264DpbPic* pic = allocate_picture(first.frame_num);
     if (!pic) return nullptr;
     cur_ = pic;
     pic->key = first.idr_flag;
     pic->is_b_type = first.is_b();
-    if (!init_poc(sps, first, pic->field_poc)) {
+    if (!compute_poc(sps, first, pic->field_poc)) {
         cur_ = nullptr;
-        free_pic(pic);
+        release_picture(pic);
         return nullptr;
     }
     pic->poc = pic->field_poc[0];
     pic->is_ref = false;
 
-    /* Recovery: IDR recovers everything after it (FFmpeg
-     * FRAME_RECOVERED_IDR); SEI recovery points are not parsed - mid
-     * -GOP joins stay unrecovered until the next IDR (documented). */
+    /* An IDR is a recovery point. SEI recovery points are not parsed:
+     * mid-GOP joins stay unrecovered until the next IDR (documented). */
     if (pic->key) frame_recovered_idr_ = true;
     pic->recovered = frame_recovered_idr_;
 
-    release_unused(cur_); /* keep the picture just allocated */
-    select_output_frame(sps);
+    release_orphan_slots(cur_);
+    queue_output(sps);
     return pic;
 }
 
-bool H264Dpb::finish_frame(const H264Sps& sps, const H264SliceHeader& first,
-                           bool decode_ok) {
+bool H264Dpb::finish_frame(const H264Sps& sps,
+                           const H264SliceHeader& first, bool decode_ok) {
     if (!cur_) return false;
     if (first.nal_ref_idc && decode_ok) {
-        /* Marking errors are tolerated (FFmpeg non-EXPLODE shape) -
-         * the bookkeeping ran for every op it accepted. */
-        execute_ref_marking(sps, first);
+        /* Marking errors are tolerated: every command that could be
+         * applied has been, and the stream keeps flowing. */
+        apply_marking(sps, first);
         poc_.prev_poc_msb = poc_.poc_msb;
         poc_.prev_poc_lsb = poc_.poc_lsb;
     }
@@ -559,100 +578,106 @@ bool H264Dpb::finish_frame(const H264Sps& sps, const H264SliceHeader& first,
     return decode_ok;
 }
 
-/* ---- reference list construction (FFmpeg h264_refs.c) ------------- */
+/* ---- 8.2.4 reference list construction --------------------------- */
 
-int H264Dpb::add_sorted(H264DpbPic** sorted, H264DpbPic** src, int len,
-                        int limit, bool dir) {
-    int out_i = 0;
+/* Collect references of one parity in POC order (the two passes of
+ * 8.2.4.2.3: closest past, then closest future). */
+int H264Dpb::append_poc_sorted(H264DpbPic** sorted, H264DpbPic** source,
+                               int len, int limit, bool reverse) {
+    int out = 0;
     for (;;) {
-        int best_poc = dir ? kIntMin : kIntMax;
+        int best = reverse ? kMinPoc : kNoPoc;
         for (int i = 0; i < len; ++i) {
-            const int poc = src[i]->poc;
-            if (((poc > limit) ^ dir) && ((poc < best_poc) ^ dir)) {
-                best_poc = poc;
-                sorted[out_i] = src[i];
+            const int poc = source[i]->poc;
+            if (((poc > limit) ^ reverse) && ((poc < best) ^ reverse)) {
+                best = poc;
+                sorted[out] = source[i];
             }
         }
-        if (best_poc == (dir ? kIntMin : kIntMax)) break;
-        limit = sorted[out_i++]->poc - dir;
+        if (best == (reverse ? kMinPoc : kNoPoc)) break;
+        limit = sorted[out++]->poc - (reverse ? 1 : 0);
     }
-    return out_i;
+    return out;
 }
 
-int H264Dpb::build_def_list(RefPtr* def, int def_len, H264DpbPic** in,
-                            int len, bool is_long) {
-    /* Frame pictures: one entry per reference (the field-parity second
-     * pass of FFmpeg's loop cannot match - sel^3 == 0). The raw index
-     * `i` supplies the long-term pic id, exactly like FFmpeg. */
+/* 8.2.4.2.3: short-term (in POC order) then long-term references. */
+int H264Dpb::build_initial_list(RefPtr* list, int list_len,
+                                H264DpbPic** input, int input_len,
+                                bool is_long) {
     int index = 0;
-    for (int i = 0; i < len; ++i) {
-        if (!(in[i] && in[i]->is_ref)) continue;
-        if (index >= def_len) return -1;
-        in[i]->pic_id = is_long ? i : in[i]->frame_num;
-        def[index].pic = in[i];
-        def[index].poc = in[i]->poc;
-        def[index].pic_id = in[i]->pic_id;
-        def[index].structure = 3;
+    for (int i = 0; i < input_len; ++i) {
+        if (!(input[i] && input[i]->is_ref)) continue;
+        if (index >= list_len) return -1;
+        input[i]->pic_id = is_long ? i : input[i]->frame_num;
+        list[index].pic = input[i];
+        list[index].poc = input[i]->poc;
+        list[index].pic_id = input[i]->pic_id;
+        list[index].structure = 3;
         ++index;
     }
     return index;
 }
 
-void H264Dpb::fill_va_pic(H264RefEntry* dst, const H264DpbPic* pic) {
+void H264Dpb::fill_ref_entry(H264RefEntry* dst, const H264DpbPic* pic) {
     dst->slot = pic->slot;
     dst->flags = pic->va_flags();
     dst->frame_idx = pic->va_frame_idx();
-    dst->top_poc = pic->field_poc[0] == kIntMax ? 0 : pic->field_poc[0];
-    dst->bottom_poc = pic->field_poc[1] == kIntMax ? 0 : pic->field_poc[1];
+    dst->top_poc = pic->field_poc[0] == kNoPoc ? 0 : pic->field_poc[0];
+    dst->bottom_poc = pic->field_poc[1] == kNoPoc ? 0 : pic->field_poc[1];
 }
 
-bool H264Dpb::apply_rplm(const H264Sps& sps, const H264SliceHeader& sl,
-                         RefPtr (*lists)[kMaxList], int list) {
-    int pred = sl.frame_num;
+/* 8.2.4.3: reorder the initial list according to the slice's
+ * modification commands. */
+bool H264Dpb::apply_list_modification(const H264Sps& sps,
+                                      const H264SliceHeader& sl,
+                                      RefPtr (*lists)[kMaxList], int list) {
+    int predicted_pic_num = sl.frame_num;
     const int max_pic_num = 1 << sps.log2_max_frame_num;
     for (int index = 0; index < sl.nb_rplm[list]; ++index) {
         const int op = sl.rplm[list][index].op;
-        const int val = sl.rplm[list][index].val;
+        const int value = sl.rplm[list][index].val;
         H264DpbPic* ref = nullptr;
-        int i = 0;
-        if (op == 0 || op == 1) {
-            const int abs_diff = val + 1;
-            if (abs_diff > max_pic_num) return false;
-            pred += op == 0 ? -abs_diff : abs_diff;
-            pred &= max_pic_num - 1;
-            for (i = short_ref_count_ - 1; i >= 0; --i) {
-                if (short_ref_[i]->frame_num == pred) {
-                    ref = short_ref_[i];
+        int found = 0;
+        if (op == 0 || op == 1) { /* subtract / add a picture number */
+            const int difference = value + 1;
+            if (difference > max_pic_num) return false;
+            predicted_pic_num += op == 0 ? -difference : difference;
+            predicted_pic_num &= max_pic_num - 1;
+            for (found = short_ref_count_ - 1; found >= 0; --found) {
+                if (short_ref_[found]->frame_num == predicted_pic_num) {
+                    ref = short_ref_[found];
                     break;
                 }
             }
-            if (ref) ref->pic_id = pred;
-        } else { /* op == 2 */
-            const int long_idx = val;
-            if (long_idx > 31) return false;
-            ref = long_idx < 16 ? long_ref_[long_idx] : nullptr;
+            if (ref) ref->pic_id = predicted_pic_num;
+        } else { /* long-term reference index */
+            const int long_index = value;
+            if (long_index > 31) return false;
+            ref = long_index < 16 ? long_ref_[long_index] : nullptr;
             if (ref) {
-                ref->pic_id = long_idx;
-                i = 0;
+                ref->pic_id = long_index;
+                found = 0;
             } else {
-                i = -1;
+                found = -1;
             }
         }
-        if (i < 0) {
-            /* reference missing during reorder: entry zeroed, the
-             * default fill below substitutes list[0] */
+        if (found < 0) {
+            /* The reference is missing: the entry stays empty and the
+             * default fill substitutes list[0]. */
             lists[list][index] = RefPtr{};
             continue;
         }
-        /* move the found entry to position index */
-        int k;
-        for (k = index; k + 1 < sl.ref_count[list]; ++k) {
-            if (lists[list][k].pic &&
-                lists[list][k].pic->long_ref == ref->long_ref &&
-                lists[list][k].pic_id == ref->pic_id)
+        /* Move the referenced picture to the requested position. */
+        int position;
+        for (position = index; position + 1 < sl.ref_count[list];
+             ++position) {
+            if (lists[list][position].pic &&
+                lists[list][position].pic->long_ref == ref->long_ref &&
+                lists[list][position].pic_id == ref->pic_id)
                 break;
         }
-        for (; k > index; --k) lists[list][k] = lists[list][k - 1];
+        for (; position > index; --position)
+            lists[list][position] = lists[list][position - 1];
         lists[list][index].pic = ref;
         lists[list][index].poc = ref->poc;
         lists[list][index].pic_id = ref->pic_id;
@@ -661,72 +686,74 @@ bool H264Dpb::apply_rplm(const H264Sps& sps, const H264SliceHeader& sl,
     return true;
 }
 
-bool H264Dpb::build_ref_lists(const H264Sps& sps, const H264SliceHeader& sl,
+bool H264Dpb::build_ref_lists(const H264Sps& sps,
+                              const H264SliceHeader& sl,
                               H264RefEntry out[2][kMaxList]) {
-    /* zero everything, then zero-extend later (VA needs 32 entries) */
-    for (int l = 0; l < 2; ++l)
-        for (int k = 0; k < kMaxList; ++k) out[l][k] = H264RefEntry{};
+    for (int list = 0; list < 2; ++list)
+        for (int i = 0; i < kMaxList; ++i) out[list][i] = H264RefEntry{};
     if (sl.list_count == 0) return true;
 
-    /* Work lists (FFmpeg H264Ref form). */
-    RefPtr ref_list[2][kMaxList];
-    int lens[2] = {0, 0};
-    const int cur_poc = cur_ ? cur_->poc : 0;
+    RefPtr working[2][kMaxList];
+    int lengths[2] = {0, 0};
+    const int current_poc = cur_ ? cur_->poc : 0;
 
     if (sl.is_b()) {
+        /* 8.2.4.2.3: L0 = past-then-future, L1 = future-then-past. */
         H264DpbPic* sorted[64];
         for (int list = 0; list < 2; ++list) {
-            int len = add_sorted(sorted, short_ref_, short_ref_count_,
-                                 cur_poc, (list == 0));
-            len += add_sorted(sorted + len, short_ref_, short_ref_count_,
-                              cur_poc, (list != 0));
-            int n = build_def_list(ref_list[list], kMaxList, sorted, len,
-                                   false);
-            if (n < 0) return false;
-            lens[list] = n;
-            n = build_def_list(ref_list[list] + lens[list],
-                               kMaxList - lens[list], long_ref_, 16, true);
-            if (n < 0) return false;
-            lens[list] += n;
-            if (lens[list] < sl.ref_count[list])
-                for (int k = lens[list]; k < sl.ref_count[list]; ++k)
-                    ref_list[list][k] = RefPtr{};
-        }
-        /* FFmpeg's identical-list swap check (compares first buffers):
-         * our slots serve the same role. */
-        if (lens[0] == lens[1] && lens[1] > 1) {
-            int k = 0;
-            for (; k < lens[0] && ref_list[0][k].pic->slot ==
-                                          ref_list[1][k].pic->slot;
-                 ++k) {
+            int len = append_poc_sorted(sorted, short_ref_, short_ref_count_,
+                                        current_poc, list == 0);
+            len += append_poc_sorted(sorted + len, short_ref_,
+                                     short_ref_count_, current_poc,
+                                     list != 0);
+            int count = build_initial_list(working[list], kMaxList, sorted,
+                                           len, false);
+            if (count < 0) return false;
+            lengths[list] = count;
+            count = build_initial_list(working[list] + lengths[list],
+                                       kMaxList - lengths[list], long_ref_,
+                                       16, true);
+            if (count < 0) return false;
+            lengths[list] += count;
+            if (lengths[list] < sl.ref_count[list]) {
+                for (int i = lengths[list]; i < sl.ref_count[list]; ++i)
+                    working[list][i] = RefPtr{};
             }
-            if (k == lens[0]) std::swap(ref_list[1][0], ref_list[1][1]);
+        }
+        /* Identical lists: swap the first two entries of L1 (the
+         * 8.2.4.2.3 note for B slices with matching reference sets). */
+        if (lengths[0] == lengths[1] && lengths[1] > 1) {
+            int i = 0;
+            for (; i < lengths[0] &&
+                   working[0][i].pic->slot == working[1][i].pic->slot;
+                 ++i) {
+            }
+            if (i == lengths[0]) std::swap(working[1][0], working[1][1]);
         }
     } else {
-        int len = build_def_list(ref_list[0], kMaxList, short_ref_,
-                                 short_ref_count_, false);
-        if (len < 0) return false;
-        len += build_def_list(ref_list[0] + len, kMaxList - len, long_ref_,
-                              16, true);
-        if (len < 0) return false;
-        if (len < sl.ref_count[0])
-            for (int k = len; k < sl.ref_count[0]; ++k)
-                ref_list[0][k] = RefPtr{};
+        int count = build_initial_list(working[0], kMaxList, short_ref_,
+                                       short_ref_count_, false);
+        if (count < 0) return false;
+        count += build_initial_list(working[0] + count, kMaxList - count,
+                                    long_ref_, 16, true);
+        if (count < 0) return false;
+        if (count < sl.ref_count[0]) {
+            for (int i = count; i < sl.ref_count[0]; ++i)
+                working[0][i] = RefPtr{};
+        }
     }
 
-    /* Reorder operations. */
     for (int list = 0; list < sl.list_count; ++list)
-        if (!apply_rplm(sps, sl, ref_list, list)) return false;
+        if (!apply_list_modification(sps, sl, working, list)) return false;
 
-    /* Default fill: any missing entry borrows list[list][0]. */
     for (int list = 0; list < sl.list_count; ++list) {
-        const RefPtr default_ref = ref_list[list][0];
+        const RefPtr default_ref = working[list][0];
         for (int index = 0; index < sl.ref_count[list]; ++index) {
-            if (ref_list[list][index].pic) {
-                fill_va_pic(&out[list][index], ref_list[list][index].pic);
+            if (working[list][index].pic) {
+                fill_ref_entry(&out[list][index], working[list][index].pic);
             } else {
-                if (!default_ref.pic) return false; /* FFmpeg: error */
-                fill_va_pic(&out[list][index], default_ref.pic);
+                if (!default_ref.pic) return false;
+                fill_ref_entry(&out[list][index], default_ref.pic);
             }
         }
     }

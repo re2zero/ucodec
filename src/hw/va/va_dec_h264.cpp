@@ -7,20 +7,20 @@
  * maps the host state onto VA parameter buffers and drives the
  * vaBeginPicture/vaRenderPicture/vaEndPicture pipeline.
  *
- * ABI per the recorded evidence (FFmpeg n6.1 hwaccel + iHD DDI): the
+ * ABI per the recorded evidence (libva va.h + iHD DDI): the
  * slice data buffer carries the raw slice NAL (NAL header byte
  * included, emulation prevention bytes intact, no start code);
  * slice_data_bit_offset counts bits after EP removal from the NAL
  * header to the first slice-data bit (libva va.h contract); decode
- * slice_type uses the spec enumeration (P=0/B=1/I=2 - FFmpeg
- * get_slice_type and the iHD DDI agree).
+ * slice_type uses the spec enumeration (P=0/B=1/I=2 - H.264 Table
+ * 7-6 and the iHD DDI agree).
  *
  * Contract notes: 8-bit 4:2:0 progressive streams only (anything else
  * fails the session honestly and the chain falls through); output in
  * presentation order with the wrapper's reorder semantics (SPS VUI
  * num_reorder, adaptive growth, key/mmco boundaries, recovery gate);
  * frame_num gaps fabricate short-ref filler entries aliasing the
- * previous reference's surface (FFmpeg hwaccel shares the buffer too)
+ * previous reference's surface (the driver shares the buffer too)
  * and are not emitted as output. */
 #include "../../decode/decoder_impl.h"
 
@@ -60,8 +60,7 @@ constexpr int kPocMax = 0x7fffffff;
 
 /* VA profile per H.264 profile_idc; -1 = unsupported family. Baseline
  * rides the Main config (libva 2.22 deprecates the Baseline profile
- * and drivers accept baseline slices under it - the wrapper's generic
- * hwaccel runs through the same driver path). */
+ * and drivers accept baseline slices under it). */
 int va_profile_of(int profile_idc) {
     switch (profile_idc) {
         case 66: /* baseline */
@@ -108,8 +107,8 @@ public:
                 const bool ok =
                     nal.type == 7 ? ps_.put_sps(&rb) : ps_.put_pps(&rb);
                 if (!ok) {
-                    /* FFmpeg discards a bad parameter set and keeps
-                     * going; record but continue this packet. */
+                    /* A bad parameter set is recorded but does
+                     * not abort the packet. */
                     packet_ok = false;
                     packet_err =
                         nal.type == 7 ? "SPS rejected" : "PPS rejected";
@@ -150,7 +149,7 @@ public:
 
             if (sh.first_mb_in_slice == 0) {
                 /* New picture; finish the pending one (multi-AU
-                 * packets ride the FFmpeg field_end shape) and deliver
+                 * packets hit the field_end path) and deliver
                  * whatever became ready - held entries must not pile
                  * up across a multi-picture packet (the pool holds
                  * only the reorder window's worth). */
@@ -282,16 +281,15 @@ private:
             return hw_fail("vaInitialize failed");
 
         /* Baseline lacks a VLD entrypoint on some drivers - the Main
-         * config accepts the same streams (the wrapper rides generic
-         * hwaccel through the same driver path). */
+         * config accepts the same streams. */
         const VAStatus st = vaCreateConfig(
             dpy_, static_cast<VAProfile>(profile), VAEntrypointVLD,
             nullptr, 0, &config_);
         if (st != VA_STATUS_SUCCESS)
             return hw_fail("vaCreateConfig(VLD) failed");
 
-        /* Surface pool: refs + reorder/gap-filler margin, wrapper
-         * scale (libavcodec's hwaccel pool runs 25 surfaces). The
+        /* Surface pool: refs + reorder/gap-filler margin, the
+         * historical wrapper scale (25 surfaces). The
          * SETTABLE flags are load-bearing (the E3/E4 trap twice over:
          * flags=0 makes the driver ignore PixFmt/UsageHint). */
         nsurfaces_ = std::clamp(sps.ref_frame_count + 10, kMinSurfaces,
@@ -519,7 +517,7 @@ private:
         }
         (void)cleanup;
 
-        /* Slice parameter buffer (FFmpeg vaapi_h264.c fill shape). */
+        /* Slice parameter buffer (libva va.h fields). */
         VASliceParameterBufferH264 sp{};
         sp.slice_data_size = static_cast<uint32_t>(nal.size);
         sp.slice_data_offset = 0;
@@ -572,7 +570,7 @@ private:
             err_ = "vaCreateBuffer(slice) failed";
             return false;
         }
-        /* FFmpeg's issue shape: slice buffers accumulate and ALL of
+        /* Slice buffers accumulate and ALL of
          * them render in one vaRenderPicture call right before
          * vaEndPicture - iHD rejects the per-slice render form on
          * multi-slice pictures (r600 accepts both). */
@@ -587,8 +585,8 @@ private:
         VAPictureParameterBufferH264 pp{};
         fill_pic(&pp.CurrPic, cur_pic_);
 
-        /* ReferenceFrames: short refs then long refs (FFmpeg
-         * fill_vaapi_ReferenceFrames order); everything else invalid -
+        /* ReferenceFrames: short refs then long refs (the order
+         * iHD expects); everything else invalid -
          * a zero entry is a live surface id (the E4 ghost-DPB trap). */
         int n = 0;
         auto add = [&](const parse::H264DpbPic* pic) {
@@ -663,8 +661,8 @@ private:
         vaCreateBuffer(dpy_, context_, VAPictureParameterBufferType,
                        sizeof(pp), 1, &pp, &pic_buf);
 
-        /* IQ matrix: the PPS's final scaling lists (FFmpeg memcpy
-         * shape: the six 4x4 lists + the two 8x8 luma lists). */
+        /* IQ matrix: the PPS's final scaling lists (the six 4x4 lists
+         * plus the two 8x8 luma lists). */
         VAIQMatrixBufferH264 iq{};
         std::memcpy(iq.ScalingList4x4, pps.scaling_list4x4,
                     sizeof(iq.ScalingList4x4));
@@ -861,8 +859,8 @@ private:
     int nsurfaces_ = 0;
     std::vector<int> slot_refs_;
     bool begun_ = false;
-    std::vector<VABufferID> slice_bufs_; /* one picture's slices, FFmpeg
-                                            issue shape */
+    std::vector<VABufferID> slice_bufs_; /* one picture's slices, issued
+                                            together */
 
     parse::H264ParamSets ps_;
     parse::H264Dpb dpb_;

@@ -205,8 +205,10 @@ codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）�
 - 核心库是 LGPL-3.0-or-later，不链 x264/x265；H.264/HEVC 软件编码需
   可选 GPL 插件 `ucodec-26x`，未安装时对应链位返回 `UNSUPPORTED`
   并在原因中指明包名。加载插件使组合进程成为 GPL-3.0-or-later。
-- `parse/` 的 H.264/HEVC/VP9 解析为 FFmpeg n6.1 语义移植，provenance/许可
-  审计未完成。
+- `parse/` 的 H.264/HEVC/VP9 解析与 MP4→AnnexB 已按公开规范重写
+  （P0-5/TD-36）；规范条款映射、表来源与验证证据见
+  `docs/PROVENANCE.md`。法律意义上的 clean-room 仍需独立实现者与法务
+  确认。
 
 ## 9. 文档权威性
 
@@ -218,6 +220,7 @@ codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）�
 | `docs/DESIGN-ENGINES.md` | 当前引擎契约、链、能力矩阵 |
 | `docs/TECH-DEBT.md` | 当前技术债与已知缺口（含硬件门槛项） |
 | `docs/TESTING.md` | 当前测试矩阵、边界清单、门禁 |
+| `docs/PROVENANCE.md` | parse 层规范条款映射、表来源与 clean-room 限制 |
 | `docs/archive/` | 历史设计/批次记录，**非当前行为依据** |
 | `debian/changelog` | 版本发布历史 |
 

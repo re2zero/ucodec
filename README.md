@@ -17,8 +17,10 @@ Licensed under the **GNU Lesser General Public License, version 3 or later**
 - [LICENSES/LGPL-3.0-or-later.txt](LICENSES/LGPL-3.0-or-later.txt)
 - [LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt) (incorporated by LGPL-3.0)
 
-Every source file carries an SPDX header. Portions of `src/parse/` are
-derived from FFmpeg n6.1 (LGPL-2.1-or-later); see [NOTICE](NOTICE).
+Every source file carries an SPDX header. `src/parse/` is implemented
+from the published bitstream specifications; the clause map and the
+clean-room limitations of the rewrite are in
+[docs/PROVENANCE.md](docs/PROVENANCE.md).
 
 **Binary licensing reality (not legal advice):** the core `libucodec`
 shared object is LGPL-3.0-or-later and has **no link-time dependency on
@@ -103,7 +105,7 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 | Dependency licenses | libva / libdrm: MIT. libvpx / dav1d / OpenH264 / SVT-AV1: BSD-style. libde265: LGPL-3+. **x264 / x265 are GPL-2+ and are only linked by the separate `ucodec-26x` plugin; the core `libucodec` has no link-time dependency on them.** |
 | LGPL build | **Available now.** The core builds and installs without x264/x265 (`-DUCODEC_BUILD_26X_PLUGIN=OFF`, tests off); `readelf -d libucodec.so` has no x264/x265 NEEDED entry. The GPL encoders are opt-in via the `ucodec-26x` package. |
 | Plugin ABI | `src/engine/plugin_api.h` (ABI v1, symbol `ucodec_plugin_entries_v1`). The loader scans `UCODEC_PLUGIN_PATH`, `$XDG_DATA_HOME/ucodec/plugins` (or `~/.local/share/ucodec/plugins`), `<libdir>/ucodec/plugins` and the build-tree `plugins/` directory; a missing or ABI-mismatched plugin is skipped, and the `x264`/`x265` rows refuse with `UNSUPPORTED` + a reason. `ucodec_plugin_query()` reports the package/module to download, `ucodec_plugin_rescan()` picks up a newly installed plugin, and `ucodec_plugin_set_missing_cb()` notifies the app. The library never performs network I/O. Loading a GPL plugin makes the combined process GPL-3.0-or-later. |
-| Provenance | `src/parse/` is confirmed by code comparison to be FFmpeg n6.1-derived (H.264/HEVC/VP9 parsing and MP4→AnnexB). Upstream notices are in `NOTICE`; the files are distributed under LGPL-3.0-or-later. A clean-room rewrite is tracked as P0-5. |
+| Provenance | `src/parse/` is a specification-based implementation (ITU-T H.264/H.265, the VP9 Bitstream & Decoding Process Specification, ISO/IEC 14496-15); the current sources contain no FFmpeg source. The per-file clause map, table provenance and verification evidence are in [docs/PROVENANCE.md](docs/PROVENANCE.md). Legal clean-room certification still requires an independent implementer and legal review. |
 | Patent pools | H.264: moderate (single pool, ~$0.20/unit with the first 100k units/year free, core patents expiring). HEVC: **high** (three stacked pools, no free-content exemption — do FTO before commercial shipping). AV1: royalty-free pool (AOMedia). MP4 container: low (MPEG-4 Systems patents largely expired — and the library ships no muxer at all). |
 | debs | every binary package ships `/usr/share/doc/<pkg>/copyright` |
 
@@ -223,8 +225,9 @@ boundary, dependency rules and the full gate.
   plugin; without it those chain rows answer `UNSUPPORTED` with a reason
   naming the package. Loading the plugin makes the combined process
   GPL-3.0-or-later.
-- `src/parse/` is derived from FFmpeg n6.1; the clean-room rewrite is
-  tracked as P0-5.
+- `src/parse/` is a specification-based reimplementation (P0-5/TD-36);
+  see [docs/PROVENANCE.md](docs/PROVENANCE.md) for the clause map and
+  the clean-room caveat.
 
 ## Documents
 
@@ -233,6 +236,8 @@ boundary, dependency rules and the full gate.
 - [TECH-DEBT](docs/TECH-DEBT.md) — hardware-gated capability debt
 - [API](docs/API.md) — public API semantics & known limitations
 - [TESTING](docs/TESTING.md) — current test matrix, boundary checklist, gates
+- [PROVENANCE](docs/PROVENANCE.md) — parse-layer spec clause map, table
+  provenance and clean-room caveat
 - [PACKAGING](docs/PACKAGING.md) — deb layout, licence/dependency boundary,
   package gate and autopkgtest smoke
 - [docs/archive/](docs/archive/) — historical design/batch records (**not

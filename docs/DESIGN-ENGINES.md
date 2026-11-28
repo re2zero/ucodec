@@ -7,6 +7,12 @@
 > 代码（`src/engine/`、`src/hw/`、`src/sw/`、`src/plugin/`、
 > `src/common/codec_table.cpp`）是最终权威；文档与实现冲突时以代码为准
 > 并修文档。
+>
+> **P0-5 provenance 注记（2026-11-28）：** `src/parse/` 的 H.264/HEVC/VP9
+> 解析与 MP4→AnnexB 已按公开规范重写；本文 §5 中出现的 FFmpeg 对照、
+> “形状/语义移植”等表述是当时 ABI/行为取证的历史记录，不再代表当前代码
+> 来源。当前规范条款映射与验证证据见
+> [PROVENANCE.md](PROVENANCE.md)。
 
 ## 1. 分层
 
