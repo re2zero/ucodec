@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+#
+# autopkgtest definitions (P2-4 / TD-24). Both tests are software-only
+# and need no GPU: capability bits are asserted as 0/1, never as 1.
+#
+# core-smoke deliberately depends on libucodec0 without ucodec-26x and
+# asserts that H.264/HEVC software encode stays UNSUPPORTED.
+# plugin-smoke installs ucodec-26x and asserts the installed-layout
+# discovery plus both GPL software encoders round-trip.
+#
+# stderr is allowed: the library logs at info level by default.
+#
+# Order matters: autopkgtest installs each test's Depends cumulatively and
+# runs the tests in this order, so core-smoke must stay first - it needs a
+# testbed where ucodec-26x is absent. It fails loudly (not silently skips)
+# if a plugin is nevertheless visible, so a reordered/contaminated testbed
+# is a red gate rather than a false pass.
+
+Tests: core-smoke
+Depends: libucodec0, libucodec-dev, build-essential, pkg-config
+Restrictions: allow-stderr
+
+Tests: plugin-smoke
+Depends: libucodec0, ucodec-26x, libucodec-dev, build-essential, pkg-config
+Restrictions: allow-stderr

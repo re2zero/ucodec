@@ -52,7 +52,7 @@ ctest --test-dir build-asan --output-on-failure
 | E2E | 公共 API 闭环、dmabuf/EGL、录屏/RA | `e2e_*` |
 | 长稳 | fd/RSS 漂移、会话 churn | `soak_encode`、`soak_ra` |
 | 性能 | 1080p 编码吞吐 | `perf_encode_1080p` |
-| 打包/ABI | debhelper 出包、find_package、NEEDED | `e2e_dev_config` + 手工检查 |
+| 打包/ABI | debhelper 出包、find_package、NEEDED、安装后冒烟 | `e2e_dev_config` + `tests/packaging/check_debs.sh` + `debian/tests`（autopkgtest） |
 | 插件边界 | GPL 插件 ABI、用户目录、缺失回退 | `plugin_loaded`、`plugin_missing`、`plugin_user_dir` |
 | 安全 | 解析器模糊测试、恶意流 | `fuzz_*`（libFuzzer 5 目标 + 种子语料，`-L fuzz`） |
 
@@ -433,6 +433,33 @@ build + 全量 ctest、ASan build + ctest、NVENC 纯编译（ffnvcodec 头
 开启时缺硬件即红）。hosted runner 没有 `/dev/dri`，硬件腿按诚实 SKIP
 处理，真机门禁仍以 §6 的 fleet 为准。
 
+### 4.7 打包冒烟与 autopkgtest（P2-4）
+
+**目标**：证明实际出包并可安装的载荷——而不只是构建树——能发现插件、
+跑通软件闭环，且在未装插件时诚实 `UNSUPPORTED`。包/许可边界与依赖规则
+见 [PACKAGING.md](PACKAGING.md)。
+
+**非目标**：不覆盖硬件路径（autopkgtest runner 可能无 GPU；两个测试都
+`prefer_hw=0`）；不替代 `abi_exports` 的逐符号 diff（仍在构建树执行）。
+
+**命令与期望**：
+
+```bash
+dpkg-buildpackage -us -uc -b
+tests/packaging/check_debs.sh ..       # 13 项内容/NEEDED/导出检查全 PASS
+autopkgtest ../libucodec0_*.deb ../libucodec-dev_*.deb \
+    ../ucodec-26x_*.deb . -- null      # 需 root/隔离测试床
+```
+
+| 测试 | 安装 | 断言 |
+|---|---|---|
+| `core-smoke` | `libucodec0` + `libucodec-dev`（不装插件） | `ucodec-probe` 退出 0；pkg-config 编译纯 C 消费者；API 边界；VP9 软编→软解 5/5 帧；H.264/HEVC create = `UNSUPPORTED`、缺失回调收到 `ucodec-26x`、`plugin_query` `loaded=0` |
+| `plugin-smoke` | 上述 + `ucodec-26x` | 经 `<libdir>/ucodec/plugins/libucodec-26x.so` 安装布局加载（用户目录置空）；query 元数据 + `loaded_path`；H.264/HEVC 软编→软解各 5/5 帧 |
+
+无 root 的开发机可用 `dpkg-deb -x` 解到同一前缀，按
+`PATH`/`LD_LIBRARY_PATH`/`PKG_CONFIG_SYSROOT_DIR` 跑同一脚本做预检；
+该预检不作为发布证据。
+
 ## 5. 边界验证清单（必须覆盖）
 
 > “现状”列：✅ 已有测试；⚠️ 部分覆盖；❌ 尚无覆盖（对应 TECH-DEBT 的 TD 行）。
@@ -545,7 +572,9 @@ build + 全量 ctest、ASan build + ctest、NVENC 纯编译（ffnvcodec 头
 | `readelf` 无 libav/EGL 边界 | ✅ | 核心库无 EGL、无 libav |
 | pkg-config 消费者 | ✅ | `ucodec.pc` / `ucodec-egl.pc`；`e2e_dev_config` 用 `pkg-config --cflags --libs` 编译并运行（P2-1） |
 | 导出符号只含公共 C API | ✅ | `abi_exports`：29 个 `ucodec_*` + 2 个 `ucodec_egl_*`，逐符号 diff（P2-1） |
-| debian/autopkgtest | ❌ | 打包时跑 smoke（TD-24） |
+| `tests/packaging/check_debs.sh` | ✅ | `dpkg-deb -f/-c` + `readelf`/`nm`：包内容、`Suggests`/`Depends`、无 GPL NEEDED、插件只导出入口（P2-4） |
+| debian/autopkgtest | ✅ | `core-smoke`（无插件：probe/API/VP9 回环/`UNSUPPORTED`）+ `plugin-smoke`（安装布局发现 + H.264/HEVC 回环）（P2-4） |
+| 安装后手工冒烟 | 按需 | 应用接入或法务取证时 `dpkg -i` + `ucodec-probe`（见 PACKAGING.md §5） |
 
 ## 6. 硬件矩阵（当前 fleet）
 
@@ -605,6 +634,8 @@ HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。
 - [ ] `build-asan` 全量通过（或目标子集 + 说明）。
 - [ ] `e2e_dev_config` 通过；`readelf -d` 核心库无 libav/EGL。
 - [ ] debhelper 默认/NVENC 双包内容/Depends 正确。
+- [ ] `tests/packaging/check_debs.sh ..` 全绿。
+- [ ] `autopkgtest` 的 `core-smoke` + `plugin-smoke` PASS（记录发行版/测试床）。
 - [ ] 目标 TD 的边界测试通过；新增失败测试先红后绿。
 - [ ] 文档（API/DESIGN/DESIGN-ENGINES/TECH-DEBT/README）与代码一致。
 - [ ] 版本号/发布批次由用户拍板；不自动 bump。

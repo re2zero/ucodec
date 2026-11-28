@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+# autopkgtest: ucodec-26x installed next to libucodec0.
+#
+# Proves the packaged GPL plugin is discovered through the installed
+# layout (not a build tree or $XDG_DATA_HOME copy), that the loader
+# reports it through ucodec_plugin_query, and that the H.264/HEVC
+# software encoders round-trip through the software decoders. The
+# per-user directories are pointed at scratch space so the only possible
+# source is <libdir>/ucodec/plugins/libucodec-26x.so.
+set -eu
+
+TESTDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+export HOME="$WORK/home"
+export XDG_DATA_HOME="$WORK/xdg-data"
+export UCODEC_PLUGIN_PATH="$WORK/plugins"
+mkdir -p "$HOME" "$XDG_DATA_HOME" "$UCODEC_PLUGIN_PATH"
+
+MODULE=$(dpkg-query -L ucodec-26x | grep -E '/ucodec/plugins/libucodec-26x\.so$' || true)
+[ -n "$MODULE" ] || {
+    echo "FAIL: ucodec-26x installed no <libdir>/ucodec/plugins/libucodec-26x.so" >&2
+    exit 1
+}
+[ -f "$MODULE" ] || {
+    echo "FAIL: $MODULE is missing from the filesystem" >&2
+    exit 1
+}
+
+echo "== build the C consumer against the installed dev package =="
+# shellcheck disable=SC2046
+cc -std=c99 -Wall -Wextra -Werror -O2 \
+    -o "$WORK/codec_smoke" "$TESTDIR/codec_smoke.c" \
+    $(pkg-config --cflags --libs ucodec)
+
+echo "== plugin discovered through the installed layout =="
+"$WORK/codec_smoke" plugin-meta 1
+
+echo "== H.264 / HEVC software round-trips =="
+"$WORK/codec_smoke" roundtrip h264
+"$WORK/codec_smoke" roundtrip hevc
+
+echo "plugin-smoke: PASS"

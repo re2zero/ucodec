@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+# autopkgtest: freshly installed libucodec0 without the GPL plugin.
+#
+# Depends only on the runtime + dev packages, never ucodec-26x, so this
+# proves the LGPL core on its own:
+#   - the installed ucodec-probe CLI discovers capabilities and exits 0
+#     (no GPU is a valid answer, not a failure);
+#   - the installed dev payload compiles a plain C consumer through
+#     pkg-config;
+#   - the public API boundary holds (NULL/bad enums/plane geometry);
+#   - the software VP9 path round-trips encode -> decode from RAM;
+#   - H.264/HEVC software encode is honestly UNSUPPORTED, the missing
+#     plugin callback reports ucodec-26x, and ucodec_plugin_query says
+#     loaded=0. Installing ucodec-26x is the separate plugin-smoke test.
+set -eu
+
+TESTDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+# Do not let a developer's per-user plugin drop-in (or host $HOME) leak
+# into the negative test: point every user-scope directory at the
+# scratch tree. The installed <libdir>/ucodec/plugins directory stays in
+# the search path and must stay empty in this testbed.
+export HOME="$WORK/home"
+export XDG_DATA_HOME="$WORK/xdg-data"
+export UCODEC_PLUGIN_PATH="$WORK/plugins"
+mkdir -p "$HOME" "$XDG_DATA_HOME" "$UCODEC_PLUGIN_PATH"
+
+echo "== ucodec-probe (installed CLI) =="
+ucodec-probe >"$WORK/probe.json"
+grep -q '"has_vaapi": [01]' "$WORK/probe.json"
+grep -q '"has_nvenc": [01]' "$WORK/probe.json"
+grep -q '"codecs": \[' "$WORK/probe.json"
+grep -q '"n_nodes": ' "$WORK/probe.json"
+grep -q '"reason": ' "$WORK/probe.json"
+
+echo "== build the C consumer against the installed dev package =="
+# Word splitting is intended: pkg-config emits one flag per word.
+# shellcheck disable=SC2046
+cc -std=c99 -Wall -Wextra -Werror -O2 \
+    -o "$WORK/codec_smoke" "$TESTDIR/codec_smoke.c" \
+    $(pkg-config --cflags --libs ucodec)
+
+echo "== public API boundary =="
+"$WORK/codec_smoke" boundary
+
+echo "== software VP9 round-trip (core-only software chain) =="
+"$WORK/codec_smoke" roundtrip vp9
+
+echo "== missing GPL plugin: honest UNSUPPORTED + feedback =="
+"$WORK/codec_smoke" plugin-meta 0
+"$WORK/codec_smoke" expect-missing h264
+"$WORK/codec_smoke" expect-missing hevc
+
+echo "core-smoke: PASS"

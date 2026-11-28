@@ -139,6 +139,19 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 `libucodec0`。未来主版本升级是刻意发布决策，需同步 Debian 包名
 重命名；本树不预先声明 1.x 包名。
 
+出包后的内容门禁（无需 root）与安装后冒烟：
+
+```bash
+tests/packaging/check_debs.sh ..   # dpkg-deb/readelf/nm 内容门禁
+autopkgtest ../libucodec0_*.deb ../libucodec-dev_*.deb \
+    ../ucodec-26x_*.deb . -- null  # core-smoke + plugin-smoke
+```
+
+`core-smoke` 只装运行时（不装插件）：VP9 编解码回环，并断言 H.264/HEVC
+软编诚实返回 `UNSUPPORTED`；`plugin-smoke` 装 `ucodec-26x`，验证经安装
+布局 `<libdir>/ucodec/plugins` 发现插件，并回环 H.264/HEVC。包/许可
+边界、依赖规则与完整门禁见 [docs/PACKAGING.md](docs/PACKAGING.md)。
+
 ## 已知限制（当前）
 
 - 10-bit 编码由 x265 / SVT-AV1（软件）、libvpx（VP9 Profile 2）、
@@ -186,4 +199,6 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 - [TECH-DEBT](docs/TECH-DEBT.md) — 技术债与已知缺口台账
 - [API](docs/API.md) — 公共 API 语义与已知限制
 - [TESTING](docs/TESTING.md) — 当前测试矩阵、边界清单与门禁
+- [PACKAGING](docs/PACKAGING.md) — deb 包划分、许可/依赖边界、内容门禁
+  与 autopkgtest 冒烟
 - [docs/archive/](docs/archive/) — 历史设计/批次记录（**非当前行为**）

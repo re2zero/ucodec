@@ -1,9 +1,15 @@
 #!/usr/bin/make -f
 # SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
 
 %:
 	dh $@ --buildsystem=cmake
 
+# Tests are deliberately not built into the binary packages: the unit
+# corpus generators link x264/x265 directly, which must not pull GPL dev
+# code into the packaging build. Installed-package behaviour is covered
+# after the build by debian/tests (autopkgtest: core-smoke/plugin-smoke,
+# see docs/PACKAGING.md).
 override_dh_auto_configure:
 	dh_auto_configure -- \
 		-DCMAKE_BUILD_TYPE=RelWithDebInfo \

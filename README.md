@@ -154,6 +154,22 @@ runtime package is `libucodec0`. A future major bump is a deliberate
 release decision and requires the corresponding Debian rename; this tree
 does not pre-announce a 1.x package name.
 
+Post-build checks (no root needed) plus the installed-package smoke
+suite:
+
+```bash
+tests/packaging/check_debs.sh ..   # dpkg-deb/readelf/nm content gate
+autopkgtest ../libucodec0_*.deb ../libucodec-dev_*.deb \
+    ../ucodec-26x_*.deb . -- null  # core-smoke + plugin-smoke
+```
+
+`core-smoke` installs the runtime without the plugin, round-trips VP9
+and asserts H.264/HEVC software encode is honestly `UNSUPPORTED`;
+`plugin-smoke` installs `ucodec-26x`, checks discovery through the
+installed `<libdir>/ucodec/plugins` layout and round-trips H.264/HEVC.
+See [docs/PACKAGING.md](docs/PACKAGING.md) for the package/licence
+boundary, dependency rules and the full gate.
+
 ## Known limitations (current)
 
 - 10-bit encode is served by x265 / SVT-AV1 (software), libvpx (VP9
@@ -217,5 +233,7 @@ does not pre-announce a 1.x package name.
 - [TECH-DEBT](docs/TECH-DEBT.md) — hardware-gated capability debt
 - [API](docs/API.md) — public API semantics & known limitations
 - [TESTING](docs/TESTING.md) — current test matrix, boundary checklist, gates
+- [PACKAGING](docs/PACKAGING.md) — deb layout, licence/dependency boundary,
+  package gate and autopkgtest smoke
 - [docs/archive/](docs/archive/) — historical design/batch records (**not
   current behavior**)

@@ -20,6 +20,7 @@ Build-Depends:
  libde265-dev,
  libsvtav1enc-dev
 Standards-Version: 4.6.2
+Testsuite: autopkgtest
 
 Package: libucodec0
 Architecture: any
