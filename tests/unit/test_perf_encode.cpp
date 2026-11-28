@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* S1 gate: 1080p static encode >= 60 FPS on the x264 single-thread
  * baseline (UCODEC_ENC_THREADS=1 is set by the ctest environment). */

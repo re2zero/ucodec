@@ -1,21 +1,23 @@
 # 直调引擎契约（当前状态）
 
-> 状态：**当前有效（2026-11-26，0.3.2）**。
+> 状态：**当前有效（2026-11-28，0.3.2）**。
 > 全部链位均为直调引擎；不存在 libavcodec/libavformat/libavutil 适配器。
 > 历史批次（E0-E6、旧对照引擎、旧版本行为）已归档到
 > [docs/archive/](archive/)，**非当前行为依据**。
-> 代码（`src/engine/`、`src/hw/`、`src/sw/`、`src/common/codec_table.cpp`）
-> 是最终权威；文档与实现冲突时以代码为准并修文档。
+> 代码（`src/engine/`、`src/hw/`、`src/sw/`、`src/plugin/`、
+> `src/common/codec_table.cpp`）是最终权威；文档与实现冲突时以代码为准
+> 并修文档。
 
 ## 1. 分层
 
 ```
 ucodec.h                    公共 C API（冻结的 ABI 面）
 encoder.cpp / decoder.cpp   会话状态机、创建期回退、解码运行期回退
-src/engine/                 EngineDesc 注册表 + gate + 工厂
+src/engine/                 EngineDesc 注册表 + gate + 工厂 + 插件加载器
 src/hw/va/                  VAAPI 直调编解码
 src/hw/nv/                  NVENC/NVDEC 直调（驱动 SDK dlopen）
-src/sw/                     x264/x265/libvpx/dav1d/OpenH264/libde265/SVT-AV1
+src/sw/                     libvpx/dav1d/OpenH264/libde265/SVT-AV1 直调
+src/plugin/                 GPL x264/x265 伴生插件（单独 .so）
 src/parse/                  NAL/参数集/DPB/MP4->Annex-B 等共享码流服务
 ```
 
@@ -30,8 +32,8 @@ src/parse/                  NAL/参数集/DPB/MP4->Annex-B 等共享码流服务
 | `va` | PlatformHw | VAAPI | H.264 8-bit、HEVC Main / Main 10 8/10-bit | H.264 8-bit、HEVC Main/Main10、VP9 P0/P2 |
 | `nvenc` | VendorHw | NVENC | H.264 8-bit、HEVC 8/10-bit、AV1 8/10-bit | — |
 | `cuvid` | VendorHw | NVDEC | — | H.264/HEVC/VP9 8/10-bit；AV1 8/10-bit；dmabuf 导出（P1-9） |
-| `x264` | Software | SW | H.264 8-bit | — |
-| `x265` | Software | SW | HEVC 8/10-bit | — |
+| `x264` | Software | SW | H.264 8-bit（GPL 插件） | — |
+| `x265` | Software | SW | HEVC 8/10-bit（GPL 插件） | — |
 | `vpx-vp9` | Software | SW | VP9 Profile0/2 8/10-bit | VP9 8/10-bit |
 | `dav1d` | Software | SW | — | AV1 8/10-bit |
 | `svt-av1` | Software | SW | AV1 8/10-bit | — |
@@ -41,6 +43,19 @@ src/parse/                  NAL/参数集/DPB/MP4->Annex-B 等共享码流服务
 NVENC/NVDEC 只在 `-DUCODEC_ENABLE_NVENC=ON` 构建中编译；未启用时注册表
 形状不变，gate 跳过/工厂返回空，链自然落到软件。驱动库始终 dlopen，
 不产生 CUDA SDK 硬依赖。
+
+`x264`/`x265` 是唯一不在核心 `.so` 里的软件引擎：它们由独立 GPL 模块
+`libucodec-26x.so` 导出（`ucodec_plugin_entries_v1`，ABI v1，见
+`src/engine/plugin_api.h`）。核心加载器扫描 `UCODEC_PLUGIN_PATH`、
+`<libdir>/ucodec/plugins` 与构建树 `plugins/`，`dlopen` 成功且 ABI 匹配才
+注册真实工厂；否则注册表保留占位行，创建返回 `UNSUPPORTED`，原因写明
+`ucodec-26x` 未安装。核心 `libucodec.so` 的 `NEEDED` 不含
+libx264/libx265。
+
+插件命名约定（后续插件沿用）：Debian 包 `ucodec-<family>`、模块
+`libucodec-<family>.so`、安装到同一 `<libdir>/ucodec/plugins/`、构建开关
+`UCODEC_BUILD_<FAMILY>_PLUGIN`。加载器按目录扫描所有 `.so`，不绑定固定
+文件名，因此新增插件只需导出自己的 `ucodec_plugin_entries_v1` 条目。
 
 ## 3. 链（有序 = 创建尝试顺序）
 

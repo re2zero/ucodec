@@ -1,10 +1,14 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Engine registry rows (E0, docs/DESIGN-ENGINES.md). Every chain slot
  * is backed by a direct engine: VAAPI (src/hw/va), NVENC/NVDEC
- * (src/hw/nv), upstream software codecs (src/sw). No libavcodec
- * adapters exist anymore. */
+ * (src/hw/nv), upstream software codecs (src/sw). The GPL x264/x265
+ * encoders are optional companion plugins loaded at runtime; when
+ * absent their chain rows refuse honestly. No libavcodec adapters
+ * exist anymore. */
 #include "engine_registry.h"
+
+#include "plugin_loader.h"
 
 #include "../common/uc_log.h"
 
@@ -127,24 +131,17 @@ std::unique_ptr<IDecoderImpl> cuvid_dec_create(const char* id,
     return create_nvdec_decoder(cfg, reason);
 }
 
-/* Direct upstream software engines. Fixed identity: the impl IS the
- * chain slot, so the injected id is unused. */
-std::unique_ptr<IEncoderImpl> x264_enc_create(const char* id,
-                                              const EncConfig& cfg,
-                                              const ProbeDetail&,
-                                              std::string* reason,
-                                              ucodec_status* status) {
-    (void)id;
-    return create_x264_encoder(cfg, reason, status);
-}
-
-std::unique_ptr<IEncoderImpl> x265_enc_create(const char* id,
-                                              const EncConfig& cfg,
-                                              const ProbeDetail&,
-                                              std::string* reason,
-                                              ucodec_status* status) {
-    (void)id;
-    return create_x265_encoder(cfg, reason, status);
+/* x264/x265 are optional GPL companion plugins (plugin_loader.cpp).
+ * When absent, these placeholder rows keep the chain vocabulary stable
+ * and refuse honestly instead of reporting table drift. */
+std::unique_ptr<IEncoderImpl> missing_plugin_enc_create(
+    const char* id, const EncConfig&, const ProbeDetail&, std::string* reason,
+    ucodec_status* status) {
+    if (reason)
+        *reason = std::string("GPL plugin for '") + (id ? id : "?") +
+                  "' is not installed (ucodec-26x)";
+    if (status) *status = UCODEC_ERR_UNSUPPORTED;
+    return nullptr;
 }
 
 std::unique_ptr<IEncoderImpl> vpx_enc_create(const char* id,
@@ -220,11 +217,8 @@ const EngineDesc kEngines[] = {
      nullptr, gate_cuvid_dec, nullptr, cuvid_dec_create,
      nullptr, "nvdec session create failed"},
 
-    /* Software slots, one id per codec row tail. */
-    {"x264", EngineKind::Software, UCODEC_PATH_SW,
-     nullptr, nullptr, x264_enc_create, nullptr, nullptr, nullptr},
-    {"x265", EngineKind::Software, UCODEC_PATH_SW,
-     nullptr, nullptr, x265_enc_create, nullptr, nullptr, nullptr},
+    /* Software slots, one id per codec row tail. x264/x265 are loaded
+     * from the optional GPL plugin at runtime; the rest are in-tree. */
     {"vpx-vp9", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, vpx_enc_create, vpx_dec_create, nullptr, nullptr},
     {"dav1d", EngineKind::Software, UCODEC_PATH_SW,
@@ -237,13 +231,26 @@ const EngineDesc kEngines[] = {
      nullptr, nullptr, nullptr, de265_dec_create, nullptr, nullptr},
 };
 
+const EngineDesc* missing_plugin_engine(const char* id) {
+    static const EngineDesc x264_desc{
+        "x264", EngineKind::Software, UCODEC_PATH_SW, nullptr, nullptr,
+        missing_plugin_enc_create, nullptr, nullptr, nullptr};
+    static const EngineDesc x265_desc{
+        "x265", EngineKind::Software, UCODEC_PATH_SW, nullptr, nullptr,
+        missing_plugin_enc_create, nullptr, nullptr, nullptr};
+    if (std::strcmp(id, "x264") == 0) return &x264_desc;
+    if (std::strcmp(id, "x265") == 0) return &x265_desc;
+    return nullptr;
+}
+
 } // namespace
 
 const EngineDesc* find_engine(const char* id) {
     if (!id) return nullptr;
     for (const EngineDesc& e : kEngines)
         if (std::strcmp(e.id, id) == 0) return &e;
-    return nullptr;
+    if (const EngineDesc* plugin = find_plugin_engine(id)) return plugin;
+    return missing_plugin_engine(id);
 }
 
 const EngineDesc* sw_chain_engine(const CodecDesc& desc, bool encode) {

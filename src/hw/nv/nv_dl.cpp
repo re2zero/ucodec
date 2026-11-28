@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* NVIDIA driver library loader (see nv_dl.h). One-time process load:
  * ffnvcodec's dynlink tables for cuda/cuvid, plus the two exported

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Test-only corpus generator: upstream encoder APIs directly (x264,
  * x265, libvpx). Replaces the old ffmpeg-CLI corpus so the test suite

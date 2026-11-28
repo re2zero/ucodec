@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* ucodec-probe: print discovered codec capabilities as JSON.
  * Exit 0 unless the probe API itself fails; "has_vaapi":0 on machines

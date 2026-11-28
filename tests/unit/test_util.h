@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Shared helpers for unit tests (link test_vectors.cpp from the lib). */
 #ifndef UCODEC_TESTS_UNIT_TEST_UTIL_H

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct libvpx VP9 engine (E2, DESIGN-ENGINES.md section 5): encoder
  * + decoder bound to upstream libvpx. Fills the "vpx-vp9" chain slot;

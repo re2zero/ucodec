@@ -5,24 +5,29 @@
 A hardware-first, software-fallback **H.264/HEVC/VP9/AV1 codec library for Linux**.
 Pure C++17 with a C11 public API, CMake build, deb packaging.
 
-Current release: **0.3.2**. Repository state: `main` only (no other branches,
-tags, or remotes).
+Current release: **0.3.2**. Repository state: `main` tracks
+`origin/main`.
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0** at your option for first-party code:
+Licensed under the **GNU Lesser General Public License, version 3 or later**
+(**LGPL-3.0-or-later**):
 
-- [LICENSES/MIT.txt](LICENSES/MIT.txt)
-- [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+- [LICENSE](LICENSE)
+- [LICENSES/LGPL-3.0-or-later.txt](LICENSES/LGPL-3.0-or-later.txt)
+- [LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt) (incorporated by LGPL-3.0)
 
-Every first-party source file carries an SPDX header; full license texts live
-in the `LICENSES/` directory (REUSE style).
+Every source file carries an SPDX header. Portions of `src/parse/` are
+derived from FFmpeg n6.1 (LGPL-2.1-or-later); see [NOTICE](NOTICE).
 
-**Dependency reality (not legal advice):** the default build links x264/x265,
-which are GPL-2+, so the combined binary is effectively GPL-2+. The planned
-`UCODEC_ENABLE_GPL=OFF` build switch is **not implemented yet**; until it
-lands, do not describe default binaries as MIT/Apache-only. See
-[Compliance](#compliance-summary-engineering-view-not-legal-advice).
+**Binary licensing reality (not legal advice):** the core `libucodec`
+shared object is LGPL-3.0-or-later and has **no link-time dependency on
+x264/x265**. The GPL-2+ x264/x265 encoders live in the separate
+`ucodec-26x` plugin package, which the core `dlopen`s only when it is
+installed. Loading that plugin makes the combined process
+GPL-3.0-or-later; without it, H.264/HEVC software encode refuses
+honestly with `UNSUPPORTED`.
+See [Compliance](#compliance-summary-engineering-view-not-legal-advice).
 
 ## Architecture
 
@@ -51,8 +56,8 @@ an explicit unusable node is reported, never silently replaced).
 
 | Codec | Encode | Decode |
 |---|---|---|
-| H.264 | VAAPI 8-bit, NVENC 8-bit, x264 8-bit | VAAPI 8-bit progressive, NVDEC 8/10-bit, OpenH264 8-bit |
-| HEVC | VAAPI Main/Main10 8/10-bit, NVENC 8/10-bit, x265 8/10-bit | VAAPI Main/Main10 8/10-bit, NVDEC 8/10-bit, libde265 8/10-bit |
+| H.264 | VAAPI 8-bit, NVENC 8-bit, x264 8-bit (GPL plugin) | VAAPI 8-bit progressive, NVDEC 8/10-bit, OpenH264 8-bit |
+| HEVC | VAAPI Main/Main10 8/10-bit, NVENC 8/10-bit, x265 8/10-bit (GPL plugin) | VAAPI Main/Main10 8/10-bit, NVDEC 8/10-bit, libde265 8/10-bit |
 | VP9 | libvpx Profile0/2 8/10-bit (no NVENC VP9 encode) | VAAPI P0 8-bit / P2 10-bit, NVDEC 8/10-bit, libvpx 8/10-bit |
 | AV1 | NVENC 8/10-bit, SVT-AV1 8/10-bit | NVDEC 8/10-bit, dav1d 8/10-bit |
 
@@ -68,18 +73,19 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 ## Tech stack & portability
 
 - Language: C++17 internals / C11 public headers
-- Build: CMake, component install, two deb packaging paths (below)
+- Build: CMake, component install, standard Debian packaging (below)
 - **No FFmpeg / libavcodec / libavformat / libavutil dependency.**
   Every chain slot is a direct engine:
   - VA-API VLD decode for H.264 / HEVC / VP9 and direct VA encode for
     H.264 / HEVC (`src/hw/va/`);
   - NVENC / NVDEC through the driver SDK, dlopened at runtime
     (optional build, `src/hw/nv/`);
-  - upstream software engines: x264 / x265 encode, SVT-AV1 encode,
-    OpenH264 / libde265 decode, libvpx VP9 encode+decode, dav1d AV1
-    decode (`src/sw/`).
-  The library links those codec libraries directly; only libva / libdrm /
-  EGL / GLESv2 stay out of the public headers.
+  - upstream software engines: SVT-AV1 encode, OpenH264 / libde265
+    decode, libvpx VP9 encode+decode, dav1d AV1 decode (`src/sw/`);
+    x264 / x265 encode in the separate GPL plugin (`src/plugin/`),
+    loaded at runtime when `ucodec-26x` is installed.
+  The core library links those non-GPL codec libraries directly; only
+  libva / libdrm / EGL / GLESv2 stay out of the public headers.
 - Capabilities are claimed only where a direct engine exists. VA-API VP9 /
   AV1 encode and VA-API AV1 decode are not offered; the chain falls through
   to NVENC / software and the probe reports the capability as 0.
@@ -93,10 +99,11 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 
 | Area | Status |
 |---|---|
-| This library (first-party code) | MIT OR Apache-2.0 |
-| Dependency licenses | libva / libdrm: MIT. libvpx / dav1d / OpenH264 / SVT-AV1: BSD-style. libde265: LGPL-3+. **x264 / x265 are GPL-2+; linking them directly makes the default combined binary effectively GPL-2+.** |
-| GPL-free build | **Not available yet.** Planned `UCODEC_ENABLE_GPL=OFF` / `UCODEC_ENABLE_LGPL=OFF` switches; until they land, the default packages are not MIT/Apache-only. |
-| Provenance | Parts of `src/parse/` are described in-source as FFmpeg n6.1 ports/verbatim tables; the SPDX headers currently say MIT OR Apache-2.0. A provenance/license audit is required before claiming a clean-room MIT/Apache relicensing. |
+| This library (first-party code) | LGPL-3.0-or-later |
+| Dependency licenses | libva / libdrm: MIT. libvpx / dav1d / OpenH264 / SVT-AV1: BSD-style. libde265: LGPL-3+. **x264 / x265 are GPL-2+ and are only linked by the separate `ucodec-26x` plugin; the core `libucodec` has no link-time dependency on them.** |
+| LGPL build | **Available now.** The core builds and installs without x264/x265 (`-DUCODEC_BUILD_26X_PLUGIN=OFF`, tests off); `readelf -d libucodec.so` has no x264/x265 NEEDED entry. The GPL encoders are opt-in via the `ucodec-26x` package. |
+| Plugin ABI | `src/engine/plugin_api.h` (ABI v1, symbol `ucodec_plugin_entries_v1`). The loader scans `UCODEC_PLUGIN_PATH`, `<libdir>/ucodec/plugins` and the build-tree `plugins/` directory; a missing or ABI-mismatched plugin is skipped, and the `x264`/`x265` rows refuse with `UNSUPPORTED` + a reason. Loading a GPL plugin makes the combined process GPL-3.0-or-later. |
+| Provenance | `src/parse/` is confirmed by code comparison to be FFmpeg n6.1-derived (H.264/HEVC/VP9 parsing and MP4→AnnexB). Upstream notices are in `NOTICE`; the files are distributed under LGPL-3.0-or-later. A clean-room rewrite is tracked as P0-5. |
 | Patent pools | H.264: moderate (single pool, ~$0.20/unit with the first 100k units/year free, core patents expiring). HEVC: **high** (three stacked pools, no free-content exemption — do FTO before commercial shipping). AV1: royalty-free pool (AOMedia). MP4 container: low (MPEG-4 Systems patents largely expired — and the library ships no muxer at all). |
 | debs | every binary package ships `/usr/share/doc/<pkg>/copyright` |
 
@@ -104,7 +111,7 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # 35 tests with GBM/EGL available; hardware legs SKIP honestly
+cd build && ctest        # 37 tests with GBM/EGL available; hardware legs SKIP honestly
 ```
 
 Gates: default / NVENC+Werror / ASan builds (test count follows the build
@@ -119,28 +126,24 @@ tests **serially**; `-jN` can trigger the known NVDEC init latch. See
 
 ## Packaging (debs)
 
-Two paths, same payload:
+Standard Debian packaging (debhelper / dpkg):
 
-1. Quick — CPackDeb:
-
-   ```bash
-   cd build && cpack
-   # -> libucodec0 / libucodec-dev .debs
-   ```
-
-2. Standard — debhelper / dpkg:
-
-   ```bash
-   dpkg-buildpackage -us -uc -b
-   # -> two .debs written next to the source tree
-   ```
+```bash
+dpkg-buildpackage -us -uc -b
+# -> libucodec0 / libucodec-dev .debs next to the source tree
+```
 
 Packages: `libucodec0` (runtime: `libucodec.so`, the zero-copy
 `libucodec-egl.so` helper and the `ucodec-probe` CLI) · `libucodec-dev`
 (headers + CMake `find_package(ucodec)` config with imported targets +
-`pkg-config` files). The EGL helper stays a separate `.so` — the core
-library does not link EGL/GLESv2 — and ships in the same runtime package.
-Plain C consumers can build with
+`pkg-config` files) · `ucodec-26x` (optional GPL x264/x265 plugin,
+installed under `/usr/lib/<triplet>/ucodec/plugins/`). `libucodec0`
+only `Suggests` the plugin, so a default install stays LGPL. Future
+companions follow the same `ucodec-<family>` package /
+`libucodec-<family>.so` module pattern; the loader scans the plugin
+directory, so no core change is needed. The EGL helper stays a
+separate `.so` — the core library does not link EGL/GLESv2 — and ships
+in the same runtime package. Plain C consumers can build with
 `cc app.c $(pkg-config --cflags --libs ucodec)`; the shared libraries
 export only the public C surface (hidden visibility + linker version
 script).
@@ -198,8 +201,13 @@ does not pre-announce a 1.x package name.
   pass `1` for the lowest decode latency (see API.md). The AV1 recording
   profile (SVT-AV1 random access) is neither real time nor small - about
   1.4 GB / 12 fps at 1080p on a 16-core desktop (TECH-DEBT TD-34).
-- Default build links GPL x264/x265; GPL-free build switch not landed.
-- `src/parse/` provenance/license audit not finished.
+- The core library is LGPL-3.0-or-later and links no x264/x265.
+  H.264/HEVC software encode requires the optional GPL `ucodec-26x`
+  plugin; without it those chain rows answer `UNSUPPORTED` with a reason
+  naming the package. Loading the plugin makes the combined process
+  GPL-3.0-or-later.
+- `src/parse/` is derived from FFmpeg n6.1; the clean-room rewrite is
+  tracked as P0-5.
 
 ## Documents
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 # E2E-2 encoder dmabuf input: two-pass zero-copy loopback driven by
 # encode_harness --dmabuf (pass A RAM encode -> dmabuf decode export ->

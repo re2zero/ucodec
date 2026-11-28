@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* encode_harness - encoding reference for screen recorders (S5) and the
  * E2E-1/E2E-2/E2E-6 driver: generates synthetic frames -> ucodec encode ->

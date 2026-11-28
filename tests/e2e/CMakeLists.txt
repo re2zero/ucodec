@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 # E2E tests: bash drivers around the example harnesses (no external tools).
 # E2E-2 (encoder dmabuf input) landed in S4: machine-adaptive, every

@@ -1,11 +1,12 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 # P2-2 CI skeleton.
 #
-# Three software gates run on GitHub-hosted runners (no GPU): the default
-# Werror build + full ctest, the ASan build, and an NVENC compile that
-# proves the optional direct NV sources still build without a driver.
-# The fuzz job builds the libFuzzer targets and runs the smoke entries.
+# Four software gates run on GitHub-hosted runners (no GPU): the LGPL core
+# build without x264/x265, the default Werror build + full ctest, the ASan
+# build, and an NVENC compile that proves the optional direct NV sources
+# still build without a driver. The fuzz job builds the libFuzzer targets
+# and runs the smoke entries.
 #
 # Hardware gates (VAAPI/NVENC/NVDEC real sessions, GPU soak) are not
 # schedulable on hosted runners; see hardware.yml for the self-hosted
@@ -21,6 +22,36 @@ permissions:
   contents: read
 
 jobs:
+  lgpl-core:
+    # P0-4 gate: the core must configure and build without x264/x265 dev
+    # files. Tests are off because the corpus generators link x264/x265
+    # directly; the readelf assertion pins the LGPL promise.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies (no GPL codec dev files)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
+            libvpx-dev libdav1d-dev libopenh264-dev libde265-dev \
+            libsvtav1-dev
+      - name: Configure (LGPL core, plugin off)
+        run: >
+          cmake -S . -B build-lgpl -DUCODEC_BUILD_26X_PLUGIN=OFF
+          -DUCODEC_BUILD_TESTS=OFF -DUCODEC_BUILD_EXAMPLES=OFF
+          -DUCODEC_WERROR=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build
+        run: cmake --build build-lgpl -j"$(nproc)"
+      - name: Assert no x264/x265 NEEDED
+        run: |
+          if readelf -d build-lgpl/libucodec.so | grep -Ei 'libx26[45]'; then
+            echo "libucodec.so must not link x264/x265" >&2
+            exit 1
+          fi
+
   build-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

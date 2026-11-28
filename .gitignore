@@ -20,6 +20,7 @@ debian/substvars
 debian/*.substvars
 debian/libucodec0/
 debian/libucodec-dev/
+debian/ucodec-26x/
 debian/tmp/
 debian/*.debhelper.log
 

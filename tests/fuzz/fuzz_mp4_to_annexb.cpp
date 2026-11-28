@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* libFuzzer target: Mp4ToAnnexb (the in-library avcC/hvcC -> Annex-B
  * converter). Input layout:

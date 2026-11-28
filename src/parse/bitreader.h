@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Bitstream reading services for the direct decode engines (E5 host
  * layer, docs/DESIGN-ENGINES.md section 2 "L1 平台与码流服务"): u/ue/se

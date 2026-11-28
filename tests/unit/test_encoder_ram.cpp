@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Encoder RAM tests (software path forced; VAAPI RAM is exercised by the
  * same assertions on capable CI machines via prefer_hw=1 in the "ok"

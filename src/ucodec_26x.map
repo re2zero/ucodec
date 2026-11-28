@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2026 ucodec project contributors */
+/*
+ * Export map for libucodec-26x.so (P0-4). The plugin boundary is exactly
+ * one C symbol; everything else (wrapper vtables, std::vector helpers,
+ * x264/x265 calls) stays local. The core resolves the entry with dlsym
+ * and never links this object.
+ */
+{
+    global:
+        ucodec_plugin_entries_v1;
+    local:
+        *;
+};

@@ -1,4 +1,8 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2012-2013 Guillaume Martres
+// SPDX-FileCopyrightText: 2012-2013 Mickael Raulet
+// SPDX-FileCopyrightText: 2012-2013 Gildas Cocherel
+// SPDX-FileCopyrightText: 2012-2013 Wassim Hamidouche
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* HEVC slice segment header parsing (E5b host layer): spec 7.3.6.1
  * with the FFmpeg n6.1 field semantics (hevcdec.c hls_slice_header,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Public format-helper contract: plane counts for every exposed
  * UCODEC_FMT_* value. The old AVPixelFormat mapping retired with the

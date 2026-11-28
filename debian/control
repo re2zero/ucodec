@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
 Source: ucodec
 Section: libs
 Priority: optional
@@ -23,20 +24,35 @@ Standards-Version: 4.6.2
 Package: libucodec0
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
+Suggests: ucodec-26x
 Description: Hardware-first video codec library for Linux (runtime)
  ucodec is a Linux codec library that prefers hardware encode/decode
  (VA-API; NVENC/NVDEC when built with the vendor headers) and falls
- back automatically to direct upstream software engines: x264/x265 for
- H.264/HEVC encode, SVT-AV1 for AV1 encode, OpenH264/libde265 for
- H.264/HEVC decode, libvpx for VP9 and dav1d for AV1 decode. The
- fallback chain is explicit and always reported. No libavcodec /
- libavformat / libavutil dependency is used.
+ back automatically to direct upstream software engines: SVT-AV1 for
+ AV1 encode, OpenH264/libde265 for H.264/HEVC decode, libvpx for VP9
+ and dav1d for AV1 decode. H.264/HEVC software encode is provided by
+ the optional GPL plugin package (ucodec-26x); the core library does
+ not link x264/x265. The fallback chain is explicit and always
+ reported. No libavcodec / libavformat / libavutil dependency is used.
  .
  This package provides the runtime library, the ucodec-probe capability
  discovery CLI and the zero-copy EGL dma-buf import helper
  (libucodec-egl.so, a separate .so so the core library links no
  EGL/GLESv2, except in NVENC builds where the NVDEC dma-buf exporter
  needs EGL + gbm).
+
+Package: ucodec-26x
+Section: libs
+Architecture: any
+Depends: libucodec0 (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: GPL x264/x265 software encoders for ucodec
+ This companion plugin provides the H.264 (x264) and HEVC (x265)
+ software encoders for ucodec. It is a separate shared object, loaded
+ only when installed; the core libucodec0 package is
+ LGPL-3.0-or-later and does not link x264/x265.
+ .
+ Loading the plugin makes the combined process GPL-3.0-or-later. Do not
+ install this package if the whole process must stay LGPL.
 
 Package: libucodec-dev
 Section: libdevel

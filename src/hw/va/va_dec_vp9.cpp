@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct VAAPI VP9 decoder (E5c, docs/DESIGN-ENGINES.md section
  * 5.12): the no-parameter-set family - every frame carries its full

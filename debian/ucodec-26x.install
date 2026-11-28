@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 ucodec project contributors
+usr/lib/*/ucodec/plugins/libucodec-26x.so
+usr/share/doc/ucodec-26x/copyright

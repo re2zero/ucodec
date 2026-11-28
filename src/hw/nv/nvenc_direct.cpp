@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct NVENC engine (E1, DESIGN-ENGINES.md section 5): nvEncodeAPI
  * called through the driver-shipped libnvidia-encode, CUDA context

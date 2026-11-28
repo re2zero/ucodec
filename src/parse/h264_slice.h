@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2003 Michael Niedermayer
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* H.264 slice header parsing (E5 host layer): spec 7.3.3 syntax with
  * the FFmpeg n6.1 field semantics (h264_slice_header_parse,

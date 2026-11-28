@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct VAAPI H.264 decoder (E5a, docs/DESIGN-ENGINES.md section
  * 5.10): the VLD host layer - Annex-B NAL split, SPS/PPS/slice header

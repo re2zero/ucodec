@@ -1,0 +1,56 @@
+ucodec
+Copyright (C) 2026 ucodec project contributors
+
+This product is licensed under LGPL-3.0-or-later. See LICENSE and
+LICENSES/.
+
+Third-party notices
+
+Portions of src/parse/ are derived from FFmpeg n6.1
+(https://ffmpeg.org), licensed under LGPL-2.1-or-later. The derived
+files are distributed here under LGPL-3.0-or-later. Upstream copyright
+notices:
+
+  H.264 parameter sets, slice headers and DPB
+  (libavcodec/h264_ps.c, h264_slice.c, h264_refs.c):
+    Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+
+  HEVC parameter sets (libavcodec/hevc_ps.c):
+    Copyright (C) 2012-2013 Guillaume Martres
+    Copyright (C) 2012-2013 Mickael Raulet
+    Copyright (C) 2012-2013 Gildas Cocherel
+    Copyright (C) 2013 Vittorio Giovara
+
+  HEVC slice headers and DPB (libavcodec/hevcdec.c, hevc_refs.c):
+    Copyright (C) 2012-2013 Guillaume Martres
+    Copyright (C) 2012-2013 Mickael Raulet
+    Copyright (C) 2012-2013 Gildas Cocherel
+    Copyright (C) 2012-2013 Wassim Hamidouche
+
+  VP9 header/framing and quantizer tables (libavcodec/vp9.c,
+  vp9data.c):
+    Copyright (C) 2013 Ronald S. Bultje <rsbultje gmail com>
+    Copyright (C) 2013 Clément Bœsch <u pkh me>
+
+  MP4 -> Annex-B conversion (libavcodec/h264_mp4toannexb_bsf.c,
+  hevc_mp4toannexb_bsf.c):
+    Copyright (c) 2007 Benoit Fouet <benoit.fouet@free.fr>
+    Copyright (c) 2015 Anton Khirnov
+
+See the upstream FFmpeg source for the complete copyright notices.
+
+GPL companion plugin
+
+The optional libucodec-26x.so plugin (Debian package ucodec-26x) is
+distributed under GPL-3.0-or-later and links the following libraries:
+
+  x264 (https://www.videolan.org/developers/x264.html)
+    GPL-2.0-or-later; Copyright (C) the x264 project authors.
+
+  x265 (https://www.videolan.org/developers/x265.html)
+    GPL-2.0-or-later; Copyright (C) MulticoreWare, Inc. and
+    contributors.
+
+The core libucodec library does not link these libraries and remains
+LGPL-3.0-or-later. Loading the plugin makes the combined process
+GPL-3.0-or-later. See the upstream sources for the complete notices.

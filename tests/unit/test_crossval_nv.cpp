@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* NVDEC cross-validation on real hardware: the direct cuvid engine vs the
  * direct software reference (de265 / vpx-vp9), same input, pixel-exact.

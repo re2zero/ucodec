@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
 cmake_minimum_required(VERSION 3.16)
 
 project(ucodec
@@ -51,6 +52,15 @@ option(UCODEC_BUILD_FUZZERS "Build libFuzzer targets (clang only)" OFF)
 option(UCODEC_ENABLE_ASAN "AddressSanitizer instrumentation" OFF)
 option(UCODEC_ENABLE_NVENC "NVIDIA NVENC/NVDEC paths (S2, optional)" OFF)
 option(UCODEC_WERROR "Treat warnings as errors" OFF)
+# x264/x265 are GPL-licensed. They live in a separate companion plugin
+# (ucodec-26x), never in the LGPL core library; the core dlopens the
+# plugin only when it is installed and selected.
+# Naming convention for future companions: package ucodec-<family>,
+# module libucodec-<family>.so, installed in <libdir>/ucodec/plugins and
+# gated by UCODEC_BUILD_<FAMILY>_PLUGIN.
+option(UCODEC_BUILD_26X_PLUGIN "Build the separate GPL x264/x265 plugin" ON)
+
+include(GNUInstallDirs)
 
 if(UCODEC_WERROR)
     add_compile_options(-Wall -Wextra -Werror)
@@ -97,6 +107,7 @@ set(UCODEC_SOURCES
     src/common/probe_cuda.cpp
     src/common/test_vectors.cpp
     src/engine/engine_registry.cpp
+    src/engine/plugin_loader.cpp
     src/parse/extradata.cpp
     src/parse/h264_ps.cpp
     src/parse/h264_slice.cpp
@@ -114,8 +125,6 @@ set(UCODEC_SOURCES
     src/encode/encoder.cpp
     src/decode/decoder.cpp
     src/hw/nv/nv_stubs.cpp
-    src/sw/x264_encoder.cpp
-    src/sw/x265_encoder.cpp
     src/sw/vpx_vp9.cpp
     src/sw/dav1d_decoder.cpp
     src/sw/hevc_shape_gate.cpp
@@ -191,11 +200,12 @@ if(UCODEC_ENABLE_NVENC)
                    "(ffnvcodec headers: ${FFNV_INCLUDE_DIR})")
 endif()
 
-# E2: direct upstream SW engines (x264/x265 encode, vpx/dav1d decode).
+# E2: direct upstream SW engines (vpx/dav1d decode in the core;
+# x264/x265 encode in the separate GPL plugin below).
 # Dev files come from system packages or from an extracted dpkg tree
 # (UCODEC_SW_DEPS_PREFIX, the no-root path: apt-get download +
-# dpkg-deb -x). These are hard requirements: every software chain slot
-# is backed by its own engine, so there is no fallback library.
+# dpkg-deb -x). libvpx/dav1d are hard requirements: every software chain
+# slot is backed by its own engine, so there is no fallback library.
 set(UCODEC_SW_DEPS_PREFIX "" CACHE PATH
     "Extracted dev tree fallback (dpkg-deb -x), e.g. ~/work/sw-deps")
 set(_sw_prefix_inc "")
@@ -204,6 +214,9 @@ if(UCODEC_SW_DEPS_PREFIX)
     list(APPEND _sw_prefix_inc ${UCODEC_SW_DEPS_PREFIX}/usr/include)
     list(APPEND _sw_prefix_lib ${UCODEC_SW_DEPS_PREFIX}/usr/lib/x86_64-linux-gnu)
 endif()
+# x264/x265 are only needed by the GPL companion plugin; the core must
+# configure and build without them (UCODEC_BUILD_26X_PLUGIN=OFF, or no
+# dev package installed).
 find_path(X264_INCLUDE_DIR x264.h HINTS ${_sw_prefix_inc})
 find_library(X264_LIBRARY x264 HINTS ${_sw_prefix_lib})
 find_path(X265_INCLUDE_DIR x265.h HINTS ${_sw_prefix_inc})
@@ -212,26 +225,21 @@ find_path(VPX_INCLUDE_DIR vpx/vpx_encoder.h HINTS ${_sw_prefix_inc})
 find_library(VPX_LIBRARY vpx HINTS ${_sw_prefix_lib})
 find_path(DAV1D_INCLUDE_DIR dav1d/dav1d.h HINTS ${_sw_prefix_inc})
 find_library(DAV1D_LIBRARY dav1d HINTS ${_sw_prefix_lib})
-if(NOT X264_INCLUDE_DIR OR NOT X264_LIBRARY OR NOT X265_INCLUDE_DIR OR
-   NOT X265_LIBRARY OR NOT VPX_INCLUDE_DIR OR NOT VPX_LIBRARY OR
+if(NOT VPX_INCLUDE_DIR OR NOT VPX_LIBRARY OR
    NOT DAV1D_INCLUDE_DIR OR NOT DAV1D_LIBRARY)
     message(FATAL_ERROR
-        "ucodec: x264/x265/libvpx/dav1d dev files are required "
-        "(libx264-dev libx265-dev libvpx-dev libdav1d-dev, or set "
+        "ucodec: libvpx/dav1d dev files are required "
+        "(libvpx-dev libdav1d-dev, or set "
         "UCODEC_SW_DEPS_PREFIX to an extracted dpkg tree). "
-        "Found X264=${X264_INCLUDE_DIR}/${X264_LIBRARY} "
-        "X265=${X265_INCLUDE_DIR}/${X265_LIBRARY} "
-        "VPX=${VPX_INCLUDE_DIR}/${VPX_LIBRARY} "
+        "Found VPX=${VPX_INCLUDE_DIR}/${VPX_LIBRARY} "
         "DAV1D=${DAV1D_INCLUDE_DIR}/${DAV1D_LIBRARY}")
 endif()
 target_include_directories(ucodec_objects PRIVATE
-    ${X264_INCLUDE_DIR} ${X265_INCLUDE_DIR} ${VPX_INCLUDE_DIR}
-    ${DAV1D_INCLUDE_DIR})
+    ${VPX_INCLUDE_DIR} ${DAV1D_INCLUDE_DIR})
 list(APPEND UCODEC_RUNTIME_LIBS
-    ${X264_LIBRARY} ${X265_LIBRARY} ${VPX_LIBRARY} ${DAV1D_LIBRARY})
-message(STATUS "ucodec: direct SW engines compiled in "
-               "(x264=${X264_LIBRARY} x265=${X265_LIBRARY} "
-               "vpx=${VPX_LIBRARY} dav1d=${DAV1D_LIBRARY})")
+    ${VPX_LIBRARY} ${DAV1D_LIBRARY})
+message(STATUS "ucodec: direct SW decode engines compiled in "
+               "(vpx=${VPX_LIBRARY} dav1d=${DAV1D_LIBRARY})")
 
 # Software engine tails: OpenH264 (h264 decode), libde265 (hevc
 # decode) and SVT-AV1 (av1 encode). These are required: each software
@@ -281,6 +289,54 @@ message(STATUS "ucodec: direct software engine tails compiled in "
                "(openh264=${OPENH264_LIBRARY} de265=${DE265_LIBRARY} "
                "svt-av1=${SVT_AV1_LIBRARY})")
 
+# E3: GPL companion plugin (x264/x265 software encoders).
+# The LGPL core never links x264/x265. This module is a separate shared
+# object with its own NEEDED entries, installed under
+# <libdir>/ucodec/plugins and dlopen'd only when present. Absent plugin:
+# the codec rows keep refusing honestly (registry placeholder).
+if(UCODEC_BUILD_26X_PLUGIN)
+    if(NOT X264_INCLUDE_DIR OR NOT X264_LIBRARY OR
+       NOT X265_INCLUDE_DIR OR NOT X265_LIBRARY)
+        message(WARNING
+            "ucodec: libx264/libx265 dev files not found; "
+            "the GPL companion plugin (ucodec-26x) is not built. "
+            "Found X264=${X264_INCLUDE_DIR}/${X264_LIBRARY} "
+            "X265=${X265_INCLUDE_DIR}/${X265_LIBRARY}")
+    else()
+        find_package(Threads REQUIRED)
+        add_library(ucodec_26x MODULE
+            src/plugin/x26x_plugin.cpp
+            src/sw/x264_encoder.cpp
+            src/sw/x265_encoder.cpp
+            src/common/log.cpp
+        )
+        set_target_properties(ucodec_26x PROPERTIES
+            OUTPUT_NAME ucodec-26x
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins"
+            CXX_VISIBILITY_PRESET hidden
+            C_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ucodec_26x.map"
+        )
+        target_link_options(ucodec_26x PRIVATE
+            "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/ucodec_26x.map")
+        target_include_directories(ucodec_26x PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${X264_INCLUDE_DIR} ${X265_INCLUDE_DIR}
+        )
+        target_link_libraries(ucodec_26x PRIVATE
+            ${X264_LIBRARY} ${X265_LIBRARY} Threads::Threads)
+        target_link_directories(ucodec_26x PRIVATE ${_sw_prefix_lib})
+        message(STATUS "ucodec: GPL companion plugin enabled "
+                       "(x264=${X264_LIBRARY} x265=${X265_LIBRARY})")
+        install(TARGETS ucodec_26x
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/ucodec/plugins
+            COMPONENT gpl
+        )
+    endif()
+endif()
+
 set_target_properties(ucodec PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
@@ -303,7 +359,7 @@ target_include_directories(ucodec
 
 # Public header is self-contained C; libva and the codec libraries stay
 # PRIVATE: the installed header must compile without them present.
-list(APPEND UCODEC_RUNTIME_LIBS ${LIBVA_LIBRARIES})
+list(APPEND UCODEC_RUNTIME_LIBS ${LIBVA_LIBRARIES} ${CMAKE_DL_LIBS})
 list(APPEND UCODEC_RUNTIME_LINK_DIRS
      ${LIBVA_PC_LIBRARY_DIRS} ${LIBDRM_PC_LIBRARY_DIRS})
 target_link_libraries(ucodec PRIVATE ${UCODEC_RUNTIME_LIBS})
@@ -369,7 +425,6 @@ if(UCODEC_BUILD_FUZZERS)
 endif()
 
 # ---------------------------------------------------------------- install
-include(GNUInstallDirs)
 
 # The probe CLI is not part of the export set: consumers get the two
 # libraries only.
@@ -409,7 +464,7 @@ install(EXPORT ucodecTargets
 )
 
 configure_package_config_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/ucodecConfig.cmake.in
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ucodecConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/ucodecConfig.cmake
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ucodec
 )
@@ -437,9 +492,9 @@ endif()
 file(RELATIVE_PATH UCODEC_PC_PREFIX_REL
      "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
      "${CMAKE_INSTALL_PREFIX}")
-configure_file(packaging/ucodec.pc.in
+configure_file(cmake/ucodec.pc.in
                ${CMAKE_CURRENT_BINARY_DIR}/ucodec.pc @ONLY)
-configure_file(packaging/ucodec-egl.pc.in
+configure_file(cmake/ucodec-egl.pc.in
                ${CMAKE_CURRENT_BINARY_DIR}/ucodec-egl.pc @ONLY)
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/ucodec.pc
@@ -449,11 +504,11 @@ install(FILES
 )
 
 # Debian policy: every binary package ships /usr/share/doc/<pkg>/copyright.
-# debian/copyright (DEP5, dual MIT OR Apache-2.0) serves both packaging
-# paths - CPack installs it explicitly below, debhelper picks it up from
-# the .install files. Package names follow the SONAME major, derived from
-# PROJECT_VERSION_MAJOR (same rule as the SOVERSION target property) - a
-# major bump renames the packages with zero changes on this side.
+# debian/copyright (DEP5, LGPL-3.0-or-later) is installed both by the CMake
+# install rules below (plain `cmake --install`) and by debhelper. Package
+# names follow the SONAME major, derived from PROJECT_VERSION_MAJOR (same
+# rule as the SOVERSION target property) - a major bump renames the packages
+# with zero changes on this side.
 # NB: CMAKE_INSTALL_DOCDIR carries a <PROJECT_NAME> segment - the policy
 # path is <dataroot>/doc/<package-name>, spelled out explicitly here.
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
@@ -464,6 +519,7 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/libucodec-dev
         COMPONENT dev
 )
-
-# ---------------------------------------------------------------- cpack
-include(packaging/CPackDebConfig.cmake)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/debian/copyright
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/ucodec-26x
+        COMPONENT gpl
+)

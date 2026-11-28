@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct SVT-AV1 engine: the av1 software encoder bound to libSvtAv1Enc.
  * Fills the "svt-av1" chain slot (the software tail of the av1 encode

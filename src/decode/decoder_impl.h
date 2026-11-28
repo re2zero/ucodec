@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Internal decoder interfaces. Public API lives in decode/decoder.cpp. */
 #ifndef UCODEC_SRC_DECODE_DECODER_IMPL_H

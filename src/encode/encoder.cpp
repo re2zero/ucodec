@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Public encoder API + hardware-first/software-fallback state machine.
  *
@@ -274,7 +274,6 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
         ucodec::probe_for_session(cfg.render_node.c_str(), cfg.codec, true);
     if (!probe.session_node_rejected && probe.pub.render_node[0])
         cfg.render_node = probe.pub.render_node;
-    enc->cfg = cfg;
 
     const ucodec_codec_caps* caps = ucodec::find_caps(probe.pub, cfg.codec);
     if (!caps) {
@@ -293,6 +292,11 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
         delete enc;
         return UCODEC_ERR_INTERNAL;
     }
+    /* The GPL plugin (x264/x265) receives these through the plugin config;
+     * the core wrappers no longer consult the codec table themselves. */
+    cfg.sw_ll_opts = desc->sw_ll_opts;
+    cfg.sw_rec_opts = desc->sw_rec_opts;
+    enc->cfg = cfg;
 
     if (!cfg.prefer_hw) enc->path_reason = "forced-sw (prefer_hw=0)";
 

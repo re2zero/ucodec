@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 # E2E-1 encode loop (RAM): encode_harness -> IVF -> player_harness
 # validation (frame count / geometry / decodability). No external media

@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2013 Ronald S. Bultje
+// SPDX-FileCopyrightText: 2013 Clément Bœsch
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* 10-bit VP9 quantizer tables (E5d, Profile2): ff_vp9_{dc,ac}_qlookup
  * rows 1 - the quantizer step at a given qindex is bit-depth

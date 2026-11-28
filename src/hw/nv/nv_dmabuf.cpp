@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* NVDEC dma-buf export. See nv_dmabuf.h for the driver constraint that
  * shapes this implementation. Everything here runs under the session's

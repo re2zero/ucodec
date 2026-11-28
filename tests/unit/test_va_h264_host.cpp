@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* E5a host-layer gate (machine-independent): the VLD host pieces the
  * direct VA decoder rides - NAL split, SPS/PPS/slice header parsing,

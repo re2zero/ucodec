@@ -1,14 +1,17 @@
-ucodec is dual-licensed under
+ucodec is licensed under the GNU Lesser General Public License,
+version 3, or (at your option) any later version (LGPL-3.0-or-later).
 
-    Apache License, Version 2.0, or
-    the MIT license
+Full license texts are distributed in:
 
-at your option, i.e. each copy of this work may be used under the terms of
-either license, at the licensee's choice. Full license texts:
+    LICENSES/LGPL-3.0-or-later.txt
+    LICENSES/GPL-3.0-or-later.txt
 
-    LICENSES/Apache-2.0.txt
-    LICENSES/MIT.txt
+The LGPL-3.0 incorporates the terms and conditions of GPL-3.0; the
+GPL-3.0 text is included for completeness.
+
+Portions of src/parse/ are derived from FFmpeg n6.1
+(LGPL-2.1-or-later); see NOTICE for the upstream attribution.
 
 Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in this work by you shall be dual-licensed as
-above, without any additional terms or conditions.
+submitted for inclusion in this work by you shall be licensed under
+LGPL-3.0-or-later, without any additional terms or conditions.

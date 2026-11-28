@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2012-2013 Guillaume Martres
+// SPDX-FileCopyrightText: 2012-2013 Gildas Cocherel
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* HEVC decoded picture buffer + RPS engine + reference list
  * construction + output policy (E5b host layer). A faithful port of

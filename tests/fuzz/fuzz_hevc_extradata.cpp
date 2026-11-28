@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* libFuzzer target: the libde265 engine's create-time shape gate. The
  * input is an extradata blob: hvcC (22-byte header + arrays), Annex-B

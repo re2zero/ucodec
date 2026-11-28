@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* NVENC/NVDEC path tests. All tests skip when the GPU or build does not
  * provide NVENC (probe bit 0), so the suite is green on VAAPI-only and

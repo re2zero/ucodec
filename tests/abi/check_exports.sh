@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 ucodec project contributors
 # P2-1 ABI gate: the dynamic symbol table of the two shipped libraries is
 # exactly the public C surface. Any leaked C++ symbol (ucodec::*, vtables,

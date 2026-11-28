@@ -4,34 +4,77 @@ Source: local build from this source tree
 
 Files: *
 Copyright: 2026 ucodec project contributors
-License: MIT OR Apache-2.0
- This work is dual-licensed: at your option it may be used under the
- terms of the MIT license (full text below) or the Apache License,
- Version 2.0 (/usr/share/common-licenses/Apache-2.0).
+License: LGPL-3.0-or-later
+ This library is free software; you can redistribute it and/or modify it
+ under the terms of the GNU Lesser General Public License as published by
+ the Free Software Foundation; either version 3 of the License, or (at
+ your option) any later version.
  .
- The complete license texts are also distributed in the source tree:
- LICENSES/MIT.txt and LICENSES/Apache-2.0.txt.
+ This library is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser
+ General Public License for more details.
  .
- License: MIT
-  Permission is hereby granted, free of charge, to any person obtaining a
-  copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-  .
-  The above copyright notice and this permission notice shall be included
-  in all copies or substantial portions of the Software.
-  .
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-  CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ On Debian systems, the complete text is in
+ /usr/share/common-licenses/LGPL-3. The source tree also carries
+ LICENSES/LGPL-3.0-or-later.txt and LICENSES/GPL-3.0-or-later.txt.
+
+Files: src/plugin/x26x_plugin.cpp src/ucodec_26x.map
+Copyright: 2026 ucodec project contributors
+License: GPL-3.0-or-later
+Comment: Built into ucodec-26x, which links libx264/libx265
+ (GPL-2.0-or-later). The combined plugin binary is GPL-3.0-or-later;
+ the core libucodec library remains LGPL-3.0-or-later.
+
+Files: src/parse/h264_ps.* src/parse/h264_slice.* src/parse/h264_dpb.*
+Copyright: 2003 Michael Niedermayer
+ 2026 ucodec project contributors
+License: LGPL-3.0-or-later
+Comment: Derived from FFmpeg n6.1 libavcodec/h264_ps.c, h264_slice.c
+ and h264_refs.c (LGPL-2.1-or-later); see NOTICE.
+
+Files: src/parse/hevc_ps.* src/parse/hevc_slice.* src/parse/hevc_dpb.*
+Copyright: 2012-2013 Guillaume Martres
+ 2012-2013 Mickael Raulet
+ 2012-2013 Gildas Cocherel
+ 2012-2013 Wassim Hamidouche
+ 2013 Vittorio Giovara
+ 2026 ucodec project contributors
+License: LGPL-3.0-or-later
+Comment: Derived from FFmpeg n6.1 libavcodec/hevc_ps.c, hevcdec.c and
+ hevc_refs.c (LGPL-2.1-or-later); see NOTICE.
+
+Files: src/parse/vp9_frame.* src/parse/vp9_refs.h src/parse/vp9_qlookup10.h
+Copyright: 2013 Ronald S. Bultje
+ 2013 Clément Bœsch
+ 2026 ucodec project contributors
+License: LGPL-3.0-or-later
+Comment: Derived from FFmpeg n6.1 libavcodec/vp9.c and vp9data.c
+ (LGPL-2.1-or-later); see NOTICE.
+
+Files: src/parse/extradata.*
+Copyright: 2007 Benoit Fouet
+ 2015 Anton Khirnov
+ 2026 ucodec project contributors
+License: LGPL-3.0-or-later
+Comment: Derived from FFmpeg n6.1 h264/hevc_mp4toannexb_bsf.c
+ (LGPL-2.1-or-later); see NOTICE.
 
 Files: debian/*
 Copyright: 2026 ucodec project contributors
-License: MIT OR Apache-2.0
+License: LGPL-3.0-or-later
+
+License: GPL-3.0-or-later
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the
+ Free Software Foundation, either version 3 of the License, or (at your
+ option) any later version.
+ .
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
+ Public License for more details.
+ .
+ On Debian systems, the complete text is in
+ /usr/share/common-licenses/GPL-3. The source tree also carries
+ LICENSES/GPL-3.0-or-later.txt.

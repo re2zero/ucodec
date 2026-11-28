@@ -144,6 +144,11 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
     RTX 5090 实测 AV1 Main 8/10-bit，TD-32 已关闭）。
   - x264 与 H.264 10-bit 不在契约：h264 的 10-bit 创建整体
     `UNSUPPORTED`。
+  - **x264/x265 来自可选 GPL 插件**（`ucodec-26x`）。未安装插件
+    （或 ABI 不匹配）时，h264/hevc 的软件编码槽不可用：硬件不可用且
+    允许软回退的创建返回 `UNSUPPORTED`，`get_path_reason()` 注明
+    `ucodec-26x`；已安装时行为与内置引擎一致。插件是显式安装选择，
+    加载它使组合进程成为 GPL-3.0-or-later。
 - 8-bit 会话拒绝 P010/YUV420P10；10-bit 会话拒绝 YUV420P/NV12。
 
 ### DMA-BUF 输入

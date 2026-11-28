@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2013 Ronald S. Bultje
+// SPDX-FileCopyrightText: 2013 Clément Bœsch
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* VP9 reference ring (E5c host layer): the 8 refreshable slots
  * (FFmpeg VP9SharedContext->refs[]) with the refresh-frame semantics

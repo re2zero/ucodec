@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2003 Michael Niedermayer
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* H.264 sequence/picture parameter set parsing (E5 host layer). A
  * faithful port of the FFmpeg n6.1 h264_ps semantics (reference

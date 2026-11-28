@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Engine registry (E0, docs/DESIGN-ENGINES.md): one row per engine slot
  * the create-time chains can fill. The codec table's per-row

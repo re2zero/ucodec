@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* NVENC/NVDEC discovery trials (internal). Mirror of probe.h's VAAPI
  * trials for the CUDA path; fills the nvenc/nvdec bits of every

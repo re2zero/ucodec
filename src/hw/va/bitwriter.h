@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* CAVLC bit writer for the self-generated H.264/HEVC headers (E4):
  * SPS/PPS/VPS and packed slice headers. u/se/gleb follow the H.264

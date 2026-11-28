@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
 usr/include/ucodec/*.h
 usr/lib/*/libucodec.so
 usr/lib/*/libucodec-egl.so

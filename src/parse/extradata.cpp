@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2007 Benoit Fouet
+// SPDX-FileCopyrightText: 2015 Anton Khirnov
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* MP4 -> Annex-B conversion (see extradata.h). Every branch mirrors
  * the FFmpeg n6.1 h264/hevc_mp4toannexb filters - the byte-level

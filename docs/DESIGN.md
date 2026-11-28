@@ -1,6 +1,6 @@
 # ucodec 设计（当前状态）
 
-> 状态：**当前有效（2026-11-25，0.3.2）**。
+> 状态：**当前有效（2026-11-28，0.3.2）**。
 > 本文只描述现有实现与已定不变式，不记录历史批次、旧分支或旧版本行为。
 > 历史设计/批次记录已归档到 [docs/archive/](archive/)，**非当前行为依据**。
 > 代码与公共头 `include/ucodec/ucodec.h` 是最终权威；文档与实现冲突时以代码
@@ -9,8 +9,7 @@
 ## 1. 定位
 
 Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP9/AV1 编解码公共库。
-纯 C++17 库体 + C11 公共 API；CMake 构建；CPack 与 debhelper 两条 deb
-打包路径。
+纯 C++17 库体 + C11 公共 API；CMake 构建；debhelper 标准 Debian 出包。
 
 目标平台：deepin/UOS（X11 与 Wayland 采集/会话环境），当前验证 fleet
 为 Linux x86-64。
@@ -167,16 +166,22 @@ codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）�
 ## 7. 构建与打包
 
 - CMake 3.16+，C++17；默认 `RelWithDebInfo`。
-- 依赖：libva、libdrm、EGL、GLESv2；x264、x265、libvpx、dav1d、
-  OpenH264、libde265、SVT-AV1（当前均为硬依赖）。
+- 依赖：libva、libdrm、EGL、GLESv2；libvpx、dav1d、OpenH264、libde265、
+  SVT-AV1（硬依赖）。x264/x265 只由独立的 GPL 插件目标
+  `ucodec_26x` 使用，核心库不链接它们；找不到 x264/x265 开发文件时
+  核心仍可配置构建（`-DUCODEC_BUILD_26X_PLUGIN=OFF`）。
 - 可选：`-DUCODEC_ENABLE_NVENC=ON` 编入 NVENC/NVDEC（驱动库仍 dlopen）。
 - 门禁开关：`UCODEC_WERROR`、`UCODEC_ENABLE_ASAN`、
   `UCODEC_BUILD_TESTS/EXAMPLES`。
 - 包：`libucodec0`（libucodec.so + libucodec-egl.so + ucodec-probe）、
-  `libucodec-dev`（头 + CMake config + 未版本化链接）。包名由 SONAME
-  major 推导；当前 major = 0。
+  `libucodec-dev`（头 + CMake config + 未版本化链接）、
+  `ucodec-26x`（可选 GPL x264/x265 插件，装到
+  `<libdir>/ucodec/plugins/`）。后续插件沿用
+  `ucodec-<family>` / `libucodec-<family>.so` 命名；加载器按目录扫描，
+  不绑定固定模块名。包名由 SONAME major 推导；当前 major = 0。
 - 核心库 `NEEDED`：libva/libva-drm + 直链编解码库 + C++ 运行库；不得出现
-  EGL/GLESv2 或任何 `libav*`。EGL 只在 `libucodec-egl.so`。
+  EGL/GLESv2、任何 `libav*` 或 libx264/libx265。EGL 只在
+  `libucodec-egl.so`；x264/x265 只在 `libucodec-26x.so`。
 
 ## 8. 已知限制（当前）
 
@@ -194,7 +199,9 @@ codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）�
   `ucodec_decoder_get_color_info` 提供（见 API.md）。HDR10 静态元数据
   编码只有 x265 / SVT-AV1 / VAAPI h264/hevc 支持；x264、libvpx、NVENC
   （SDK 12.1）返回 `UNSUPPORTED`。VP9 in-band 只有 `color_space` 枚举。
-- 默认构建直链 GPL 的 x264/x265；GPL-free 构建开关尚未落地。
+- 核心库是 LGPL-3.0-or-later，不链 x264/x265；H.264/HEVC 软件编码需
+  可选 GPL 插件 `ucodec-26x`，未安装时对应链位返回 `UNSUPPORTED`
+  并在原因中指明包名。加载插件使组合进程成为 GPL-3.0-or-later。
 - `parse/` 的 H.264/HEVC/VP9 解析为 FFmpeg n6.1 语义移植，provenance/许可
   审计未完成。
 

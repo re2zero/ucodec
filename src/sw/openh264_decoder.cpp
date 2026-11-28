@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct OpenH264 engine: the h264 software decoder bound to Cisco
  * OpenH264 instead of libavcodec's native decoder. Fills the

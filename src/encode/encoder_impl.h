@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Internal encoder interfaces. Public API lives in encode/encoder.cpp. */
 #ifndef UCODEC_SRC_ENCODE_ENCODER_IMPL_H
@@ -58,6 +58,12 @@ struct EncConfig {
      * carried into a P1-3 software rebuild so the resumed session keeps
      * the requested preset / lookahead / thread shape. */
     SwTuning sw_tuning{};
+    /* Codec-row preset/tune option lists (flat key/value, nullptr-
+     * terminated). Filled by the public create path from the codec table
+     * so the optional GPL plugin (x264/x265) does not need the core's
+     * table. Non-owning pointers to static arrays. */
+    const char* const* sw_ll_opts = nullptr;
+    const char* const* sw_rec_opts = nullptr;
 };
 
 class IEncoderImpl {

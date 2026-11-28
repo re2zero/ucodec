@@ -5,22 +5,26 @@
 Linux 硬件优先、软件自动回退的 **H.264/HEVC/VP9/AV1 编解码公共库**。
 纯 C++17 库体 + C11 公共 API，CMake 构建，deb 出包。
 
-当前版本：**0.3.2**。仓库状态：仅 `main` 分支（无其它分支、标签或远程）。
+当前版本：**0.3.2**。仓库状态：`main` 跟踪 `origin/main`。
 
 ## 许可证
 
-一方代码按接收方选择以 **MIT OR Apache-2.0** 双许可使用：
+本项目按 **GNU Lesser General Public License, version 3 or later**
+（**LGPL-3.0-or-later**）发布：
 
-- [LICENSES/MIT.txt](LICENSES/MIT.txt)
-- [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+- [LICENSE](LICENSE)
+- [LICENSES/LGPL-3.0-or-later.txt](LICENSES/LGPL-3.0-or-later.txt)
+- [LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt)（LGPL-3.0 引用）
 
-全部一方源文件带 SPDX 头；许可全文存放于 `LICENSES/` 目录
-（REUSE 规范方式）。
+全部源文件带 SPDX 头；`src/parse/` 部分派生自 FFmpeg n6.1
+（LGPL-2.1-or-later），上游版权见 [NOTICE](NOTICE)。
 
-**依赖现实（工程梳理，非法律意见）：** 默认构建直链 GPL-2+ 的
-x264/x265，组合二进制实质为 GPL-2+。计划中的 `UCODEC_ENABLE_GPL=OFF`
-构建开关**尚未落地**；在落地前，不得把默认产物描述为 MIT/Apache-only。
-详见[开源合规摘要](#开源合规摘要工程梳理非法律意见)。
+**产物许可现实（工程梳理，非法律意见）：** 核心 `libucodec` 共享库是
+LGPL-3.0-or-later，**不直链 x264/x265**。GPL-2+ 的 x264/x265 编码器放在
+独立的 `ucodec-26x` 插件包里，只有安装后核心才会 `dlopen` 它。
+加载该插件会使组合进程成为 **GPL-3.0-or-later**；不安装时，
+H.264/HEVC 软件编码诚实返回 `UNSUPPORTED`。详见
+[开源合规摘要](#开源合规摘要工程梳理非法律意见)。
 
 ## 架构
 
@@ -47,8 +51,8 @@ codec 自动选最佳；显式节点不可用会如实记录并拒绝，不静�
 
 | Codec | 编码 | 解码 |
 |---|---|---|
-| H.264 | VAAPI 8-bit、NVENC 8-bit、x264 8-bit | VAAPI 8-bit 渐进、NVDEC 8/10-bit、OpenH264 8-bit |
-| HEVC | VAAPI Main/Main10 8/10-bit、NVENC 8/10-bit、x265 8/10-bit | VAAPI Main/Main10 8/10-bit、NVDEC 8/10-bit、libde265 8/10-bit |
+| H.264 | VAAPI 8-bit、NVENC 8-bit、x264 8-bit（GPL 插件） | VAAPI 8-bit 渐进、NVDEC 8/10-bit、OpenH264 8-bit |
+| HEVC | VAAPI Main/Main10 8/10-bit、NVENC 8/10-bit、x265 8/10-bit（GPL 插件） | VAAPI Main/Main10 8/10-bit、NVDEC 8/10-bit、libde265 8/10-bit |
 | VP9 | libvpx Profile0/2 8/10-bit（NVENC 无 VP9 编码） | VAAPI P0 8-bit / P2 10-bit、NVDEC 8/10-bit、libvpx 8/10-bit |
 | AV1 | NVENC 8/10-bit、SVT-AV1 8/10-bit | NVDEC 8/10-bit、dav1d 8/10-bit |
 
@@ -63,16 +67,18 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 ## 技术栈与迁移性
 
 - 语言：C++17（库内部）/ C11（公共头）
-- 构建：CMake，组件化安装，双 deb 打包路径（见下）
+- 构建：CMake，组件化安装，标准 Debian 打包（见下）
 - **不依赖 FFmpeg / libavcodec / libavformat / libavutil。**
   每个链位都是直调引擎：
   - VA-API VLD 解码 H.264 / HEVC / VP9，直调 VA 编码 H.264 / HEVC
     （`src/hw/va/`）；
   - NVENC / NVDEC 经驱动 SDK，运行时 dlopen（可选构建，
     `src/hw/nv/`）；
-  - 上游软件引擎：x264 / x265 编码、SVT-AV1 编码、OpenH264 /
-    libde265 解码、libvpx VP9 编解、dav1d AV1 解码（`src/sw/`）。
-  库直接链接上述编解码库；仅 libva / libdrm / EGL / GLESv2 不进公共头。
+  - 上游软件引擎：SVT-AV1 编码、OpenH264 / libde265 解码、libvpx VP9
+    编解、dav1d AV1 解码（`src/sw/`）；x264 / x265 编码在独立的 GPL
+    插件里（`src/plugin/`），安装 `ucodec-26x` 后运行时加载。
+  核心库直接链接上述非 GPL 编解码库；仅 libva / libdrm / EGL / GLESv2
+  不进公共头。
 - 能力位只声明有直调引擎的形状：VA-API VP9 / AV1 编码与 VA-API AV1
   解码不提供（无直调引擎），链自动落到 NVENC / 软件，probe 如实报 0。
   缺口与解锁硬件条件登记在 [docs/TECH-DEBT.md](docs/TECH-DEBT.md)。
@@ -84,10 +90,11 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 
 | 面 | 状态 |
 |---|---|
-| 本库一方代码 | MIT OR Apache-2.0 双许可 |
-| 依赖许可证 | libva / libdrm：MIT。libvpx / dav1d / OpenH264 / SVT-AV1：BSD 系。libde265：LGPL-3+。**x264 / x265 为 GPL-2+；直链它们使默认组合二进制实质为 GPL-2+。** |
-| GPL-free 构建 | **尚未提供。** 计划增加 `UCODEC_ENABLE_GPL=OFF` / `UCODEC_ENABLE_LGPL=OFF`；落地前默认包不是 MIT/Apache-only。 |
-| Provenance | `src/parse/` 部分文件在源码注释中自述为 FFmpeg n6.1 的 port/verbatim 表，SPDX 目前写 MIT OR Apache-2.0。对外声称 clean-room 重许可前必须完成 provenance/许可审计。 |
+| 本库一方代码 | LGPL-3.0-or-later |
+| 依赖许可证 | libva / libdrm：MIT。libvpx / dav1d / OpenH264 / SVT-AV1：BSD 系。libde265：LGPL-3+。**x264 / x265 为 GPL-2+，只由独立的 `ucodec-26x` 插件链接；核心 `libucodec` 对它们没有链接期依赖。** |
+| LGPL 构建 | **已提供。** 核心可在无 x264/x265 时构建安装（`-DUCODEC_BUILD_26X_PLUGIN=OFF`，关闭测试）；`readelf -d libucodec.so` 无 x264/x265 NEEDED 项。GPL 编码器通过 `ucodec-26x` 包按需安装。 |
+| 插件 ABI | `src/engine/plugin_api.h`（ABI v1，符号 `ucodec_plugin_entries_v1`）。加载器扫描 `UCODEC_PLUGIN_PATH`、`<libdir>/ucodec/plugins` 与构建树 `plugins/`；缺失或 ABI 不匹配的插件会被跳过，`x264`/`x265` 行以 `UNSUPPORTED` + 原因诚实拒绝。加载 GPL 插件会使组合进程成为 GPL-3.0-or-later。 |
+| Provenance | 经代码比对确认 `src/parse/` 是 FFmpeg n6.1 派生（H.264/HEVC/VP9 解析与 MP4→AnnexB），上游版权见 `NOTICE`；按 LGPL-3.0-or-later 分发；零 FFmpeg 来源的重写见 P0-5。 |
 | 专利池 | H.264：中（单一池、约 $0.20/台、年首 10 万台免、核心专利到期中）；HEVC：**高**（三池叠加、无免费内容豁免，商用前需 FTO）；AV1：免版税池（AOMedia）；MP4 容器：低（MPEG-4 Systems 专利基本到期——且本库不含复用器） |
 | deb | 每个 binary 包均带 `/usr/share/doc/<pkg>/copyright` |
 
@@ -95,7 +102,7 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # GBM/EGL 可用时 35 项；硬件腿诚实 SKIP
+cd build && ctest        # GBM/EGL 可用时 37 项；硬件腿诚实 SKIP
 ```
 
 门禁：默认 / NVENC+Werror / ASan 构建（测试数随构建形状变化）；
@@ -110,28 +117,22 @@ soak 长稳（fd/RSS 漂移双门禁）；性能门禁 1080p ≥ 60 FPS；ABI �
 
 ## 打包（deb）
 
-双路径、同一载荷：
+标准 Debian 打包（debhelper / dpkg）：
 
-1. 快捷 — CPackDeb：
-
-   ```bash
-   cd build && cpack
-   # -> libucodec0 / libucodec-dev 两个 deb
-   ```
-
-2. 标准 — debhelper / dpkg：
-
-   ```bash
-   dpkg-buildpackage -us -uc -b
-   # -> 两个 deb 生成在源码树旁
-   ```
+```bash
+dpkg-buildpackage -us -uc -b
+# -> libucodec0 / libucodec-dev 两个 deb 生成在源码树旁
+```
 
 包：`libucodec0`（运行时：`libucodec.so`、零拷贝 `libucodec-egl.so`
 辅助、`ucodec-probe` CLI）· `libucodec-dev`（头文件 + CMake
-`find_package(ucodec)` config 与导入目标 + `pkg-config` 文件）。EGL 辅助
-仍是独立 `.so`（核心库不链 EGL/GLESv2），随同一运行时包发布。纯 C
-消费者可用 `cc app.c $(pkg-config --cflags --libs ucodec)` 构建；两个
-共享库只导出公共 C 符号（隐藏默认可见性 + 链接器版本脚本）。
+`find_package(ucodec)` config 与导入目标 + `pkg-config` 文件）·
+`ucodec-26x`（可选 GPL x264/x265 插件，装到
+`/usr/lib/<triplet>/ucodec/plugins/`）。`libucodec0` 只 `Suggests`
+该插件，默认安装保持 LGPL。EGL 辅助仍是独立 `.so`（核心库不链
+EGL/GLESv2），随同一运行时包发布。纯 C 消费者可用
+`cc app.c $(pkg-config --cflags --libs ucodec)` 构建；两个共享库只导出
+公共 C 符号（隐藏默认可见性 + 链接器版本脚本）。
 
 binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
 `libucodec0`。未来主版本升级是刻意发布决策，需同步 Debian 包名
@@ -172,8 +173,10 @@ binary 包名跟 SONAME 主版本走：当前 major = **0**，运行时包即
   帧线程会缓冲若干张图，最低延迟请传 `1`（见 API.md）。AV1 录屏档位
   （SVT-AV1 随机访问）既非实时也不省内存——16 核桌面 1080p 约 1.4 GB /
   12 fps（TECH-DEBT TD-34）。
-- 默认构建直链 GPL x264/x265；GPL-free 构建开关尚未落地。
-- `src/parse/` provenance/许可审计未完成。
+- 核心库是 LGPL-3.0-or-later，不链 x264/x265。H.264/HEVC 软件编码需要
+  可选的 GPL `ucodec-26x` 插件；未安装时对应链位返回 `UNSUPPORTED`
+  并在原因里指明包名。加载插件会使组合进程成为 GPL-3.0-or-later。
+- `src/parse/` 派生自 FFmpeg n6.1；clean-room 重写见 P0-5。
 
 ## 文档
 

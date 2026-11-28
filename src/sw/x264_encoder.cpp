@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct x264 engine (E2, DESIGN-ENGINES.md section 5): the h264 SW
  * encoder bound to upstream x264. Fills the "x264" chain slot; the
@@ -38,7 +38,6 @@
  * unchanged. */
 #include "../encode/encoder_impl.h"
 
-#include "../common/codec_table.h"
 #include "../common/uc_log.h"
 #include "sw_profile.h"
 
@@ -60,7 +59,6 @@ public:
         : cfg_(cfg), bitrate_(cfg.bitrate) {}
 
     ucodec_status init(std::string* reason) {
-        desc_ = find_codec(cfg_.codec);
         if (cfg_.codec != "h264") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "x264 engine serves h264 only");
@@ -90,8 +88,8 @@ public:
          * strings the wrapper feeds through av_opt. */
         const char* preset = nullptr;
         const char* tune = nullptr;
-        const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
-                                                : desc_->sw_rec_opts;
+        const char* const* o = cfg_.low_latency ? cfg_.sw_ll_opts
+                                                : cfg_.sw_rec_opts;
         for (; o && *o; o += 2) {
             if (std::strcmp(o[0], "preset") == 0) preset = o[1];
             if (std::strcmp(o[0], "tune") == 0) tune = o[1];
@@ -451,7 +449,6 @@ private:
     }
 
     EncConfig cfg_;
-    const CodecDesc* desc_ = nullptr;
     x264_param_t params_{};
     x264_t* encoder_ = nullptr;
     bool opened_ = false;

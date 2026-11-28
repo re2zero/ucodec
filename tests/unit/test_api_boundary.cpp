@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Public API boundary: NULL pointers, bad configs, use-after-destroy.
  * Everything must return UCODEC_ERR_INVALID_ARG - never segfault. */

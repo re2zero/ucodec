@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct VAAPI H.264 encoder (E4 landed, docs/DESIGN-ENGINES.md
  * section 5.9): vaCreateConfig/Context + self-generated SPS/PPS

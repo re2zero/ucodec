@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct dav1d engine (E2, DESIGN-ENGINES.md section 5): the AV1
  * decoder bound to upstream dav1d. Fills the "dav1d" chain slot; the

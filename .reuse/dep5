@@ -3,18 +3,22 @@ Upstream-Name: ucodec
 
 Files: *
 Copyright: 2026 ucodec project contributors
-License: MIT OR Apache-2.0
+License: LGPL-3.0-or-later
 
-Files: LICENSES/MIT.txt
+Files: LICENSES/LGPL-3.0-or-later.txt
+Copyright: 2007 Free Software Foundation, Inc.
+License: LGPL-3.0-or-later
+Comment: canonical license text
+
+Files: LICENSES/GPL-3.0-or-later.txt
+Copyright: 2007 Free Software Foundation, Inc.
+License: GPL-3.0-or-later
+Comment: canonical GPL-3.0 text incorporated by LGPL-3.0
+
+Files: src/plugin/x26x_plugin.cpp src/ucodec_26x.map
 Copyright: 2026 ucodec project contributors
-License: MIT
-Comment: canonical license text
-
-Files: LICENSES/Apache-2.0.txt
-Copyright: 2000-2026 The Apache Software Foundation
-License: Apache-2.0
-Comment: canonical license text
+License: GPL-3.0-or-later
 
 Files: debian/*
 Copyright: 2026 ucodec project contributors
-License: MIT OR Apache-2.0
+License: LGPL-3.0-or-later

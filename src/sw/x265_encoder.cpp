@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Direct x265 engine (E2, DESIGN-ENGINES.md section 5): the hevc SW
  * encoder bound to upstream x265. Fills the "x265" chain slot; the
@@ -53,7 +53,6 @@
  * reorders pictures (bf=0 on low latency), so dts == pts is unchanged. */
 #include "../encode/encoder_impl.h"
 
-#include "../common/codec_table.h"
 #include "../common/uc_log.h"
 #include "sw_profile.h"
 
@@ -75,7 +74,6 @@ public:
         : cfg_(cfg), bitrate_(cfg.bitrate) {}
 
     ucodec_status init(std::string* reason) {
-        desc_ = find_codec(cfg_.codec);
         if (cfg_.codec != "hevc") {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "x265 engine serves hevc only");
@@ -115,8 +113,8 @@ public:
         api_->param_default(p);
         const char* preset = nullptr;
         const char* tune = nullptr;
-        const char* const* o = cfg_.low_latency ? desc_->sw_ll_opts
-                                                : desc_->sw_rec_opts;
+        const char* const* o = cfg_.low_latency ? cfg_.sw_ll_opts
+                                                : cfg_.sw_rec_opts;
         for (; o && *o; o += 2) {
             if (std::strcmp(o[0], "preset") == 0) preset = o[1];
             if (std::strcmp(o[0], "tune") == 0) tune = o[1];
@@ -132,7 +130,7 @@ public:
             return false;
         }
         /* Row-specific knobs (b-pyramid and friends) after the preset. */
-        for (o = cfg_.low_latency ? desc_->sw_ll_opts : desc_->sw_rec_opts;
+        for (o = cfg_.low_latency ? cfg_.sw_ll_opts : cfg_.sw_rec_opts;
              o && *o; o += 2) {
             if (std::strcmp(o[0], "preset") == 0 ||
                 std::strcmp(o[0], "tune") == 0)
@@ -645,7 +643,6 @@ private:
     }
 
     EncConfig cfg_;
-    const CodecDesc* desc_ = nullptr;
     const x265_api* api_ = nullptr;
     x265_param* params_ = nullptr; /* param_alloc'd, param_free'd */
     x265_encoder* encoder_ = nullptr;

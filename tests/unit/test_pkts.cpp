@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Packet-format glue tests (B2): UCODEC_PKTS_LENGTH_PREFIXED sessions
  * turn MP4/Matroska per-sample packets into decodable streams through

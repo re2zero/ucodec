@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* Embedded known-good bitstreams: used for probe trial-decode (a valid
  * stream is needed at runtime) and shared with unit tests. Committed

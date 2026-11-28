@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* libFuzzer target: VP9 frame framing + uncompressed header. A packet
  * may be a superframe; the state persists across the frames of one

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* VA surface -> dma-buf export used by the direct decoders. Kept
  * separate from the VA engines so the flattening rules and the fd

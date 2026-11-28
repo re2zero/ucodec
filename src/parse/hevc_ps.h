@@ -1,4 +1,8 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2012-2013 Guillaume Martres
+// SPDX-FileCopyrightText: 2012-2013 Mickael Raulet
+// SPDX-FileCopyrightText: 2012-2013 Gildas Cocherel
+// SPDX-FileCopyrightText: 2013 Vittorio Giovara
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* HEVC sequence/picture parameter set parsing (E5b host layer). A
  * faithful port of the FFmpeg n6.1 hevc_ps.c semantics (reference

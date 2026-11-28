@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2013 Ronald S. Bultje
+// SPDX-FileCopyrightText: 2013 Clément Bœsch
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* VP9 host-layer syntax (E5c) - see vp9_frame.h. Evidence base:
  * FFmpeg n6.1 vp9.c (decode_frame_header + the segmentation

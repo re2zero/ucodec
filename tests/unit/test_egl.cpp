@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* EGL import tests (S3): allocate a real NV12 dma-buf via GBM, import it
  * through ucodec_egl into an offscreen GLES2 context, sample a pixel, and
