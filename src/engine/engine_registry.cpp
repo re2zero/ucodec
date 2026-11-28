@@ -137,6 +137,7 @@ std::unique_ptr<IDecoderImpl> cuvid_dec_create(const char* id,
 std::unique_ptr<IEncoderImpl> missing_plugin_enc_create(
     const char* id, const EncConfig&, const ProbeDetail&, std::string* reason,
     ucodec_status* status) {
+    notify_plugin_missing(id);
     if (reason)
         *reason = std::string("GPL plugin for '") + (id ? id : "?") +
                   "' is not installed (ucodec-26x)";

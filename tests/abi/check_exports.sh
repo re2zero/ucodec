@@ -36,6 +36,9 @@ ucodec_encoder_set_bitrate
 ucodec_encoder_set_color_info
 ucodec_encoder_set_sw_tuning
 ucodec_format_plane_count
+ucodec_plugin_query
+ucodec_plugin_rescan
+ucodec_plugin_set_missing_cb
 ucodec_probe
 ucodec_probe_last_reason
 ucodec_probe_nodes

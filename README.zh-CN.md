@@ -93,7 +93,7 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 | 本库一方代码 | LGPL-3.0-or-later |
 | 依赖许可证 | libva / libdrm：MIT。libvpx / dav1d / OpenH264 / SVT-AV1：BSD 系。libde265：LGPL-3+。**x264 / x265 为 GPL-2+，只由独立的 `ucodec-26x` 插件链接；核心 `libucodec` 对它们没有链接期依赖。** |
 | LGPL 构建 | **已提供。** 核心可在无 x264/x265 时构建安装（`-DUCODEC_BUILD_26X_PLUGIN=OFF`，关闭测试）；`readelf -d libucodec.so` 无 x264/x265 NEEDED 项。GPL 编码器通过 `ucodec-26x` 包按需安装。 |
-| 插件 ABI | `src/engine/plugin_api.h`（ABI v1，符号 `ucodec_plugin_entries_v1`）。加载器扫描 `UCODEC_PLUGIN_PATH`、`<libdir>/ucodec/plugins` 与构建树 `plugins/`；缺失或 ABI 不匹配的插件会被跳过，`x264`/`x265` 行以 `UNSUPPORTED` + 原因诚实拒绝。加载 GPL 插件会使组合进程成为 GPL-3.0-or-later。 |
+| 插件 ABI | `src/engine/plugin_api.h`（ABI v1，符号 `ucodec_plugin_entries_v1`）。加载器扫描 `UCODEC_PLUGIN_PATH`、`$XDG_DATA_HOME/ucodec/plugins`（或 `~/.local/share/ucodec/plugins`）、`<libdir>/ucodec/plugins` 与构建树 `plugins/`；缺失或 ABI 不匹配的插件会被跳过，`x264`/`x265` 行以 `UNSUPPORTED` + 原因诚实拒绝。`ucodec_plugin_query()` 上报待下载的包名/模块名，`ucodec_plugin_rescan()` 重新扫描新装插件，`ucodec_plugin_set_missing_cb()` 通知应用；库本身不做任何网络 I/O。加载 GPL 插件会使组合进程成为 GPL-3.0-or-later。 |
 | Provenance | 经代码比对确认 `src/parse/` 是 FFmpeg n6.1 派生（H.264/HEVC/VP9 解析与 MP4→AnnexB），上游版权见 `NOTICE`；按 LGPL-3.0-or-later 分发；零 FFmpeg 来源的重写见 P0-5。 |
 | 专利池 | H.264：中（单一池、约 $0.20/台、年首 10 万台免、核心专利到期中）；HEVC：**高**（三池叠加、无免费内容豁免，商用前需 FTO）；AV1：免版税池（AOMedia）；MP4 容器：低（MPEG-4 Systems 专利基本到期——且本库不含复用器） |
 | deb | 每个 binary 包均带 `/usr/share/doc/<pkg>/copyright` |
@@ -102,7 +102,7 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # GBM/EGL 可用时 37 项；硬件腿诚实 SKIP
+cd build && ctest        # GBM/EGL 可用时 38 项；硬件腿诚实 SKIP
 ```
 
 门禁：默认 / NVENC+Werror / ASan 构建（测试数随构建形状变化）；
@@ -128,7 +128,8 @@ dpkg-buildpackage -us -uc -b
 辅助、`ucodec-probe` CLI）· `libucodec-dev`（头文件 + CMake
 `find_package(ucodec)` config 与导入目标 + `pkg-config` 文件）·
 `ucodec-26x`（可选 GPL x264/x265 插件，装到
-`/usr/lib/<triplet>/ucodec/plugins/`）。`libucodec0` 只 `Suggests`
+`/usr/lib/<triplet>/ucodec/plugins/`；`$XDG_DATA_HOME/ucodec/plugins`
+下的用户本地副本也会被发现）。`libucodec0` 只 `Suggests`
 该插件，默认安装保持 LGPL。EGL 辅助仍是独立 `.so`（核心库不链
 EGL/GLESv2），随同一运行时包发布。纯 C 消费者可用
 `cc app.c $(pkg-config --cflags --libs ucodec)` 构建；两个共享库只导出

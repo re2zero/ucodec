@@ -151,6 +151,41 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
     加载它使组合进程成为 GPL-3.0-or-later。
 - 8-bit 会话拒绝 P010/YUV420P10；10-bit 会话拒绝 YUV420P/NV12。
 
+### GPL 插件发现与应用侧下载（P0-4）
+
+库只负责发现和上报，**不做网络下载/安装**。搜索顺序：
+
+1. `UCODEC_PLUGIN_PATH`（冒号分隔，显式覆盖）
+2. `$XDG_DATA_HOME/ucodec/plugins`（未设置时
+   `$HOME/.local/share/ucodec/plugins`；按 XDG 规范忽略相对路径）
+3. `<dir-of-libucodec>/ucodec/plugins`（安装布局）
+4. `<dir-of-libucodec>/plugins`（构建树）
+
+应用可按下述流程做下载/更新 UI：
+
+```c
+ucodec_plugin_info info;
+if (ucodec_plugin_query("x264", &info) == UCODEC_OK && !info.loaded) {
+    /* 用 info.package / info.module 走应用自己的下载或包管理器；
+     * 安装完成后刷新并重试 create。 */
+    ucodec_plugin_rescan();
+    retry_encoder_create();
+}
+```
+
+- `ucodec_plugin_query(engine_id, &info)`：已知插件引擎返回 `OK`
+  （`loaded=0` 表示未安装）；未知 id 返回 `UNSUPPORTED`；NULL 参数
+  `INVALID_ARG`。字符串由库持有，进程生命周期内有效；`loaded_path`
+  仅在已加载时非 NULL。
+- `ucodec_plugin_rescan()`：重新扫描目录。新安装的插件无需重启即可
+  生效；已加载的 id 不会被替换（插件更新在下次进程生效）。
+- `ucodec_plugin_set_missing_cb(cb, user)`：插件引擎缺失时在调用
+  create 的线程上通知；回调不持有库锁，**不得重入 create**，应调度
+  下载后再 `ucodec_plugin_rescan()` 并重试。传 NULL 清除。
+- 插件加载会使组合进程成为 GPL-3.0-or-later；是否安装/加载由应用
+  或用户显式决定。库不校验发行版签名，包管理器/应用负责来源与完整性。
+
+
 ### DMA-BUF 输入
 
 `encode_dmabuf` 当前仅 VAAPI 会话支持：8-bit 会话收 `DRM_FORMAT_NV12`，
@@ -661,7 +696,7 @@ cc app.c $(pkg-config --cflags --libs ucodec) -o app
 `ucodec-egl.pc` 通过 `Requires: egl glesv2` 带出 EGL/GLES 头路径。
 
 导出面只有公共 C 符号：两个 `.so` 都以隐藏默认可见性编译并带版本脚本，
-`nm -D --defined-only` 只应看到 `ucodec_*`（26 个）与
+`nm -D --defined-only` 只应看到 `ucodec_*`（29 个）与
 `ucodec_egl_*`（2 个）；内部 C++ 符号不进入动态表（P2-1，
 `abi_exports` 门禁逐符号比对）。
 

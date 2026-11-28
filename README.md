@@ -102,7 +102,7 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 | This library (first-party code) | LGPL-3.0-or-later |
 | Dependency licenses | libva / libdrm: MIT. libvpx / dav1d / OpenH264 / SVT-AV1: BSD-style. libde265: LGPL-3+. **x264 / x265 are GPL-2+ and are only linked by the separate `ucodec-26x` plugin; the core `libucodec` has no link-time dependency on them.** |
 | LGPL build | **Available now.** The core builds and installs without x264/x265 (`-DUCODEC_BUILD_26X_PLUGIN=OFF`, tests off); `readelf -d libucodec.so` has no x264/x265 NEEDED entry. The GPL encoders are opt-in via the `ucodec-26x` package. |
-| Plugin ABI | `src/engine/plugin_api.h` (ABI v1, symbol `ucodec_plugin_entries_v1`). The loader scans `UCODEC_PLUGIN_PATH`, `<libdir>/ucodec/plugins` and the build-tree `plugins/` directory; a missing or ABI-mismatched plugin is skipped, and the `x264`/`x265` rows refuse with `UNSUPPORTED` + a reason. Loading a GPL plugin makes the combined process GPL-3.0-or-later. |
+| Plugin ABI | `src/engine/plugin_api.h` (ABI v1, symbol `ucodec_plugin_entries_v1`). The loader scans `UCODEC_PLUGIN_PATH`, `$XDG_DATA_HOME/ucodec/plugins` (or `~/.local/share/ucodec/plugins`), `<libdir>/ucodec/plugins` and the build-tree `plugins/` directory; a missing or ABI-mismatched plugin is skipped, and the `x264`/`x265` rows refuse with `UNSUPPORTED` + a reason. `ucodec_plugin_query()` reports the package/module to download, `ucodec_plugin_rescan()` picks up a newly installed plugin, and `ucodec_plugin_set_missing_cb()` notifies the app. The library never performs network I/O. Loading a GPL plugin makes the combined process GPL-3.0-or-later. |
 | Provenance | `src/parse/` is confirmed by code comparison to be FFmpeg n6.1-derived (H.264/HEVC/VP9 parsing and MP4→AnnexB). Upstream notices are in `NOTICE`; the files are distributed under LGPL-3.0-or-later. A clean-room rewrite is tracked as P0-5. |
 | Patent pools | H.264: moderate (single pool, ~$0.20/unit with the first 100k units/year free, core patents expiring). HEVC: **high** (three stacked pools, no free-content exemption — do FTO before commercial shipping). AV1: royalty-free pool (AOMedia). MP4 container: low (MPEG-4 Systems patents largely expired — and the library ships no muxer at all). |
 | debs | every binary package ships `/usr/share/doc/<pkg>/copyright` |
@@ -111,7 +111,7 @@ software/API gaps are listed in [docs/API.md](docs/API.md).
 
 ```bash
 cmake -B build && cmake --build build -j
-cd build && ctest        # 37 tests with GBM/EGL available; hardware legs SKIP honestly
+cd build && ctest        # 38 tests with GBM/EGL available; hardware legs SKIP honestly
 ```
 
 Gates: default / NVENC+Werror / ASan builds (test count follows the build
@@ -137,7 +137,8 @@ Packages: `libucodec0` (runtime: `libucodec.so`, the zero-copy
 `libucodec-egl.so` helper and the `ucodec-probe` CLI) · `libucodec-dev`
 (headers + CMake `find_package(ucodec)` config with imported targets +
 `pkg-config` files) · `ucodec-26x` (optional GPL x264/x265 plugin,
-installed under `/usr/lib/<triplet>/ucodec/plugins/`). `libucodec0`
+installed under `/usr/lib/<triplet>/ucodec/plugins/`; a user-local copy
+under `$XDG_DATA_HOME/ucodec/plugins` is also discovered). `libucodec0`
 only `Suggests` the plugin, so a default install stays LGPL. Future
 companions follow the same `ucodec-<family>` package /
 `libucodec-<family>.so` module pattern; the loader scans the plugin

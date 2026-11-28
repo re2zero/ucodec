@@ -6,7 +6,7 @@
  * C-compatible public API. All entry points return ucodec_status and never
  * throw across the boundary. See docs/API.md for semantics.
  *
- * Copyright (c) 2026 ucodec contributors. MIT licensed.
+ * Copyright (c) 2026 ucodec contributors. LGPL-3.0-or-later.
  */
 #ifndef UCODEC_H
 #define UCODEC_H
@@ -66,6 +66,72 @@ typedef enum {
  * ("unknown"). P2-3: callers can log the result without a switch of
  * their own; it is not a replacement for the numeric contract. */
 UCODEC_API const char* ucodec_status_str(ucodec_status status);
+
+/* ------------------------------------------------------------------ */
+/* GPL companion plugins (P0-4)                                       */
+/* ------------------------------------------------------------------ */
+/* x264/x265 live in a separately packaged GPL plugin (ucodec-26x).
+ * The core library never downloads or installs code: it discovers
+ * plugins in these directories, in order:
+ *
+ *   1. UCODEC_PLUGIN_PATH (colon-separated, explicit override)
+ *   2. $XDG_DATA_HOME/ucodec/plugins
+ *      (or $HOME/.local/share/ucodec/plugins when XDG_DATA_HOME is
+ *       unset; relative XDG_DATA_HOME is ignored per XDG spec)
+ *   3. <dir-of-libucodec>/ucodec/plugins   (installed layout)
+ *   4. <dir-of-libucodec>/plugins          (build tree)
+ *
+ * Applications that provide their own plugin download/update UI can
+ * query the missing plugin's package/module names, download it, call
+ * ucodec_plugin_rescan(), and retry the create. The library performs
+ * no network I/O and does not verify distribution signatures: those
+ * policies belong to the application/package manager. */
+
+#define UCODEC_PLUGIN_ABI_VERSION 1
+
+/* Information about one plugin-backed engine slot. String fields are
+ * owned by the library and remain valid for the process lifetime
+ * (plugins are never unloaded). `loaded_path` is NULL when the plugin
+ * is not installed/loaded; `package` is the distribution package name
+ * ("ucodec-26x") and `module` the shared-object basename
+ * ("libucodec-26x.so"). */
+typedef struct ucodec_plugin_info {
+    uint32_t abi_version;
+    const char* engine_id;  /* "x264" / "x265" */
+    const char* codec;      /* "h264" / "hevc" */
+    const char* package;    /* "ucodec-26x" */
+    const char* module;     /* "libucodec-26x.so" */
+    const char* loaded_path;/* absolute path when loaded, else NULL */
+    int loaded;             /* 1 = loaded and ABI-compatible */
+} ucodec_plugin_info;
+
+/* Fill *info for an engine id. Returns OK for a known plugin-backed
+ * engine (loaded or not; inspect info->loaded), UNSUPPORTED for an id
+ * with no plugin mapping (info is zeroed), and INVALID_ARG for NULL
+ * arguments. May scan/load plugins, like encoder/decoder create. */
+UCODEC_API ucodec_status ucodec_plugin_query(const char* engine_id,
+                                             ucodec_plugin_info* info);
+
+/* Scan the plugin directories again. Newly installed plugins become
+ * available without restarting the process; already loaded ids are not
+ * replaced (plugin updates take effect on the next process). This is
+ * safe to call from any thread and is intended after the application
+ * finishes a download/install. */
+UCODEC_API ucodec_status ucodec_plugin_rescan(void);
+
+/* Optional notification when a plugin-backed engine is missing. The
+ * callback runs on the thread that called encoder/decoder create, with
+ * no library lock held. It must not re-enter create; schedule the
+ * download and call ucodec_plugin_rescan() later, then retry. Passing
+ * NULL clears the handler. `user` is passed through unchanged. */
+typedef void (*ucodec_plugin_missing_cb)(const char* engine_id,
+                                         const char* codec,
+                                         const char* package,
+                                         const char* module,
+                                         void* user);
+
+UCODEC_API ucodec_status ucodec_plugin_set_missing_cb(
+    ucodec_plugin_missing_cb cb, void* user);
 
 /* Current path of an encoder/decoder session (see get_path). */
 typedef enum {

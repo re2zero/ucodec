@@ -176,9 +176,12 @@ codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）�
 - 包：`libucodec0`（libucodec.so + libucodec-egl.so + ucodec-probe）、
   `libucodec-dev`（头 + CMake config + 未版本化链接）、
   `ucodec-26x`（可选 GPL x264/x265 插件，装到
-  `<libdir>/ucodec/plugins/`）。后续插件沿用
-  `ucodec-<family>` / `libucodec-<family>.so` 命名；加载器按目录扫描，
-  不绑定固定模块名。包名由 SONAME major 推导；当前 major = 0。
+  `<libdir>/ucodec/plugins/`；`$XDG_DATA_HOME/ucodec/plugins` 用户副本
+  也参与发现）。后续插件沿用 `ucodec-<family>` /
+  `libucodec-<family>.so` 命名；加载器按目录扫描，不绑定固定模块名。
+  应用通过 `ucodec_plugin_query()` / `ucodec_plugin_rescan()` /
+  `ucodec_plugin_set_missing_cb()` 自行下载和刷新，库不做网络 I/O。
+  包名由 SONAME major 推导；当前 major = 0。
 - 核心库 `NEEDED`：libva/libva-drm + 直链编解码库 + C++ 运行库；不得出现
   EGL/GLESv2、任何 `libav*` 或 libx264/libx265。EGL 只在
   `libucodec-egl.so`；x264/x265 只在 `libucodec-26x.so`。

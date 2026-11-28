@@ -14,6 +14,10 @@ struct EngineDesc;
 /* nullptr when no loaded plugin owns this id. */
 const EngineDesc* find_plugin_engine(const char* id);
 
+/* Invoke the application's missing-plugin handler, if one is set. Called
+ * after a plugin-backed engine refused create (no loader lock held). */
+void notify_plugin_missing(const char* id);
+
 } // namespace ucodec
 
 #endif

@@ -53,12 +53,12 @@ ctest --test-dir build-asan --output-on-failure
 | 长稳 | fd/RSS 漂移、会话 churn | `soak_encode`、`soak_ra` |
 | 性能 | 1080p 编码吞吐 | `perf_encode_1080p` |
 | 打包/ABI | debhelper 出包、find_package、NEEDED | `e2e_dev_config` + 手工检查 |
-| 插件边界 | GPL 插件 ABI、缺失回退 | `plugin_loaded`、`plugin_missing` |
+| 插件边界 | GPL 插件 ABI、用户目录、缺失回退 | `plugin_loaded`、`plugin_missing`、`plugin_user_dir` |
 | 安全 | 解析器模糊测试、恶意流 | `fuzz_*`（libFuzzer 5 目标 + 种子语料，`-L fuzz`） |
 
-## 4. 当前 ctest 清单（37 项）
+## 4. 当前 ctest 清单（38 项）
 
-> 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 35 项）。
+> 以 `ctest -N` 为准；`egl_import` 在无 GBM 的构建中不生成（则 36 项）。
 > 注意两种不同的“跳过”形状：
 >
 > - **CTest SKIP**：仅 `e2e_decode_dmabuf_egl`（`SKIP_RETURN_CODE=77`），
@@ -138,9 +138,10 @@ UCODEC_REQUIRE_HW=nv ctest --test-dir build-nv --output-on-failure
 | 32 | `e2e_dev_config` | e2e | 无 | staged install + find_package 消费者 |
 | 33 | `color_info` | unit | 无 | P1-6：SDR 三要素/HDR10 的公共 API 契约与四 codec 编码→解码查询回环（详见 §4.2） |
 | 34 | `node_select` | unit | VAAPI（集成腿） | P1-10：节点枚举/选择契约（`ucodec_probe_nodes` 行序、cap 截断、参数校验）；纯选择规则（自动优先 codec 试用位→首个 VAAPI 节点；显式钉节点；未知路径/vaInitialize 失败/codec 不支持 → 具名拒绝；编码/解码位分离）；硬件集成（显式节点创建会话 reason 含 `hw-ok(<node>)`、显式不可用节点不静默换 GPU、缺 codec 节点带节点名回退 SW）；无 VAAPI 的集成腿 SKIP |
-| 35 | `abi_exports` | unit | 无 | P2-1：`nm -D --defined-only` 逐符号比对，两个 `.so` 只导出 26 个 `ucodec_*` + 2 个 `ucodec_egl_*`；任何内部 C++ 符号/新增未登记入口即失败 |
-| 36 | `plugin_loaded` | unit | 无 | P0-4：`UCODEC_PLUGIN_PATH` 指向构建树插件时，注册表 `x264` 工厂真实创建、`engine_id()=="x264"`；`dlopen` 校验 `ucodec_plugin_entries_v1` 的 ABI v1、两个条目（x264/h264、x265/hevc）与工厂指针；公共 API `prefer_hw=0` 的 h264/hevc 创建返回 `OK` + `UCODEC_PATH_SW` |
-| 37 | `plugin_missing` | unit | 无 | P0-4：同一二进制、`UCODEC_PLUGIN_PATH` 指向空目录；注册表创建与公共 API `prefer_hw=0` 的 h264/hevc 创建均返回 `UNSUPPORTED`（无句柄），原因含 `ucodec-26x`；进程不崩 |
+| 35 | `abi_exports` | unit | 无 | P2-1：`nm -D --defined-only` 逐符号比对，两个 `.so` 只导出 29 个 `ucodec_*` + 2 个 `ucodec_egl_*`；任何内部 C++ 符号/新增未登记入口即失败 |
+| 36 | `plugin_loaded` | unit | 无 | P0-4：`UCODEC_PLUGIN_PATH` 指向构建树插件时，注册表 `x264` 工厂真实创建、`engine_id()=="x264"`；`dlopen` 校验 `ucodec_plugin_entries_v1` 的 ABI v1、两个条目（x264/h264、x265/hevc）与工厂指针；`ucodec_plugin_query` 上报 `ucodec-26x`/`libucodec-26x.so`/加载路径；公共 API `prefer_hw=0` 的 h264/hevc 创建返回 `OK` + `UCODEC_PATH_SW` |
+| 37 | `plugin_missing` | unit | 无 | P0-4：同一二进制、`UCODEC_PLUGIN_PATH` 指向空目录；注册表创建与公共 API `prefer_hw=0` 的 h264/hevc 创建均返回 `UNSUPPORTED`（无句柄），原因含 `ucodec-26x`；`ucodec_plugin_query` 返回 `loaded=0` + 包名/模块名，`ucodec_plugin_set_missing_cb` 收到一次 x264/h264 通知；进程不崩 |
+| 38 | `plugin_user_dir` | unit | 无 | P0-4：只设 `XDG_DATA_HOME` 时从 `$XDG_DATA_HOME/ucodec/plugins` 发现插件；`loaded_path` 指向用户目录；`ucodec_plugin_rescan` 可重复调用 |
 
 `encoder_ram` 内含 `Av1InputRetentionBounded`（SVT-AV1 输入保留回归门禁）：600 帧
 warmup 后 1800 帧窗口 RSS 增长必须 ≤16 MiB；ASan 构建跳过断言（quarantine
@@ -543,7 +544,7 @@ build + 全量 ctest、ASan build + ctest、NVENC 纯编译（ffnvcodec 头
 | `find_package(ucodec)` 消费者 | ✅ | 双导入目标运行 |
 | `readelf` 无 libav/EGL 边界 | ✅ | 核心库无 EGL、无 libav |
 | pkg-config 消费者 | ✅ | `ucodec.pc` / `ucodec-egl.pc`；`e2e_dev_config` 用 `pkg-config --cflags --libs` 编译并运行（P2-1） |
-| 导出符号只含公共 C API | ✅ | `abi_exports`：26 个 `ucodec_*` + 2 个 `ucodec_egl_*`，逐符号 diff（P2-1） |
+| 导出符号只含公共 C API | ✅ | `abi_exports`：29 个 `ucodec_*` + 2 个 `ucodec_egl_*`，逐符号 diff（P2-1） |
 | debian/autopkgtest | ❌ | 打包时跑 smoke（TD-24） |
 
 ## 6. 硬件矩阵（当前 fleet）

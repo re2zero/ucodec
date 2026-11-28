@@ -46,11 +46,17 @@ NVENC/NVDEC 只在 `-DUCODEC_ENABLE_NVENC=ON` 构建中编译；未启用时注�
 
 `x264`/`x265` 是唯一不在核心 `.so` 里的软件引擎：它们由独立 GPL 模块
 `libucodec-26x.so` 导出（`ucodec_plugin_entries_v1`，ABI v1，见
-`src/engine/plugin_api.h`）。核心加载器扫描 `UCODEC_PLUGIN_PATH`、
+`src/engine/plugin_api.h`）。核心加载器按序扫描 `UCODEC_PLUGIN_PATH`、
+`$XDG_DATA_HOME/ucodec/plugins`（或 `~/.local/share/...`）、
 `<libdir>/ucodec/plugins` 与构建树 `plugins/`，`dlopen` 成功且 ABI 匹配才
 注册真实工厂；否则注册表保留占位行，创建返回 `UNSUPPORTED`，原因写明
 `ucodec-26x` 未安装。核心 `libucodec.so` 的 `NEEDED` 不含
 libx264/libx265。
+
+应用侧下载由 `ucodec_plugin_query()`（包名/模块名/加载路径）、
+`ucodec_plugin_rescan()`（安装后刷新）和 `ucodec_plugin_set_missing_cb()`
+（缺失通知）承载；库不做网络 I/O、不校验发行版签名。插件永不卸载，
+重扫只追加新 id，因此已返回的描述符/字符串在进程内保持有效。
 
 插件命名约定（后续插件沿用）：Debian 包 `ucodec-<family>`、模块
 `libucodec-<family>.so`、安装到同一 `<libdir>/ucodec/plugins/`、构建开关

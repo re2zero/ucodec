@@ -215,8 +215,9 @@ get_property(_uc_unit_tests DIRECTORY PROPERTY TESTS)
 set_tests_properties(${_uc_unit_tests} PROPERTIES
     ENVIRONMENT "${_uc_plugin_env}")
 
-# P0-4: the plugin boundary itself. Same binary, two processes because the
-# loader caches its scan per process.
+# P0-4: the plugin boundary itself. Same binary, three processes because
+# the loader caches its scan per process: UCODEC_PLUGIN_PATH, the XDG
+# user directory, and the absent-plugin fallback.
 add_executable(uc-test-plugin test_plugin.cpp)
 target_link_libraries(uc-test-plugin PRIVATE
     ucodec_internal GTest::gtest GTest::gtest_main ${CMAKE_DL_LIBS})
@@ -227,12 +228,17 @@ add_dependencies(uc-test-plugin ucodec_26x)
 add_test(NAME plugin_loaded COMMAND uc-test-plugin)
 set_tests_properties(plugin_loaded PROPERTIES
     ENVIRONMENT
-        "UCODEC_PLUGIN_PATH=$<TARGET_FILE_DIR:ucodec_26x>;UCODEC_EXPECT_PLUGIN=1"
+        "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/no-such-xdg;UCODEC_PLUGIN_PATH=$<TARGET_FILE_DIR:ucodec_26x>;UCODEC_EXPECT_PLUGIN=1"
     LABELS "unit")
 add_test(NAME plugin_missing COMMAND uc-test-plugin)
 set_tests_properties(plugin_missing PROPERTIES
     ENVIRONMENT
-        "UCODEC_PLUGIN_PATH=${CMAKE_CURRENT_BINARY_DIR}/no-such-plugin-dir;UCODEC_EXPECT_PLUGIN=0"
+        "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/no-such-xdg;UCODEC_PLUGIN_PATH=${CMAKE_CURRENT_BINARY_DIR}/no-such-plugin-dir;UCODEC_EXPECT_PLUGIN=0"
+    LABELS "unit")
+add_test(NAME plugin_user_dir COMMAND uc-test-plugin)
+set_tests_properties(plugin_user_dir PROPERTIES
+    ENVIRONMENT
+        "XDG_DATA_HOME=${CMAKE_BINARY_DIR}/xdg-data;UCODEC_EXPECT_PLUGIN=1;UCODEC_EXPECT_USER_DIR=1"
     LABELS "unit")
 
 # GPU serialization: every test that can open a device session (probe
@@ -277,8 +283,11 @@ if(UCODEC_ENABLE_ASAN)
     endif()
     set_tests_properties(plugin_loaded PROPERTIES
         ENVIRONMENT
-            "UCODEC_PLUGIN_PATH=$<TARGET_FILE_DIR:ucodec_26x>;UCODEC_EXPECT_PLUGIN=1;${_lsan_env}")
+            "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/no-such-xdg;UCODEC_PLUGIN_PATH=$<TARGET_FILE_DIR:ucodec_26x>;UCODEC_EXPECT_PLUGIN=1;${_lsan_env}")
     set_tests_properties(plugin_missing PROPERTIES
         ENVIRONMENT
-            "UCODEC_PLUGIN_PATH=${CMAKE_CURRENT_BINARY_DIR}/no-such-plugin-dir;UCODEC_EXPECT_PLUGIN=0;${_lsan_env}")
+            "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/no-such-xdg;UCODEC_PLUGIN_PATH=${CMAKE_CURRENT_BINARY_DIR}/no-such-plugin-dir;UCODEC_EXPECT_PLUGIN=0;${_lsan_env}")
+    set_tests_properties(plugin_user_dir PROPERTIES
+        ENVIRONMENT
+            "XDG_DATA_HOME=${CMAKE_BINARY_DIR}/xdg-data;UCODEC_EXPECT_PLUGIN=1;UCODEC_EXPECT_USER_DIR=1;${_lsan_env}")
 endif()

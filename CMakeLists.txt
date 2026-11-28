@@ -334,6 +334,16 @@ if(UCODEC_BUILD_26X_PLUGIN)
             LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/ucodec/plugins
             COMPONENT gpl
         )
+        # plugin_user_dir CTest entry discovers the plugin through
+        # $XDG_DATA_HOME/ucodec/plugins, matching the public search order.
+        set(_uc_plugin_user_dir "${CMAKE_BINARY_DIR}/xdg-data/ucodec/plugins")
+        add_custom_command(TARGET ucodec_26x POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_uc_plugin_user_dir}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:ucodec_26x>"
+                    "${_uc_plugin_user_dir}/libucodec-26x.so"
+            COMMENT "Stage GPL plugin copy for plugin_user_dir"
+        )
     endif()
 endif()
 

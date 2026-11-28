@@ -2,13 +2,14 @@
 // SPDX-FileCopyrightText: 2026 ucodec project contributors
 /* P0-4: GPL companion-plugin boundary.
  *
- * Two CTest entries run this binary with different environments:
- *   plugin_loaded   UCODEC_PLUGIN_PATH=<build>/plugins  UCODEC_EXPECT_PLUGIN=1
- *   plugin_missing  UCODEC_PLUGIN_PATH=<empty dir>      UCODEC_EXPECT_PLUGIN=0
+ * Three CTest entries run this binary with different environments:
+ *   plugin_loaded    UCODEC_PLUGIN_PATH=<build>/plugins      EXPECT=1
+ *   plugin_missing   UCODEC_PLUGIN_PATH=<empty dir>          EXPECT=0
+ *   plugin_user_dir  XDG_DATA_HOME=<build>/xdg-data          EXPECT=1
  *
- * The loader caches its scan per process, so the two expectations must
- * be separate processes; this binary only asserts the one it was given.
- * The loaded case also checks the exported ABI directly, which proves
+ * The loader caches its scan per process, so the expectations must be
+ * separate processes; this binary only asserts the one it was given.
+ * The loaded cases also check the exported ABI directly, which proves
  * the plugin is a real dlopen target and not a static fallback. */
 #include "common/probe.h"
 #include "engine/engine_registry.h"
@@ -29,9 +30,27 @@ bool expect_plugin() {
     return env && std::strcmp(env, "1") == 0;
 }
 
-std::string plugin_path() {
-    const char* env = std::getenv("UCODEC_PLUGIN_PATH");
-    return env ? std::string(env) : std::string();
+bool expect_user_dir() {
+    const char* env = std::getenv("UCODEC_EXPECT_USER_DIR");
+    return env && std::strcmp(env, "1") == 0;
+}
+
+struct MissingCapture {
+    int calls = 0;
+    std::string engine;
+    std::string codec;
+    std::string package;
+    std::string module;
+};
+
+void missing_cb(const char* engine, const char* codec, const char* package,
+                const char* module, void* user) {
+    auto* capture = static_cast<MissingCapture*>(user);
+    ++capture->calls;
+    capture->engine = engine ? engine : "";
+    capture->codec = codec ? codec : "";
+    capture->package = package ? package : "";
+    capture->module = module ? module : "";
 }
 
 std::unique_ptr<ucodec::IEncoderImpl> create_x264(std::string* reason,
@@ -71,14 +90,68 @@ TEST(Plugin, RegistryRowReflectsInstallation) {
     }
 }
 
+TEST(Plugin, QueryReportsMetadata) {
+    ucodec_plugin_info info{};
+    ASSERT_EQ(ucodec_plugin_query("x264", &info), UCODEC_OK);
+    EXPECT_EQ(info.abi_version, UCODEC_PLUGIN_ABI_VERSION);
+    EXPECT_STREQ(info.engine_id, "x264");
+    EXPECT_STREQ(info.codec, "h264");
+    EXPECT_STREQ(info.package, "ucodec-26x");
+    EXPECT_STREQ(info.module, "libucodec-26x.so");
+    if (expect_plugin()) {
+        EXPECT_EQ(info.loaded, 1);
+        ASSERT_NE(info.loaded_path, nullptr);
+        const std::string path(info.loaded_path);
+        EXPECT_NE(path.find("libucodec-26x.so"), std::string::npos);
+        if (expect_user_dir()) {
+            EXPECT_NE(path.find("xdg-data"), std::string::npos) << path;
+        }
+    } else {
+        EXPECT_EQ(info.loaded, 0);
+        EXPECT_EQ(info.loaded_path, nullptr);
+    }
+
+    ucodec_plugin_info unknown{};
+    unknown.loaded = 1; /* query must zero on refusal */
+    EXPECT_EQ(ucodec_plugin_query("no-such-plugin", &unknown),
+              UCODEC_ERR_UNSUPPORTED);
+    EXPECT_EQ(unknown.loaded, 0);
+    EXPECT_EQ(ucodec_plugin_query(nullptr, &unknown), UCODEC_ERR_INVALID_ARG);
+    EXPECT_EQ(ucodec_plugin_query("x264", nullptr), UCODEC_ERR_INVALID_ARG);
+    EXPECT_EQ(ucodec_plugin_rescan(), UCODEC_OK);
+}
+
+TEST(Plugin, MissingCallbackReflectsInstallation) {
+    MissingCapture capture;
+    ASSERT_EQ(ucodec_plugin_set_missing_cb(&missing_cb, &capture), UCODEC_OK);
+
+    std::string reason;
+    ucodec_status status = UCODEC_OK;
+    std::unique_ptr<ucodec::IEncoderImpl> impl = create_x264(&reason, &status);
+    if (expect_plugin()) {
+        ASSERT_NE(impl, nullptr) << reason;
+        EXPECT_EQ(capture.calls, 0);
+    } else {
+        EXPECT_EQ(impl, nullptr);
+        EXPECT_EQ(status, UCODEC_ERR_UNSUPPORTED);
+        EXPECT_EQ(capture.calls, 1);
+        EXPECT_EQ(capture.engine, "x264");
+        EXPECT_EQ(capture.codec, "h264");
+        EXPECT_EQ(capture.package, "ucodec-26x");
+        EXPECT_EQ(capture.module, "libucodec-26x.so");
+    }
+    EXPECT_EQ(ucodec_plugin_set_missing_cb(nullptr, nullptr), UCODEC_OK);
+}
+
 TEST(Plugin, ExportedEntryAbi) {
     if (!expect_plugin()) {
         GTEST_SKIP() << "plugin absent by design in this CTest entry";
     }
-    const std::string dir = plugin_path();
-    ASSERT_FALSE(dir.empty());
-    const std::string so = dir + "/libucodec-26x.so";
-    void* handle = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    ucodec_plugin_info info{};
+    ASSERT_EQ(ucodec_plugin_query("x264", &info), UCODEC_OK);
+    ASSERT_EQ(info.loaded, 1);
+    ASSERT_NE(info.loaded_path, nullptr);
+    void* handle = dlopen(info.loaded_path, RTLD_NOW | RTLD_LOCAL);
     ASSERT_NE(handle, nullptr) << dlerror();
 
     auto entries_fn = reinterpret_cast<ucodec::PluginEntriesFn>(

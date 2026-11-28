@@ -24,6 +24,8 @@ namespace ucodec {
 class IEncoderImpl;
 
 constexpr uint32_t kPluginAbiVersion = 1;
+static_assert(kPluginAbiVersion == UCODEC_PLUGIN_ABI_VERSION,
+              "public plugin ABI macro drifted");
 constexpr const char* kPluginEntrySymbol = "ucodec_plugin_entries_v1";
 
 /* POD view of EncConfig for the plugin boundary. Strings/arrays are
