@@ -69,8 +69,10 @@ interlaced, VP9 P1/P3, AV1 P1/P2, VA-API VP9/AV1 encode, VA-API AV1 decode.
 VAAPI (HEVC Main 10) and NVENC (HEVC Main 10 / AV1 where the driver has a
 10-bit encoder); a driver without one answers UNSUPPORTED and the chain
 continues.
-Hardware-gated gaps are tracked in [docs/TECH-DEBT.md](docs/TECH-DEBT.md);
-software/API gaps are listed in [docs/API.md](docs/API.md).
+Open capability gaps (hardware / upstream / distro) are tracked in
+[docs/TECH-DEBT.md](docs/TECH-DEBT.md) and summarized under
+[Open items](#open-items-not-done); API-level limitations are listed in
+[docs/API.md](docs/API.md).
 
 ## Tech stack & portability
 
@@ -172,14 +174,35 @@ installed `<libdir>/ucodec/plugins` layout and round-trips H.264/HEVC.
 See [docs/PACKAGING.md](docs/PACKAGING.md) for the package/licence
 boundary, dependency rules and the full gate.
 
+## Open items (not done)
+
+These gaps are tracked in [docs/TECH-DEBT.md](docs/TECH-DEBT.md). None has a
+placeholder implementation: the probe reports the capability as 0 and the
+session chain either falls through to the next real engine or refuses with
+`UNSUPPORTED`.
+
+| ID | Item | Blocked by | Current behavior |
+|---|---|---|---|
+| TD-01 | VA-API VP9 encode | Hardware: Intel Gen11+ (Ice Lake/Tiger Lake or newer) or AMD VCN exposing `VAProfileVP9Profile0` + `VAEntrypointEncSlice` | `vp9` encode falls through to libvpx (NVENC has no VP9 encoder under SDK 12.1) |
+| TD-02 | VA-API AV1 encode | Hardware: Intel DG2/Arc or AMD RDNA3+ (VCN4) exposing `VAProfileAV1Profile0` + `VAEntrypointEncSlice` | `av1` encode falls through to SVT-AV1 |
+| TD-03 | VA-API AV1 decode | Hardware: Intel DG2/Arc or AMD RDNA2+ (VCN3) exposing `VAProfileAV1Profile0` + `VAEntrypointVLD` | `av1` decode falls through to dav1d |
+| TD-05 | 12-bit / 4:2:2 / 4:4:4 public format surface | Hardware with those codec units + distributable test content; public-format decision first | Out-of-contract shapes answer `UNSUPPORTED` (the RTX 5090's AV1 4:4:4 encoder was measured `UNSUPPORTED`) |
+| TD-06 | I010-only VA-API driver delivery | A VA-API driver exposing only I010 surfaces has not appeared in the fleet | Direct VA decode delivers P010; no evidence to add an I010 branch |
+| TD-28 | libde265 ignores `pic_output_flag` | Upstream bug, still present in libde265 1.1.3 (66 output frames vs the 49 flagged pictures) | Cross-validation compares by pts and pins 49; de265's output set is not treated as authoritative |
+| TD-33 | OpenH264 decode threads | Upstream threaded output is non-deterministic (2.7.0: 2/4 threads differ across runs and from single-thread) | Decoding runs on the calling thread; `ucodec_decoder_set_threads` returns `UNSUPPORTED` |
+| TD-35 | libde265 1.0.16 uninitialized-heap read | Fixed upstream in 1.1.3; the current distro candidate is still 1.0.16 | Software HEVC output remains constrained until the distro upgrade; tests pin `HeapFillScope` |
+
+NVIDIA hardware does **not** close the VA-API rows: the RTX 5090 fleet
+machine exposes no VA-API. Its AV1 8/10-bit encode/decode and VP9 decode are
+already verified (TD-04/TD-31/TD-32 closed); NVENC has no VP9 encoder under
+SDK 12.1.
+
 ## Known limitations (current)
 
 - 10-bit encode is served by x265 / SVT-AV1 (software), libvpx (VP9
   Profile 2), VAAPI (HEVC Main 10) and NVENC (HEVC Main 10 / AV1 where the
   driver exposes a 10-bit encoder). H.264 10-bit / 12-bit / 4:2:2 / 4:4:4 /
   interlaced decode are outside the current contract.
-- VA-API VP9/AV1 encode and VA-API AV1 decode have no direct engine
-  (TECH-DEBT TD-01/02/03).
 - NVDEC DMA-BUF output is built on a linear GBM buffer mapped into CUDA
   through EGL (desktop NVIDIA cannot export CUDA memory as a dma-buf;
   `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED` is 0). The decoded surface is
@@ -233,12 +256,10 @@ boundary, dependency rules and the full gate.
 
 - [DESIGN](docs/DESIGN.md) — current architecture & invariants
 - [DESIGN-ENGINES](docs/DESIGN-ENGINES.md) — current direct-engine contract
-- [TECH-DEBT](docs/TECH-DEBT.md) — hardware-gated capability debt
+- [TECH-DEBT](docs/TECH-DEBT.md) — open capability debt (hardware / upstream)
 - [API](docs/API.md) — public API semantics & known limitations
 - [TESTING](docs/TESTING.md) — current test matrix, boundary checklist, gates
 - [PROVENANCE](docs/PROVENANCE.md) — parse-layer spec clause map, table
   provenance and clean-room caveat
 - [PACKAGING](docs/PACKAGING.md) — deb layout, licence/dependency boundary,
   package gate and autopkgtest smoke
-- [docs/archive/](docs/archive/) — historical design/batch records (**not
-  current behavior**)

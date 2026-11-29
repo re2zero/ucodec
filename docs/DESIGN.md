@@ -1,8 +1,8 @@
 # ucodec 设计（当前状态）
 
-> 状态：**当前有效（2026-11-28，0.3.2）**。
+> 状态：**当前有效（2026-11-30，0.3.2）**。
 > 本文只描述现有实现与已定不变式，不记录历史批次、旧分支或旧版本行为。
-> 历史设计/批次记录已归档到 [docs/archive/](archive/)，**非当前行为依据**。
+> 需要追溯历史设计时查 git 历史。
 > 代码与公共头 `include/ucodec/ucodec.h` 是最终权威；文档与实现冲突时以代码
 > 为准并修文档。
 
@@ -218,10 +218,9 @@ codec 试用位选第一个可用节点（没有则退回首个 VAAPI 节点）�
 | `docs/API.md` | 当前公共 API 语义与已知限制 |
 | `docs/DESIGN.md`（本文） | 当前架构与不变式 |
 | `docs/DESIGN-ENGINES.md` | 当前引擎契约、链、能力矩阵 |
-| `docs/TECH-DEBT.md` | 当前技术债与已知缺口（含硬件门槛项） |
+| `docs/TECH-DEBT.md` | 当前技术债与未完成项（硬件 / 上游） |
 | `docs/TESTING.md` | 当前测试矩阵、边界清单、门禁 |
 | `docs/PROVENANCE.md` | parse 层规范条款映射、表来源与 clean-room 限制 |
-| `docs/archive/` | 历史设计/批次记录，**非当前行为依据** |
 | `debian/changelog` | 版本发布历史 |
 
 历史分支已全部删除，仓库只有 `main`；任何旧文档中的 branch/HEAD/版本号

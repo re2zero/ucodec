@@ -1,9 +1,8 @@
 # 直调引擎契约（当前状态）
 
-> 状态：**当前有效（2026-11-28，0.3.2）**。
+> 状态：**当前有效（2026-11-30，0.3.2）**。
 > 全部链位均为直调引擎；不存在 libavcodec/libavformat/libavutil 适配器。
-> 历史批次（E0-E6、旧对照引擎、旧版本行为）已归档到
-> [docs/archive/](archive/)，**非当前行为依据**。
+> 需要追溯历史批次（E0-E6、旧对照引擎、旧版本行为）时查 git 历史。
 > 代码（`src/engine/`、`src/hw/`、`src/sw/`、`src/plugin/`、
 > `src/common/codec_table.cpp`）是最终权威；文档与实现冲突时以代码为准
 > 并修文档。
@@ -479,9 +478,3 @@ flush 循环调用直到某次不再出包（与 x264/x265 的 drain 同形状�
 
 详见 [TECH-DEBT.md](TECH-DEBT.md)。没有真机 `vainfo`/`nvidia-smi` 证据，
 不写占位引擎、不翻 probe 位、不把“代码路径存在”当能力声明。
-
-## 8. 历史
-
-E0-E6 批次记录、FFmpeg 适配层过渡、旧版本验证矩阵已归档到
-[docs/archive/DESIGN-ENGINES-E0-E6-2026-11-24.md](archive/DESIGN-ENGINES-E0-E6-2026-11-24.md)。
-该文件只用于追溯设计与真机证据，**不描述当前实现**。

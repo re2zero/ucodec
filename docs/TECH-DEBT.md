@@ -1,8 +1,9 @@
 # 技术债与已知缺口台账
 
-> 状态：**当前有效（2026-11-29，0.3.2）**。
-> 本文件只登记**当前仍未完成**的能力缺口与约束；已完成的历史批次记录
-> 已归档到 [docs/archive/](archive/)，不作为当前依据。
+> 状态：**当前有效（2026-11-30，0.3.2）**。
+> 本文件只登记**当前仍未完成**的能力缺口与约束；已完成的历史批次不再
+> 保留在文档中，需要追溯时查 git 历史。
+> 当前共 **8 项**：5 项硬件门槛（§1）+ 3 项非硬件缺口（§2）。
 > 规则：没有真机证据不实现、不声明能力位、不用占位代码填充。
 
 ## 1. 硬件门槛债（未解锁不实现）
@@ -13,11 +14,16 @@
 
 | ID | 债务 | 当前行为 | 解锁硬件条件（`vainfo`/`nvidia-smi` 实测为准） | 验收门禁 |
 |---|---|---|---|---|
-| TD-01 | VAAPI VP9 编码 | `vp9` 编码链 `{"nvenc","vpx-vp9"}`；VAAPI enc 位 0 | Intel Gen9+ iHD 或 AMD VCN，出现 `VAProfileVP9Profile0` / `VAEntrypointEncSlice` | 640x360 / 1080p / 256x256 回环帧数+pts；libvpx 解码回环 PSNR；关键帧/RC；dmabuf 输入；e2e_encode/record；Werror/ASan |
+| TD-01 | VAAPI VP9 编码 | `vp9` 编码链 `{"nvenc","vpx-vp9"}`；VAAPI enc 位 0 | Intel Gen11+ iHD（Ice Lake/Tiger Lake 及更新）或 AMD VCN，出现 `VAProfileVP9Profile0` / `VAEntrypointEncSlice`（现有 fleet 的 CML UHD630 只有 VP9 解码，无 VP9 编码器） | 640x360 / 1080p / 256x256 回环帧数+pts；libvpx 解码回环 PSNR；关键帧/RC；dmabuf 输入；e2e_encode/record；Werror/ASan |
 | TD-02 | VAAPI AV1 编码 | `av1` 编码链 `{"nvenc","svt-av1"}`；VAAPI enc 位 0 | Intel DG2/Arc 或 AMD RDNA3+（VCN4），出现 `VAProfileAV1Profile0` / `VAEntrypointEncSlice` | 同 TD-01，解码回环用 dav1d；8-bit 先行，10-bit 单独立项 |
 | TD-03 | VAAPI AV1 解码 | `av1` 解码链 `{"cuvid","dav1d"}`；VAAPI dec 位 0 | Intel DG2/Arc 或 AMD RDNA2+（VCN3），出现 `VAProfileAV1Profile0` / `VAEntrypointVLD` | AV1 conformance 向量对 dav1d 逐像素（8/10-bit）；P010 dmabuf/EGL；e2e_decode；Werror/ASan |
 | TD-05 | 12-bit / 4:2:2 / 4:4:4 公开面 | 公共格式枚举与直调引擎契约只覆盖 4:2:0 8/10-bit；越界形状诚实 `UNSUPPORTED` | 具备 12-bit 或 4:2:2/4:4:4 编解码单元的硬件 + 可分发测试内容 | 先定公共格式面，再逐引擎扩契约与测试 |
 | TD-06 | I010-only VAAPI 驱动交付 | 直调 VA 解码按 P010 surface 交付；仅暴露 I010 的驱动形态未在 fleet 出现 | 仅支持 I010 的 VAAPI 驱动/硬件 | 按驱动实际 surface fourcc 增加交付分支与 EGL 导入腿；先取证再改 |
+
+> NVIDIA 机队（RTX 5090）只覆盖 NVENC/NVDEC，**不覆盖本表 VA-API 项**：
+> 其 AV1 8/10-bit 编解码与 VP9 解码已验证（TD-04/TD-31/TD-32 已关闭），
+> 且 NVENC 在 SDK 12.1 下没有 VP9 编码器。解锁本表只能靠 Intel/AMD
+> VA-API 硬件。
 
 ## 2. 非硬件门槛缺口（当前已知）
 

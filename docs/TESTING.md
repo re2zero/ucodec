@@ -1,8 +1,8 @@
 # ucodec 测试与边界验证（当前门禁）
 
-> 状态：**当前有效（2026-11-28，0.3.2）**。
+> 状态：**当前有效（2026-11-30，0.3.2）**。
 > 本文件只记录当前测试矩阵、边界清单与通过标准；历史测试计数/旧硬件
-> 矩阵已归档到 [docs/archive/](archive/)，**不作为当前门禁依据**。
+> 矩阵不再保留在文档中，需要追溯时查 git 历史。
 > 目标：每次会话用同一套可复现命令判断“是否真的通过”，避免多轮会话后
 > 把 SKIP、旧结果或环境噪声当成通过。
 
@@ -176,16 +176,23 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
 合成色度上约 31 dB（旧 32 dB 是 VBR 口径），而 10-bit 路径错误（错位移/
 平面混用/8-bit 截断）会落在 20 dB 以下。
 
-**当前基线（2026-11-28 会话 42 实测）**
+**当前基线（本地 2026-11-29 会话 49；硬件腿最近全量 2026-11-28 会话 42）**
 
-- `build-all`（Werror）：34/34 通过；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
+> 会话 42 之后测试清单由 34 项增至 38 项：新增 `abi_exports` 与
+> `plugin_loaded`/`plugin_missing`/`plugin_user_dir`，均为纯软件用例。
+> 本地 `build-all`/`build-asan` 已在会话 49 按 38 项树复跑；下列硬件
+> 基线仍是会话 42 的 34 项树实测，硬件机升级到当前树后应按 38 项复跑
+> （新增 4 项不依赖硬件）。
+
+- `build-all`（Werror）：**38/38** 通过（2026-11-29 会话 49；会话 42
+  为 34/34）；CTest SKIP 仅 `e2e_decode_dmabuf_egl`
   （本机无 VAAPI/显示）。同一原因下，`dmabuf_output`、`va_direct_crossval`
   等 VA 硬件用例在 gtest 层自跳过（单元测试仍报 Passed，原因见上）；NVENC
   未编入时 `nvenc_*` 同样自跳过。`uc-test-color-info` 14/14；
   `uc-test-encoder-ram` 67/67；`uc-test-decoder-ram` 36/39（3 个
   `Inject*` 故障注入用例需要一个真实硬件会话；本机无 VAAPI 且 build-all
   未编 NVENC，因此自跳过）；`uc-test-api` 19/19。
-- `build-nv` 串行（P600，Werror）：34/34（同一 SKIP）；
+- `build-nv` 串行（P600，Werror）：34/34（会话 42，34 项树；同一 SKIP）；
   `uc-test-encoder-ram` 67/67、`uc-test-decoder-ram` 39/39、
   `uc-test-api` 19/19；`uc-test-nvenc` **18/20**（AV1 两例因无 AV1
   NVENC 诚实 SKIP：`Av1EightBitRoundtrip`/`Av1TenBitRoundtrip`），
@@ -194,8 +201,8 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   P1-6 的三个色彩用例（SDR h264/hevc 回环、HDR10 拒绝、注入运行期回退
   后续传段描述仍在）与 P1-7 的录屏/低延迟线程契约（见 §4.3）。
   `uc-test-crossval-nv` **5/7**（AV1 两例 SKIP，与 `nvenc` 同因）。
-- `build-nv` RTX 5090（`UCODEC_REQUIRE_HW=nv`，Werror）：34/34（同一
-  SKIP）；`uc-test-nvenc` **20/20**；`uc-test-crossval-nv` **7/7**；
+- `build-nv` RTX 5090（`UCODEC_REQUIRE_HW=nv`，Werror）：34/34（会话 42，
+  34 项树；同一 SKIP）；`uc-test-nvenc` **20/20**；`uc-test-crossval-nv` **7/7**；
   `uc-test-encoder-ram` 67/67、`uc-test-decoder-ram` 39/39、
   `uc-test-api` 19/19、`uc-test-color-info` 14/14。**越界色度用例的语料
   口径**：4:2:2 10-bit 语料过去用文本 profile 名 `main422-10`，发行版
@@ -215,7 +222,8 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   暖机/设备负载口径适用于 `soak_encode`：冷机首次全量时 NVENC 1080p
   会话池的爬坡可能落在 60 s churn 的基线窗内（134→241 MB）；同机暖机
   复跑为 266→137 MB，按设备负载规则以复跑定案。
-- ASan：本地 `build-asan` 全量 34/34 通过（LSan suppressions 见
+- ASan：本地 `build-asan` 全量 **38/38** 通过（2026-11-29 会话 49；会话 42
+  为 34/34；LSan suppressions 见
   `tests/lsan-suppressions.txt`；x265 10-bit 的关闭期线程池泄漏属上游、已在
   抑制表；`color_info` 也纳入 suppression 环境）；`soak_encode_av1`
   本次全量通过（34.2 s），另两次单跑也过。该门的连续相 RSS 窗在历史
@@ -236,7 +244,7 @@ libSVT 每个 handle 预分配上百 MB 图像池，C 分配器会保留已释�
   ASan 影子内存布局下返回 `CUDA_ERROR_OUT_OF_MEMORY`）。
 - Intel iHD（10.8.15.62，`LIBVA_DRIVER_NAME=iHD UCODEC_REQUIRE_HW=va`，
   `UCODEC_HEVC_CONFORMANCE_DIR`/`UCODEC_VP9_CONFORMANCE_DIR` 指向 staged
-  向量）：全量 ctest **34/34 无 SKIP**；`uc-test-encoder-ram` 67/67；
+  向量）：全量 ctest **34/34 无 SKIP**（会话 42，34 项树）；`uc-test-encoder-ram` 67/67；
   `uc-test-decoder-ram` 39/39、`uc-test-api` 19/19；
   `uc-test-va-direct` 34/34，含 `Main10EncodeRoundtrip`（VA HEVC Main10
   编码→VA VLD 解码 P010 + de265 软解 YUV420P10 双路逐平面 PSNR、SPS
@@ -433,6 +441,14 @@ build + 全量 ctest、ASan build + ctest、NVENC 纯编译（ffnvcodec 头
 是自托管 `ucodec-hw` runner 的入口（`hw=va|nv`、`UCODEC_REQUIRE_HW`
 开启时缺硬件即红）。hosted runner 没有 `/dev/dri`，硬件腿按诚实 SKIP
 处理，真机门禁仍以 §6 的 fleet 为准。
+
+**CI 现状（2026-11-29）**：`nvenc-compile`/`lgpl-core`/`fuzz-smoke` 已绿；
+hosted `build-test`/`asan` 仍红，均非 TD-34 引入：`encoder_ram` 的 h264
+帧数/码率用例与 `va_direct_crossval` 的 `openh264 leg lost pictures`
+指向 Ubuntu noble 的 OpenH264 2.4.x 与本地 2.3.1 的行为差异；
+`Av1RecordingLogicalProcessorsAreBounded` 假设机器 >4 核（4 核 runner 上
+默认与显式 16 都是 172 线程）；`soak_encode` 67 s 失败待查。下一 WP：
+OpenH264 2.4/noble 兼容 + 4 核断言 + soak 诊断。
 
 ### 4.7 打包冒烟与 autopkgtest（P2-4）
 
@@ -682,9 +698,3 @@ HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。
 - [ ] 目标 TD 的边界测试通过；新增失败测试先红后绿。
 - [ ] 文档（API/DESIGN/DESIGN-ENGINES/TECH-DEBT/README）与代码一致。
 - [ ] 版本号/发布批次由用户拍板；不自动 bump。
-
-## 10. 历史
-
-旧测试矩阵、旧版本计数、旧硬件结果已归档到
-[docs/archive/TESTING-2026-11-24.md](archive/TESTING-2026-11-24.md)，
-仅用于追溯，不作为当前门禁。

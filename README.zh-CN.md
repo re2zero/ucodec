@@ -61,8 +61,9 @@ codec 自动选最佳；显式节点不可用会如实记录并拒绝，不静�
 VP9 P1/P3、AV1 P1/P2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。10-bit 编码由
 x265/SVT-AV1（软件）、libvpx（VP9 Profile 2）、VAAPI（HEVC Main 10）与
 NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编码器时
-诚实 `UNSUPPORTED` 并继续沿链。硬件门槛缺口
-见 [docs/TECH-DEBT.md](docs/TECH-DEBT.md)；软件/API 缺口见
+诚实 `UNSUPPORTED` 并继续沿链。未完成项（硬件 / 上游 / 发行版）见
+[docs/TECH-DEBT.md](docs/TECH-DEBT.md) 与下文
+[未完成项](#未完成项技术债)；API 级限制见
 [docs/API.md](docs/API.md#已知限制当前)。
 
 ## 技术栈与迁移性
@@ -153,12 +154,32 @@ autopkgtest ../libucodec0_*.deb ../libucodec-dev_*.deb \
 布局 `<libdir>/ucodec/plugins` 发现插件，并回环 H.264/HEVC。包/许可
 边界、依赖规则与完整门禁见 [docs/PACKAGING.md](docs/PACKAGING.md)。
 
+## 未完成项（技术债）
+
+以下缺口登记在 [docs/TECH-DEBT.md](docs/TECH-DEBT.md)。没有占位实现：
+probe 如实报 0，会话链要么落到下一个真实引擎，要么以 `UNSUPPORTED`
+诚实拒绝。
+
+| ID | 缺口 | 阻塞条件 | 当前行为 |
+|---|---|---|---|
+| TD-01 | VA-API VP9 编码 | 硬件：Intel Gen11+（Ice Lake/Tiger Lake 及更新）或 AMD VCN，出现 `VAProfileVP9Profile0` + `VAEntrypointEncSlice` | `vp9` 编码落到 libvpx（NVENC 在 SDK 12.1 无 VP9 编码器） |
+| TD-02 | VA-API AV1 编码 | 硬件：Intel DG2/Arc 或 AMD RDNA3+（VCN4），出现 `VAProfileAV1Profile0` + `VAEntrypointEncSlice` | `av1` 编码落到 SVT-AV1 |
+| TD-03 | VA-API AV1 解码 | 硬件：Intel DG2/Arc 或 AMD RDNA2+（VCN3），出现 `VAProfileAV1Profile0` + `VAEntrypointVLD` | `av1` 解码落到 dav1d |
+| TD-05 | 12-bit / 4:2:2 / 4:4:4 公开格式面 | 具备对应编解码单元的硬件 + 可分发测试内容；先定公共格式面 | 越界形状返回 `UNSUPPORTED`（RTX 5090 的 AV1 4:4:4 编码实测 `UNSUPPORTED`） |
+| TD-06 | I010-only VA-API 驱动交付 | fleet 尚未出现只暴露 I010 surface 的 VA-API 驱动 | 直调 VA 解码按 P010 交付；无证据时不加 I010 分支 |
+| TD-28 | libde265 无视 `pic_output_flag` | 上游缺陷，libde265 1.1.3 复验仍在（输出 66 帧 vs 49 张 flag=1 图片） | 交叉验证按 pts 逐图对比并钉 49；不把 de265 输出集合当权威 |
+| TD-33 | OpenH264 解码线程 | 上游线程输出不确定（2.7.0 复验：2/4 线程逐次运行不同，且与单线程不同） | 在调用线程内解码；`ucodec_decoder_set_threads` 返回 `UNSUPPORTED` |
+| TD-35 | libde265 1.0.16 读未初始化堆 | 上游 1.1.3 已修复；当前发行版候选仍是 1.0.16 | 发行版升级前软件 HEVC 输出仍受约束；测试侧使用 `HeapFillScope` |
+
+NVIDIA 硬件**不能**关闭 VA-API 条目：fleet 的 RTX 5090 没有 VA-API。
+其 AV1 8/10-bit 编解码与 VP9 解码已验证（TD-04/TD-31/TD-32 已关闭）；
+NVENC 在 SDK 12.1 下没有 VP9 编码器。
+
 ## 已知限制（当前）
 
 - 10-bit 编码由 x265 / SVT-AV1（软件）、libvpx（VP9 Profile 2）、
   VAAPI（HEVC Main 10）与 NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；
   H.264 10-bit、12-bit、4:2:2/4:4:4、场编码解码不在当前契约。
-- VA-API VP9/AV1 编码与 VA-API AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
 - NVDEC 的 DMA-BUF 输出走「线性 GBM 缓冲 + EGL 映射进 CUDA」：桌面
   NVIDIA 不能把 CUDA 分配导出成 dma-buf
   （`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=0`），解码面由 `cuMemcpy2D`
@@ -198,11 +219,10 @@ autopkgtest ../libucodec0_*.deb ../libucodec-dev_*.deb \
 
 - [DESIGN](docs/DESIGN.md) — 当前架构与不变式
 - [DESIGN-ENGINES](docs/DESIGN-ENGINES.md) — 当前直调引擎契约
-- [TECH-DEBT](docs/TECH-DEBT.md) — 技术债与已知缺口台账
+- [TECH-DEBT](docs/TECH-DEBT.md) — 未完成项与技术债（硬件 / 上游）
 - [API](docs/API.md) — 公共 API 语义与已知限制
 - [TESTING](docs/TESTING.md) — 当前测试矩阵、边界清单与门禁
 - [PROVENANCE](docs/PROVENANCE.md) — parse 层规范条款映射、表来源与
   clean-room 限制
 - [PACKAGING](docs/PACKAGING.md) — deb 包划分、许可/依赖边界、内容门禁
   与 autopkgtest 冒烟
-- [docs/archive/](docs/archive/) — 历史设计/批次记录（**非当前行为**）

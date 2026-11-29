@@ -1,10 +1,9 @@
 # ucodec API 参考（当前状态）
 
-> 状态：**当前有效（2026-11-28，0.3.2）**。
+> 状态：**当前有效（2026-11-30，0.3.2）**。
 > 公共头：`ucodec/ucodec.h`（C 兼容，`extern "C"` 可选）。所有入口返回
 > `ucodec_status`，不跨 C 边界抛异常。链接：`-lucodec`。
-> 版本变更历史见 `debian/changelog`；旧 API 记录已归档到
-> [docs/archive/](archive/)，不作为当前语义。
+> 版本变更历史见 `debian/changelog`；需要追溯旧 API 时查 git 历史。
 
 ## 错误码
 
