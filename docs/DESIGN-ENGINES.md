@@ -378,14 +378,19 @@ preset / threads / lookahead / bframes 中哪些是本次请求；零初始化 =
   会话对 `threads>1` 回 `INVALID_ARG`。x265 的 `encoder_open` 对
   `frameNumThreads>16` 返回 NULL——第一版 setter 先关掉可用编码器再重开，
   失败后会话每次 encode 都失败；现在先钳到 16。
-- **SVT-AV1 逻辑处理器**。录屏内存按每 4 个处理器成阶上跳、吞吐不随
-  之增长（交错 A/B，移动画面）：1080p preset 6 峰值 RSS 16 → 2.54 GB、
-  4 → 1.44 GB，fps 12.9 → 12.3；4K 6.4 GB → 3.6 GB，1.5 → 2.0 fps。
-  线程数本身也很可观：320x240 录屏会话
+- **SVT-AV1 逻辑处理器与录屏档位**。录屏内存按每 4 个处理器成阶上跳、
+  吞吐不随之增长（交错 A/B，移动画面）：1080p preset 6（旧默认）峰值
+  RSS 16 → 2.54 GB、4 → 1.44 GB，fps 12.9 → 12.3；4K 6.4 GB → 3.6 GB，
+  1.5 → 2.0 fps。线程数本身也很可观：320x240 录屏会话
   4 个处理器约 170 个 OS 线程，16 个约 350。低延迟档位内存小（1080p
   243 MB / 91 fps，4K 584 MB / 43 fps），保持 SVT 自动值。
-  `look_ahead_distance` 低于 mini-GOP 会改变编码形状（1080p preset 6：
-  默认/32/40 帧 23 fps，≤20 帧 13 fps 且码流不同），不作为旋钮暴露。
+  **录屏默认 preset 改为 9（2026-11-29）**：1080p 在 4 个处理器上
+  实测 53–62 fps / 峰值 1.4–1.5 GB（旧 preset 6 为 14–17 fps），保住
+  1080p30 实时；preset 10 更快但同码率低约 1 dB，4K 各档仍低于实时
+  （preset 9 约 11.5 fps / 3.9 GB）。
+  `look_ahead_distance` 低于 mini-GOP 会改变编码形状（1080p preset 6，
+  旧默认：默认/32/40 帧 23 fps，≤20 帧 13 fps 且码流不同），不作为旋钮
+  暴露。
 - **libvpx VP9**：`g_threads` 不改变输出（1/4/16 线程码流字节相同）、
   内存不随线程增长（1080p 288 → 307 MB），吞吐在 4 饱和；默认不变。
 - **libde265 worker**（交错 A/B）：1080p WPP + B 帧流 0 worker →

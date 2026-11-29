@@ -70,11 +70,12 @@ constexpr int kX265MaxFrameThreads = 16;
 
 /* SVT-AV1 recording sessions never give the encoder more than this many
  * logical processors. SVT's memory steps up with every group of four
- * while its throughput does not follow: 1080p preset 6, moving content,
- * interleaved A/B on a 16-core desktop - 16 logical processors 12.9 fps
- * / 2.54 GB peak, 4 logical processors 12.3 fps / 1.44 GB (4K: 1.5 fps
- * / 6.4 GB vs 2.0 fps / 3.6 GB). Low-latency sessions are unaffected:
- * they hold at most a few hundred MB and keep SVT's automatic choice. */
+ * while its throughput does not follow: 1080p preset 6 (the default
+ * when this was measured), moving content, interleaved A/B on a 16-core
+ * desktop - 16 logical processors 12.9 fps / 2.54 GB peak, 4 logical
+ * processors 12.3 fps / 1.44 GB (4K: 1.5 fps / 6.4 GB vs 2.0 fps /
+ * 3.6 GB). Low-latency sessions are unaffected: they hold at most a few
+ * hundred MB and keep SVT's automatic choice. */
 constexpr int kSvtRecordingMaxLogicalProcessors = 4;
 
 /* The preset vocabularies of the engines whose preset is a number:

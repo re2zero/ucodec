@@ -294,7 +294,7 @@ AV1 的数值同时验证了两处易错点：OBU 内 R,G,B 顺序（API 的 G,B
 |---|---|---|---|
 | hevc 录屏 preset medium | `threads=1`：41.6 fps / 415 MB | x265 自动值（4）被帧池预算封顶：62.3 fps / 490 MB | **1.50×** |
 | hevc 4K 录屏 | `threads=1`：11.5 fps / 1356 MB | 自动值：16.1 fps / 1640 MB | **1.40×** |
-| av1 录屏 preset 6 | `threads=16`（16 核上的 SVT 自动值）：12.9 fps / 2543 MB | 逻辑处理器封顶 4：12.3 fps / 1443 MB | 0.95×（噪声内），**内存 −43%** |
+| av1 录屏 preset 6（旧默认） | `threads=16`（16 核上的 SVT 自动值）：12.9 fps / 2543 MB | 逻辑处理器封顶 4：12.3 fps / 1443 MB | 0.95×（噪声内），**内存 −43%** |
 | av1 4K 录屏 | `threads=16`：1.5 fps / 6380 MB | 封顶 4：2.0 fps / 3564 MB | **内存 −44%** |
 
 低延迟档位（默认不变，单轮参考值）：h264 220–245 fps、hevc 100–103 fps、
@@ -460,6 +460,47 @@ autopkgtest ../libucodec0_*.deb ../libucodec-dev_*.deb \
 无 root 的开发机可用 `dpkg-deb -x` 解到同一前缀，按
 `PATH`/`LD_LIBRARY_PATH`/`PKG_CONFIG_SYSROOT_DIR` 跑同一脚本做预检；
 该预检不作为发布证据。
+
+### 4.8 AV1 录屏档位证据（2026-11-29）
+
+**目标**：证明 SVT-AV1 录屏默认档位能 **1080p30 实时**编码，同时把
+峰值 RSS 限定在录屏器可接受范围；4K 如实记录为非实时（软件路径不承诺）。
+
+**非目标**：不覆盖硬件 AV1 编码（NVENC 走独立路径）、不覆盖画质主观
+评价；不改 SVT 的 RA/GOP 结构（仍是 B 帧 + 10 s intra period）。
+
+**量测**：本机 16 核桌面在用，录屏会话按 P1-7 封顶 **4 个逻辑处理器**；
+两套合成语料——encode harness 的移动 8x8 棋盘（整帧运动，较难）与
+FFmpeg `testsrc2` 1080p30（较接近桌面内容）；码率目标 8 Mbps。
+
+| 档位 | 1080p 稳态 fps（棋盘 / testsrc2） | 1080p 峰值 RSS | PSNR@8 Mbps（testsrc2） | 4K 稳态 fps / 峰值 |
+|---|---|---|---|---|
+| preset 6（旧默认） | 17.3 / 14.1 | 1.76 / 1.54 GB | 54.6 dB | 2.95 / 4.52 GB |
+| **preset 9（新默认）** | **53.1 / 61.7** | **1.49 / 1.37 GB** | **49.3 dB** | **11.5 / 3.95 GB** |
+| preset 10 | 54.5 / 75.8 | 1.44 / 1.33 GB | 48.2 dB | 11.9 / 3.86 GB |
+
+- 稳态 = 1080p 600 帧、4K 60 帧的端到端吞吐（含 flush 摊销）；PSNR 为
+  120 帧 `testsrc2` 对源逐像素（4 Mbps 目标下 preset 6/8/10 分别为
+  45.5/42.9/42.0 dB，趋势一致）。
+- 选择 preset 9：两套语料都在 30 fps 以上且留约 2× 余量；preset 8 在
+  testsrc2 只有 32.6 fps（余量 <10%），preset 10 同码率再低约 1.1 dB。
+- 4K 各档都低于 30 fps：软件 AV1 4K 实时不在承诺内，4K 录制应走硬件；
+  结论同步到 API 的「已知限制」。
+
+**门禁命令**（发布前必跑；默认 ctest 不跑，避免每次构建付 1080p 峰值
+1.4 GB / 7 s 的代价）：
+
+```bash
+UCODEC_AV1_RECORD_GATE=1 \
+  build-all/tests/unit/uc-test-perf \
+  --gtest_filter=PerfEncode.Av1Recording1080pRealtime
+```
+
+**期望**：`fps >= 25`（回归下限；产品目标 30，本机空载实测 43.7–44.8，
+300 帧含 flush）且峰值 RSS `<= 1.6 GiB`（本机实测 1.35 GiB）；无
+SVT-AV1 的构建 SKIP 并说明。
+若峰值在读测试前已超界（同一进程跑过更重的用例），RSS 断言降级为
+提示，门禁应以 `--gtest_filter` 单独运行。
 
 ## 5. 边界验证清单（必须覆盖）
 
@@ -637,6 +678,7 @@ HANDOFF。没有硬件的形状保持诚实 SKIP，不伪造通过。
 - [ ] debhelper 默认/NVENC 双包内容/Depends 正确。
 - [ ] `tests/packaging/check_debs.sh ..` 全绿。
 - [ ] `autopkgtest` 的 `core-smoke` + `plugin-smoke` PASS（记录发行版/测试床）。
+- [ ] `UCODEC_AV1_RECORD_GATE=1 uc-test-perf --gtest_filter=PerfEncode.Av1Recording1080pRealtime` 通过（§4.8：fps ≥ 25、峰值 RSS ≤ 1.6 GiB）。
 - [ ] 目标 TD 的边界测试通过；新增失败测试先红后绿。
 - [ ] 文档（API/DESIGN/DESIGN-ENGINES/TECH-DEBT/README）与代码一致。
 - [ ] 版本号/发布批次由用户拍板；不自动 bump。

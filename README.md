@@ -214,12 +214,12 @@ boundary, dependency rules and the full gate.
   their ABR+VBV CBR shape), recording sessions stay VBR/ABR with an
   optional `vbv_ms` bound; SVT-AV1 1.7 has no VBV knob. The software
   recording profile is memory-bounded by default (x264/x265 frame threads
-  follow a frame-pool budget, SVT-AV1 gets at most 4 logical processors).
+  follow a frame-pool budget; SVT-AV1 gets at most 4 logical processors and
+  runs enc_mode 9 by default: 53-62 fps / 1.4-1.5 GB at 1080p, enough for
+  real-time 1080p30; 4K stays below real time on software).
   OpenH264 and hardware sessions have no decoder thread knob
   (`UNSUPPORTED`); dav1d's default frame threads buffer a few pictures, so
-  pass `1` for the lowest decode latency (see API.md). The AV1 recording
-  profile (SVT-AV1 random access) is neither real time nor small - about
-  1.4 GB / 12 fps at 1080p on a 16-core desktop (TECH-DEBT TD-34).
+  pass `1` for the lowest decode latency (see API.md).
 - The core library is LGPL-3.0-or-later and links no x264/x265.
   H.264/HEVC software encode requires the optional GPL `ucodec-26x`
   plugin; without it those chain rows answer `UNSUPPORTED` with a reason

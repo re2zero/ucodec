@@ -183,11 +183,11 @@ autopkgtest ../libucodec0_*.deb ../libucodec-dev_*.deb \
   解码画面。低延迟软件会话是 CBR（1 秒 VBV：libvpx/SVT-AV1 原生 CBR，
   x264/x265 用 ABR+VBV 的 CBR 形状），录屏会话保持 VBR/ABR，`vbv_ms`
   可选地给摆幅加上限；SVT-AV1 1.7 没有 VBV 旋钮。软件录屏档位默认内存
-  有界（x264/x265 帧线程按帧池预算、SVT-AV1 最多 4 个逻辑处理器）。
-  OpenH264 与硬件会话没有解码线程旋钮（`UNSUPPORTED`）；dav1d 默认的
-  帧线程会缓冲若干张图，最低延迟请传 `1`（见 API.md）。AV1 录屏档位
-  （SVT-AV1 随机访问）既非实时也不省内存——16 核桌面 1080p 约 1.4 GB /
-  12 fps（TECH-DEBT TD-34）。
+  有界（x264/x265 帧线程按帧池预算、SVT-AV1 最多 4 个逻辑处理器与
+  默认 `enc_mode 9`：1080p 约 53–62 fps / 1.4–1.5 GB，可 1080p30 实时；
+  4K 仍非实时，需硬件编码）。OpenH264 与硬件会话没有解码线程旋钮
+  （`UNSUPPORTED`）；dav1d 默认的帧线程会缓冲若干张图，最低延迟请传
+  `1`（见 API.md）。
 - 核心库是 LGPL-3.0-or-later，不链 x264/x265。H.264/HEVC 软件编码需要
   可选的 GPL `ucodec-26x` 插件；未安装时对应链位返回 `UNSUPPORTED`
   并在原因里指明包名。加载插件会使组合进程成为 GPL-3.0-or-later。

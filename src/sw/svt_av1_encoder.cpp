@@ -317,9 +317,10 @@ public:
      * consecutive-B-frame knob in this integration: the prediction
      * structure is pred_structure + hierarchical_levels, and cutting
      * look_ahead_distance below the mini-GOP changes the encode shape
-     * rather than trading quality (1080p preset 6, 4 logical processors:
-     * 23 fps with the default / 32 / 40 frames, 13 fps with 20 or less
-     * and a different tool set - measured 2026-11-27). A recording
+     * rather than trading quality (1080p preset 6 - the default when
+     * this was measured - 4 logical processors: 23 fps with the default
+     * / 32 / 40 frames, 13 fps with 20 or less and a different tool set
+     * - measured 2026-11-27). A recording
      * session that asks for either is refused whole; a low-latency
      * session already encodes without lookahead or B pictures, so
      * asking for 0 there is vacuous and accepted.
@@ -408,9 +409,10 @@ private:
      * either, low latency leaves the choice to SVT (0) and recording is
      * bounded by kSvtRecordingMaxLogicalProcessors: SVT's memory steps
      * up with every group of four logical processors while its
-     * throughput does not follow (1080p preset 6, moving content,
-     * interleaved A/B on a 16-core desktop: 12.9 fps / 2.54 GB at 16,
-     * 12.3 fps / 1.44 GB at 4; 4K peak 6.4 GB -> 3.6 GB). */
+     * throughput does not follow (1080p preset 6 - the default when
+     * this was measured - moving content, interleaved A/B on a 16-core
+     * desktop: 12.9 fps / 2.54 GB at 16, 12.3 fps / 1.44 GB at 4; 4K
+     * peak 6.4 GB -> 3.6 GB). */
     int logical_processors() const {
         if (cfg_.sw_tuning.has && cfg_.sw_tuning.threads > 0)
             return cfg_.sw_tuning.threads;

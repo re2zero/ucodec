@@ -39,7 +39,13 @@ const char* const kVpxLl[] = {"deadline", "realtime", "cpu-used", "8",
                               nullptr};
 const char* const kVpxRec[] = {"deadline", "good", "cpu-used", "4", nullptr};
 const char* const kSvtLl[] = {"preset", "10", nullptr};
-const char* const kSvtRec[] = {"preset", "6", nullptr};
+/* AV1 recording default: SVT-AV1 random access must sustain 1080p30
+ * without dropping frames. Preset 6 (the old default) measured 14-17 fps
+ * at 1080p with the 4-logical-processor cap; preset 9 runs 53-62 fps at
+ * ~1.4-1.5 GB peak RSS and keeps the RA structure (B frames, 10 s intra
+ * period). Preset 10 is faster still but costs ~1.1 dB PSNR at the same
+ * rate. 4K stays below realtime on software (preset 9 ~11.5 fps). */
+const char* const kSvtRec[] = {"preset", "9", nullptr};
 
 /* Direct-engine chains: ordered registry ids, chain order == create-time
  * try order, software slot last. Every slot is a direct engine.

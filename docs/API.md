@@ -305,9 +305,9 @@ VBV 不增加帧延迟：低延迟契约（无 B、`dts==pts`）不变。
 
 - SVT-AV1 的预测结构由 `pred_structure` + `hierarchical_levels` 固定，
   `look_ahead_distance` 压到 mini-GOP 以下会改变编码形状而不是只换质量
-  （1080p preset 6：默认/32/40 帧前视 23 fps，≤20 帧 13 fps 且工具集
-  不同），所以两者都不作为旋钮暴露。低延迟会话本来就无前视、无 B：在这
-  类会话上请求 `lookahead=0`/`bframes=0` 视作成立。
+  （1080p preset 6，当时的默认：默认/32/40 帧前视 23 fps，≤20 帧 13 fps
+  且工具集不同），所以两者都不作为旋钮暴露。低延迟会话本来就无前视、
+  无 B：在这类会话上请求 `lookahead=0`/`bframes=0` 视作成立。
 - **`threads` 是上限**：引擎用不完时按自己的上限钳制而不是拒绝（x264
   128、x265 16；x265 的 `encoder_open` 对 >16 直接返回 NULL）。
 - **录屏档位的默认形状**（`low_latency=0` 且软件引擎）内存有界：
@@ -318,9 +318,14 @@ VBV 不增加帧延迟：低延迟契约（无 B、`dts==pts`）不变。
   - x265 从它自己的自动帧线程数出发，再被同一帧池预算封顶（16 核上自动
     为 4）：交错 A/B 实测 1080p 录屏 42 → 62 fps，4K 11.5 → 16 fps，每多
     一个帧线程约多 8 个常驻帧。
+  - SVT-AV1 录屏默认 `enc_mode 9`：1080p 在 4 个逻辑处理器上
+    实测 53–62 fps、峰值 RSS 1.4–1.5 GB，满足 1080p30 实时；旧的
+    preset 6 只有 14–17 fps。preset 10 更快但同码率低约 1 dB。4K 各档
+    都低于实时（preset 9 约 11.5 fps / 3.9 GB）。
   - SVT-AV1 录屏最多 4 个 `logical_processors`：吞吐在 4 之后不再增长，
-    内存却按每 4 个处理器成阶上跳（1080p preset 6 移动画面：16 个
-    12.9 fps / 2.5 GB，4 个 12.3 fps / 1.4 GB；4K 峰值 6.4 GB → 3.6 GB）。
+    内存却按每 4 个处理器成阶上跳（1080p preset 6 旧默认、移动画面：
+    16 个 12.9 fps / 2.5 GB，4 个 12.3 fps / 1.4 GB；4K 峰值
+    6.4 GB → 3.6 GB）。
   - libvpx VP9 的内存不随线程变化，保持默认（CPU 数）。
   - `UCODEC_ENC_THREADS` 保留原有的进程级覆盖语义，显式调参优先于它。
 - **时机**：必须在第一帧提交前调用（preset/前视/线程要重开库会话，只有
@@ -730,9 +735,11 @@ cc app.c $(pkg-config --cflags --libs ucodec) -o app
   libvpx 实现；OpenH264 与硬件会话（VAAPI/NVDEC）回答 `UNSUPPORTED`
   （见上文「线程预算（P1-7）」）。dav1d 的默认（每 CPU 一线程）会缓冲若干
   张图，最低延迟需显式 `threads=1`。
-- AV1 录屏档位（SVT-AV1 随机访问结构）内存大且非实时：1080p 约 1.4 GB /
-  12 fps，4K 约 3.6 GB / 2 fps（preset 6，移动画面，16 核实测；TECH-DEBT
-  TD-34）。
+- AV1 录屏默认 `enc_mode 9`（随机访问结构）：1080p 在 4 个逻辑处理器上
+  实测 53–62 fps、峰值 1.4–1.5 GB，可 1080p30 实时；4K 仍非实时（约
+  11.5 fps / 3.9 GB），要 4K 实时请走硬件编码。preset 10 更快但同码率
+  低约 1 dB；preset 6（旧默认）1080p 只有 14–17 fps。门禁见
+  `docs/TESTING.md` 的 `UCODEC_AV1_RECORD_GATE`。
 - libde265 1.0.16 在 B 帧时域 MV 预测里读未初始化堆：堆里有回收数据时，
   GOP 尾部的非参考 B 帧会与参考解码不一致（FFmpeg 原生解码器仲裁，
   TECH-DEBT TD-35）。上游 1.1.3 已修复该读取（2026-11-29 复验：两套
