@@ -37,7 +37,7 @@ jobs:
             build-essential cmake pkg-config \
             libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
             libvpx-dev libdav1d-dev libopenh264-dev libde265-dev \
-            libsvtav1-dev
+            libsvtav1enc-dev
       - name: Configure (LGPL core, plugin off)
         run: >
           cmake -S . -B build-lgpl -DUCODEC_BUILD_26X_PLUGIN=OFF
@@ -65,7 +65,7 @@ jobs:
             libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
             libgtest-dev \
             libx264-dev libx265-dev libvpx-dev libdav1d-dev \
-            libopenh264-dev libde265-dev libsvtav1-dev
+            libopenh264-dev libde265-dev libsvtav1enc-dev
       - name: Configure (Werror)
         run: >
           cmake -S . -B build -DUCODEC_WERROR=ON
@@ -88,7 +88,7 @@ jobs:
             libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
             libgtest-dev \
             libx264-dev libx265-dev libvpx-dev libdav1d-dev \
-            libopenh264-dev libde265-dev libsvtav1-dev
+            libopenh264-dev libde265-dev libsvtav1enc-dev
       - name: Configure (ASan + Werror)
         run: >
           cmake -S . -B build -DUCODEC_ENABLE_ASAN=ON -DUCODEC_WERROR=ON
@@ -114,7 +114,7 @@ jobs:
             libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
             libgtest-dev \
             libx264-dev libx265-dev libvpx-dev libdav1d-dev \
-            libopenh264-dev libde265-dev libsvtav1-dev
+            libopenh264-dev libde265-dev libsvtav1enc-dev
       - name: Install ffnvcodec headers (pinned, no driver needed)
         run: |
           git clone --depth 1 --branch n12.1.14.0 \
@@ -143,7 +143,7 @@ jobs:
             clang cmake pkg-config \
             libva-dev libdrm-dev libegl-dev libgles-dev libgbm-dev \
             libx264-dev libx265-dev libvpx-dev libdav1d-dev \
-            libopenh264-dev libde265-dev libsvtav1-dev
+            libopenh264-dev libde265-dev libsvtav1enc-dev
           # The libFuzzer runtime package follows the clang major version
           # (libfuzzer-18-dev on noble, etc.).
           sudo apt-get install -y --no-install-recommends \
