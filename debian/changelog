@@ -1,3 +1,37 @@
+ucodec (0.4.0) unstable; urgency=medium
+
+  * 10-bit encode: x265/SVT-AV1 10-bit, VP9 Profile 2, VAAPI HEVC
+    Main10 and NVENC HEVC/AV1 10-bit, including P010/YUV420P10 input
+    and the dmabuf legs; AV1 Main10 is verified on RTX 5090.
+  * Encoder control surface: cross-engine keyframe requests, dynamic
+    bitrate retargeting, per-session thread budgets, explicit software
+    tuning (fields mask), CBR/VBV rate control, SDR/HDR10 static
+    metadata, and runtime software fallback when a hardware session
+    fails.
+  * Decoder robustness: runtime UNSUPPORTED continuation across the
+    engine chain, sticky out-of-face shape refusals, H.264 DPB reset at
+    IDR boundaries, OpenH264 reorder handling (including the 2.4
+    deferred-unreference change), VP9 display-time PTS and superframe
+    delivery, and dav1d EAGAIN handling.
+  * Direct NVDEC dma-buf output plus per-node VAAPI selection
+    (ucodec_probe_nodes() / render_node).
+  * Licensing and packaging: GPL x264/x265 live in the optional
+    ucodec-26x runtime plugin, the LGPL core has no x264/x265 NEEDED,
+    plugin discovery covers user/system/build-tree paths with
+    query/rescan/missing callbacks, and the src/parse H.264/HEVC/VP9/
+    MP4 implementations are rewritten from the published
+    specifications. Adds autopkgtest core/plugin smoke, the deb content
+    gate, the ABI export check and libFuzzer targets.
+  * AV1 recording defaults to SVT-AV1 enc_mode 9: 1080p stays above
+    30 fps within the 1.6 GiB RSS gate, with an opt-in real-time gate;
+    hosted CI covers Werror, ASan, NVENC compile, LGPL core and fuzz.
+  * OpenH264 2.4 compatibility: the IDR reorder drain is gated on
+    WelsGetCodecVersion() so 2.4's sequence-aware reorder and deferred
+    unreferencing keep the DPB intact; the 4-core CI thread-bound test
+    skips where the bound is not observable.
+
+ -- ucodec maintainers <ucodec@localhost>  Mon, 30 Nov 2026 12:00:00 +0800
+
 ucodec (0.3.2) unstable; urgency=medium
 
   * HEVC software decode shape contract: libde265 can allocate

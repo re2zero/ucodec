@@ -5,7 +5,7 @@
 Linux 硬件优先、软件自动回退的 **H.264/HEVC/VP9/AV1 编解码公共库**。
 纯 C++17 库体 + C11 公共 API，CMake 构建，deb 出包。
 
-当前版本：**0.3.2**。仓库状态：`main` 跟踪 `origin/main`。
+版本发布历史见 [debian/changelog](debian/changelog)。仓库状态：`main` 跟踪 `origin/main`。
 
 ## 许可证
 

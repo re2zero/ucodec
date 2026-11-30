@@ -20,8 +20,8 @@ extern "C" {
 /* Keep in sync with project(ucodec VERSION ...) in CMakeLists.txt; the
  * configure step hard-fails when these drift. */
 #define UCODEC_VERSION_MAJOR 0
-#define UCODEC_VERSION_MINOR 3
-#define UCODEC_VERSION_PATCH 2
+#define UCODEC_VERSION_MINOR 4
+#define UCODEC_VERSION_PATCH 0
 
 /* Symbol visibility (P2-1). The libraries are built with hidden default
  * visibility plus a linker version script, so only the entry points

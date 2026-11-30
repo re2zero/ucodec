@@ -5,8 +5,8 @@
 A hardware-first, software-fallback **H.264/HEVC/VP9/AV1 codec library for Linux**.
 Pure C++17 with a C11 public API, CMake build, deb packaging.
 
-Current release: **0.3.2**. Repository state: `main` tracks
-`origin/main`.
+Release history: [debian/changelog](debian/changelog). Repository
+state: `main` tracks `origin/main`.
 
 ## License
 
