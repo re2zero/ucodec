@@ -455,7 +455,9 @@ hosted `build-test`/`asan` 的 noble 红灯已修：
 
 验证：本机注入 noble 的 OpenH264 2.4.1 后，`build-all`/`build-asan` 全量
 ctest 均 **38/38**（1 SKIP `e2e_decode_dmabuf_egl`）；系统 2.3.1 同为
-38/38。hosted runner 复跑作为最终证据。
+38/38；4 核模拟（`taskset -c 0-3`）全量 38/38（线程上限用例 SKIP）。
+2026-11-30 `d85998c` 的 hosted 复跑（run 46353054600）五个 job 全绿：
+`build-test`/`asan`/`nvenc-compile`/`lgpl-core`/`fuzz-smoke`。
 
 ### 4.7 打包冒烟与 autopkgtest（P2-4）
 
