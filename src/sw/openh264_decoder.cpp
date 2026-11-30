@@ -166,6 +166,16 @@ public:
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "openh264 engine serves h264 only");
         }
+        /* The IDR reorder drain below is only needed by OpenH264 < 2.4:
+         * its reorder queue sorts by the raw POC lsb and loses GOP-tail
+         * pictures when a periodic IDR reuses the lsb range (TD-30).
+         * 2.4.0 added sequence-number-aware reordering and defers
+         * unreferencing while an output picture is still held
+         * (pSetUnRef); forcing the drain there releases the new IDR
+         * early and leaves the DPB without a free slot on B-pyramid
+         * streams. Let the decoder's own reorder window handle 2.4+. */
+        const OpenH264Version ver = WelsGetCodecVersion();
+        idr_drain_ = ver.uMajor < 2 || (ver.uMajor == 2 && ver.uMinor < 4);
         if (cfg_.output != UCODEC_OUTPUT_RAM) {
             return fail(reason, UCODEC_ERR_UNSUPPORTED,
                         "openh264 engine delivers RAM frames only");
@@ -210,9 +220,10 @@ public:
          * belongs to. */
         const int got = decode_one(data, size, cb, pts);
         if (got < 0) return UCODEC_ERR_SW_FAILED;
-        /* An IDR closes the previous display sequence: drain before the
-         * next AU can enter the (POC-lsb keyed) reorder buffer. */
-        if (has_idr_nal(data, size)) return drain_reorder(cb);
+        /* OpenH264 < 2.4 only: an IDR closes the previous display
+         * sequence, and that decoder's POC-lsb-keyed reorder queue must
+         * be drained before the next AU enters it. */
+        if (idr_drain_ && has_idr_nal(data, size)) return drain_reorder(cb);
         return UCODEC_OK;
     }
 
@@ -389,6 +400,7 @@ private:
      * call at UNSUPPORTED (the stream cannot come back into the face
      * without a new sequence) */
     bool shape_unsupported_ = false;
+    bool idr_drain_ = true; /* OpenH264 < 2.4 needs it; set in init() */
     std::string err_;
 };
 

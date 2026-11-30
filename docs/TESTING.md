@@ -442,13 +442,20 @@ build + 全量 ctest、ASan build + ctest、NVENC 纯编译（ffnvcodec 头
 开启时缺硬件即红）。hosted runner 没有 `/dev/dri`，硬件腿按诚实 SKIP
 处理，真机门禁仍以 §6 的 fleet 为准。
 
-**CI 现状（2026-11-29）**：`nvenc-compile`/`lgpl-core`/`fuzz-smoke` 已绿；
-hosted `build-test`/`asan` 仍红，均非 TD-34 引入：`encoder_ram` 的 h264
-帧数/码率用例与 `va_direct_crossval` 的 `openh264 leg lost pictures`
-指向 Ubuntu noble 的 OpenH264 2.4.x 与本地 2.3.1 的行为差异；
-`Av1RecordingLogicalProcessorsAreBounded` 假设机器 >4 核（4 核 runner 上
-默认与显式 16 都是 172 线程）；`soak_encode` 67 s 失败待查。下一 WP：
-OpenH264 2.4/noble 兼容 + 4 核断言 + soak 诊断。
+**CI 现状（2026-11-30）**：`nvenc-compile`/`lgpl-core`/`fuzz-smoke` 绿；
+hosted `build-test`/`asan` 的 noble 红灯已修：
+
+- OpenH264 2.4.x 不再在 IDR 处强制排空重排窗口（`<2.4` 才排空）：2.4 的
+  序号感知重排 + `pSetUnRef` 延迟解引用在强制排空下会让 B-pyramid 流耗尽
+  `iNumRefFrames+2` 的 DPB（`PrefetchPic ERROR`）。`encoder_ram` 的 h264
+  帧数/码率用例、`va_direct_crossval` 的 `openh264 leg lost pictures` 与
+  `soak_encode` 的 decode/count gate 同源。
+- `Av1RecordingLogicalProcessorsAreBounded` 在 ≤4 逻辑处理器的机器上跳过
+  （SVT 把显式 16 钳到 4，默认与显式预算的线程数相同，上限不可观测）。
+
+验证：本机注入 noble 的 OpenH264 2.4.1 后，`build-all`/`build-asan` 全量
+ctest 均 **38/38**（1 SKIP `e2e_decode_dmabuf_egl`）；系统 2.3.1 同为
+38/38。hosted runner 复跑作为最终证据。
 
 ### 4.7 打包冒烟与 autopkgtest（P2-4）
 

@@ -14,6 +14,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #if defined(__SANITIZE_ADDRESS__)
@@ -1756,8 +1760,25 @@ TEST(EncoderRam, HevcRecordingFrameThreadsFollowTheBudget) {
  * at 320x240, 16 run ~350 (the encoder spawns one group per picture
  * row band on top of the look-ahead and rate-control pools). The
  * recording default is bounded (kSvtRecordingMaxLogicalProcessors = 4):
- * it must run on strictly fewer threads than an explicit 16. */
+ * it must run on strictly fewer threads than an explicit 16. A machine
+ * with only 4 logical processors cannot show the difference (SVT clips
+ * the explicit 16 to the same 4), so skip the comparison there. */
+static int available_logical_cpus() {
+#if defined(__linux__)
+    cpu_set_t set;
+    if (::sched_getaffinity(0, sizeof(set), &set) == 0)
+        return CPU_COUNT(&set);
+#endif
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw ? static_cast<int>(hw) : 1;
+}
+
 TEST(EncoderRam, Av1RecordingLogicalProcessorsAreBounded) {
+    const int cpus = available_logical_cpus();
+    if (cpus <= 4)
+        GTEST_SKIP() << "recording cap (4 logical processors) is not "
+                        "observable on "
+                     << cpus << " CPUs";
     const int base = task_count();
     ASSERT_GE(base, 1);
     ucodec_encoder* bounded = make_enc("av1", 320, 240, 800000,
