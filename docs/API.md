@@ -32,8 +32,9 @@ const char* ucodec_probe_last_reason(void);
 ```
 
 每进程一次缓存，不崩溃。`codec_caps[]` 恒枚举内建 codec 行
-（`h264/hevc/vp9/av1`）；位只在直调引擎真机试用成功后为 1，0 表示
-“未验证/不支持”。
+（`h264/hevc/vp8/vp9/av1`）；位只在直调引擎真机试用成功后为 1，0 表示
+“未验证/不支持”。VP8 的编解码链都是软件直调引擎，没有 VAAPI/NVDEC 试探，
+因此其四位恒 0，不代表“不可用”。
 
 - `vaapi_enc/vaapi_dec`：直调 VAAPI 试编码/试解码。
 - `nvenc/nvdec`：仅 `UCODEC_ENABLE_NVENC=ON` 构建有意义；未启用恒 0。
@@ -96,7 +97,7 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 
 | 字段 | 语义 |
 |---|---|
-| `codec` | `h264`/`hevc`/`vp9`/`av1` 或标准 tag（`avc1/hvc1/hev1/vp09/av01`） |
+| `codec` | `h264`/`hevc`/`vp8`/`vp9`/`av1` 或标准 tag（`avc1/hvc1/hev1/vp08/vp09/av01`） |
 | `width/height` | >0，≤8192 |
 | `fps` | 1..240 |
 | `bitrate` | bits/s，>0 |
@@ -114,14 +115,14 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
 - `ucodec_encoder_flush` 在从未提交过帧的会话上快速返回 `UCODEC_OK`
   （零包），会话之后仍可正常编码；有帧的会话按引擎排空（SVT-AV1
   1.7 的零帧 EOS 路径会永久阻塞，引擎自行短路）。
-- h264/hevc 输出 Annex-B；vp9 输出裸帧序列；av1 输出 low-overhead OBU。
+- h264/hevc 输出 Annex-B；vp8/vp9 输出裸帧序列；av1 输出 low-overhead OBU。
 
 ### 帧输入
 
 - `frame->width/height` 必须等于配置值。
 - 位深是**会话契约**，由 `bit_depth` 选择；跨位深提交一律
   `INVALID_ARG`（不静默截断、不静默升位）：
-  - 8-bit 会话：h264 接受 YUV420P/NV12；hevc/vp9/av1 仅 YUV420P。
+  - 8-bit 会话：h264 接受 YUV420P/NV12；hevc/vp8/vp9/av1 仅 YUV420P。
     VAAPI/NVENC：接受 YUV420P/NV12，内部交织为 NV12；要求偶数尺寸。
   - 10-bit 会话（P1-5）：接受 `UCODEC_FMT_YUV420P10`（planar、10 bit
     在低位）与 `UCODEC_FMT_P010`（2 plane、10 bit 在高位、UV 交织）；
@@ -134,6 +135,8 @@ void            ucodec_encoder_destroy(ucodec_encoder*);
   - **libvpx（vpx-vp9）**：VP9 Profile2 8/10-bit（`g_profile=2`、
     `VPX_IMG_FMT_I42016`、`VPX_CODEC_USE_HIGHBITDEPTH`）；链接库无
     `CONFIG_VP9_HIGHBITDEPTH` 时 10-bit 请求 `UNSUPPORTED`。
+  - **libvpx（vpx-vp8）**：VP8 只有 8-bit 4:2:0；10-bit 请求在 create 期
+    `UNSUPPORTED`，输入只接受 YUV420P。
   - **VAAPI（hevc）**：HEVC Main/Main10 8/10-bit（P010 surface/VAImage，
     打包 VPS/SPS 位深字段）；驱动无 Main10 编码入口时 `UNSUPPORTED`，
     链继续。
@@ -201,11 +204,11 @@ SOVERSION 0）：每次调用**排队一个强制 IDR**，在下一次
 `encode_ram`/`encode_dmabuf` 提交时消费；两次调用 = 接下来两帧各一个
 IDR。提交被引擎拒绝（参数/尺寸错误等）时请求不消费，留给下一次成功提交。
 NULL/已销毁/非法句柄 → `INVALID_ARG`；引擎没有该开关时
-`UNSUPPORTED`（原因进日志；当前 7 个编码引擎全部实现，该分支是后续
-引擎槽的诚实兜底）。会话 API 单线程，勿与 encode/destroy 并发。
+`UNSUPPORTED`（原因进日志；当前编码引擎均实现，该分支是后续引擎槽的
+诚实兜底）。会话 API 单线程，勿与 encode/destroy 并发。
 
 语义是**提交序承诺**：被请求的那一帧编码为 IDR。低延迟（无 B）会话里
-x264/x265/vpx-vp9 的下一个回调包就是它；SVT-AV1 保留自己的 PPCS 流水线
+x264/x265/vpx-vp8/vpx-vp9 的下一个回调包就是它；SVT-AV1 保留自己的 PPCS 流水线
 （preset 10 实测约 2 帧延迟），key 仍落在目标帧的包位。录屏（B 帧/前视）
 会话里重排窗口内已提交的包仍先交付，IDR 出现在目标帧自己的包位
 （`pts` 不变）。`dts` 单调性与 `low_latency=1 ⇒ dts==pts` 恒等式都不因
@@ -292,6 +295,7 @@ ucodec_sw_tuning t = {.fields = UCODEC_SW_TUNING_THREADS |
 | x265 | 预设名 | 帧线程 | `rc-lookahead` | `bframes` | ✔ |
 | SVT-AV1 | `enc_mode`，十进制 `"0"`..`"13"` | `logical_processors` | ✘ | ✘ | ✘（1.7 无 VBV 旋钮） |
 | libvpx VP9 | `cpu-used`，十进制 `"0"`..`"8"` | `g_threads` | `g_lag_in_frames` | ✘（`0` 视作成立：VP9 无 B 帧） | ✔ |
+| libvpx VP8 | `cpu-used`，十进制 `"0"`..`"8"` | `g_threads` | `g_lag_in_frames` | ✘（`0` 视作成立：VP8 无 B 帧） | ✔ |
 
 **码率控制（P1-8）**：`low_latency=1` 的会话是 **CBR**（x264/x265 的
 公共 API 没有 CBR 枚举，CBR 形状 = ABR + VBV 且峰值率等于目标；libvpx
@@ -495,9 +499,9 @@ void            ucodec_decoder_destroy(ucodec_decoder*);
 
 ### 包格式
 
-- 默认：h264/hevc Annex-B 访问单元；vp9 裸帧序列；av1 low-overhead OBU。
+- 默认：h264/hevc Annex-B 访问单元；vp8/vp9 裸帧序列；av1 low-overhead OBU。
 - `UCODEC_PKTS_LENGTH_PREFIXED`：MP4/Matroska 逐样本形式；h264/hevc 在
-  公共层经 `Mp4ToAnnexb` 转换并注入 extradata 参数集；vp9/av1 两模式
+  公共层经 `Mp4ToAnnexb` 转换并注入 extradata 参数集；vp8/vp9/av1 两模式
   恒等直通。
 - LP+h264/hevc 缺 extradata、非法 `packet_format` → `INVALID_ARG`。
 - 畸形 extradata：create 可能通过，转换期拒绝 → `INVALID_ARG`（不触发
@@ -554,6 +558,8 @@ reason 为 `no-output-watchdog=64 -> sw fallback`；不允许（或 DMABUF）
   `colour_description`，以及 SEI 137（mastering display）与 144（content
   light level）；SPS 更新时以最新参数集为准。
 - vp9：未压缩帧头的 `color_space`（3-bit）与 `color_range`。
+- vp8：暂无 in-band 色彩解析，恒返回 `UNSUPPORTED`（色彩信息取容器
+  Colour/Matroska 元素，播放器侧自行传入渲染）。
 - av1：sequence header `color_config` 与 HDR_CLL/HDR_MDCV metadata OBU；
   定点值换算回 SEI 单位，OBU 的 R,G,B 顺序重排为 API 的 G,B,R。
 
@@ -564,11 +570,12 @@ reason 为 `no-output-watchdog=64 -> sw fallback`；不允许（或 DMABUF）
 `DESIGN-ENGINES.md`）；VP9 in-band 没有 PQ/HLG 区分，VP9 HDR 流的权威
 色彩信息应在容器（WebM/Matroska `Colour`）。
 
-软件交付面形状门（TD-31）：公开输出面只覆盖 4:2:0 8/10-bit。`vpx-vp9`/
-`dav1d` 只交付 I420（VP9 Profile1/3、AV1 High profile 的 4:2:2/4:4:4 等
-在出帧点返回 `UNSUPPORTED`）；H.264 软件腿（OpenH264）在首个 SPS 拒绝
-High10/High422/High444/CAVLC444 及非 8-bit 4:2:0 的 high-family SPS；
-NVDEC 的 VP9 在首次 decode 按未压缩帧头拒绝 P1/P3。判定是**粘性**的：
+软件交付面形状门（TD-31）：公开输出面只覆盖 4:2:0 8/10-bit。`vpx-vp8`/
+`vpx-vp9`/`dav1d` 只交付 I420（VP8 8-bit；VP9 Profile1/3、AV1 High
+profile 的 4:2:2/4:4:4 等在出帧点返回 `UNSUPPORTED`）；H.264 软件腿
+（OpenH264）在首个 SPS 拒绝 High10/High422/High444/CAVLC444 及非 8-bit
+4:2:0 的 high-family SPS；NVDEC 的 VP9 在首次 decode 按未压缩帧头拒绝
+P1/P3。判定是**粘性**的：
 后续包与 `flush` 继续返回 `UNSUPPORTED`，不会出现“`OK` + 0 帧”的健康
 会话；P1-4 续链落到这些引擎时同样以 `chain-exhausted` 收口。需要
 I422/I444 输出属于公共格式面扩展（TECH-DEBT TD-05），当前不支持。
@@ -596,6 +603,7 @@ I422/I444 输出属于公共格式面扩展（TECH-DEBT TD-05），当前不支�
 | libde265（hevc） | worker 线程（WPP/任务并行） | 无：图像在各自的 AU 内完成 |
 | dav1d（av1） | `n_threads`：`n≥2` 时 dav1d 自行拆成帧线程 + tile 线程 | **有**：帧线程会缓冲最多 `dav1d_get_frame_delay()` 张图（16 线程为 4）。低延迟场景请用 `threads=1` |
 | libvpx（vp9） | 解码器 `threads`（tile 级并行） | 无 |
+| libvpx（vp8） | 无（单线程） | 无：VP8 没有 tile；frame-parallel 会跨调用移动输出图并破坏逐包 PTS |
 | OpenH264、VAAPI、NVDEC | 无旋钮 → `UNSUPPORTED` | — |
 
 预算是**引擎级**属性：硬件会话上回 `UNSUPPORTED` 且不记录，所以这种会话
@@ -715,8 +723,14 @@ cc app.c $(pkg-config --cflags --libs ucodec) -o app
 - 10-bit 编码由 x265（HEVC）、SVT-AV1（AV1）、libvpx（VP9 Profile2）、
   VAAPI（HEVC Main10）与 NVENC（HEVC Main10 / AV1，按驱动能力位）提供；
   H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、VP9 P1/P3、AV1 P1/P2
-  不在能力面。
-- VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）。
+  不在能力面。VP8 只有 8-bit 4:2:0，没有 10-bit/其他采样面。
+- VP8 复用 libvpx 的 CBR/VBR，但 libvpx VP8 的码率跟踪范围明显窄于
+  VP9：320x240 硬内容上 800 kbps 目标的实测约 1.66 Mbps，4 Mbps 目标
+  饱和在 1.3–1.8 Mbps（独立直调 `vpx_codec_vp8_cx` 同样复现，属上游
+  行为）。`ucodec_encoder_set_bitrate` 的会话语义仍成立（原地改参、
+  不丢帧、不换路径），但不要把它当作严格 CBR 传输使用。
+- VAAPI VP9/AV1 编码、VAAPI AV1 解码无直调引擎（TECH-DEBT TD-01/02/03）；
+  VP8 的 VAAPI/NVDEC 直调引擎也未声明，编解码都走软件 `vpx-vp8`。
 - NVDEC DMA-BUF 导出为线性 GBM NV12/P010（P1-9，EGL-CUDA 互操作）；NVDEC
   中途分辨率变化不支持。
 - 单帧任一方向超过 `UCODEC_MAX_DIMENSION`（8192 luma 采样）的流被

@@ -486,6 +486,59 @@ TEST(DecoderRam, EmbeddedTrialStreamsDecode) {
     }
 }
 
+TEST(DecoderRam, KnownVp8Keyframe) {
+    /* Independent libvpx-encoded keyframe (not our encoder's output), so
+     * this gate catches a wrong packet contract as well as a decoder
+     * regression. The alias vp08 is the MP4/MKV tag form. */
+    for (const char* codec : {"vp8", "vp08"}) {
+        ucodec_decoder* d = make_dec(codec);
+        ASSERT_NE(nullptr, d) << codec;
+        ucodec_test::FrameSink fs;
+        ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+        EXPECT_EQ(UCODEC_OK,
+                  ucodec_decoder_decode(
+                      d, testvec::vp8_keyframe,
+                      static_cast<int>(testvec::vp8_keyframe_len), 7))
+            << codec;
+        EXPECT_EQ(UCODEC_OK, ucodec_decoder_flush(d)) << codec;
+        ASSERT_EQ(1u, fs.frames.size()) << codec;
+        EXPECT_EQ(16, fs.frames[0].width) << codec;
+        EXPECT_EQ(16, fs.frames[0].height) << codec;
+        EXPECT_EQ(UCODEC_FMT_YUV420P, fs.frames[0].format) << codec;
+        EXPECT_EQ(7, fs.frames[0].pts) << codec;
+        ucodec_decoder_destroy(d);
+    }
+}
+
+TEST(DecoderRam, Vp8GarbageThenKeyframeRecovers) {
+    ucodec_decoder* d = make_dec("vp8");
+    ASSERT_NE(nullptr, d);
+    ucodec_test::FrameSink fs;
+    ucodec_decoder_set_ram_cb(d, FrameSink::cb, &fs);
+
+    /* Below max_consecutive_errors: a damaged packet is counted, the
+     * session stays live, and the next keyframe decodes normally. */
+    uint8_t garbage[256];
+    for (size_t i = 0; i < sizeof(garbage); ++i)
+        garbage[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+    for (int i = 0; i < 5; ++i) {
+        const ucodec_status st =
+            ucodec_decoder_decode(d, garbage, sizeof(garbage), i);
+        EXPECT_TRUE(st == UCODEC_OK || st == UCODEC_ERR_SW_FAILED)
+            << "garbage " << i << " st=" << st;
+    }
+    EXPECT_EQ(UCODEC_OK,
+              ucodec_decoder_decode(d, testvec::vp8_keyframe,
+                                    static_cast<int>(testvec::vp8_keyframe_len),
+                                    5));
+    EXPECT_EQ(UCODEC_OK, ucodec_decoder_flush(d));
+    EXPECT_EQ(1u, fs.frames.size());
+    if (!fs.frames.empty()) {
+        EXPECT_EQ(5, fs.frames[0].pts);
+    }
+    ucodec_decoder_destroy(d);
+}
+
 TEST(DecoderRam, TruncatedPacketNoCrash) {
     ucodec_decoder* d = make_dec("h264");
     ASSERT_NE(nullptr, d);

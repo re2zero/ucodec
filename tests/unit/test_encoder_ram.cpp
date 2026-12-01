@@ -180,8 +180,9 @@ static void ModernSwRoundTrip(const char* codec, int frames) {
     ucodec_test::PacketSink sink;
     ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, frames, &sink));
     ASSERT_FALSE(sink.packets.empty());
-    /* No Annex-B here: VP9 is a raw frame sequence, AV1 is low-overhead
-     * OBU - the packet shape check is the decoder round trip itself. */
+    /* No Annex-B here: VP8/VP9 are raw frame sequences, AV1 is
+     * low-overhead OBU - the packet shape check is the decoder round
+     * trip itself. */
     EXPECT_EQ(1, sink.packets.front().key) << codec;
 
     ucodec_dec_config dc{};
@@ -213,6 +214,8 @@ static void ModernSwRoundTrip(const char* codec, int frames) {
     ucodec_decoder_destroy(d);
     ucodec_encoder_destroy(e);
 }
+
+TEST(EncoderRam, Vp8RoundTrip) { ModernSwRoundTrip("vp8", 10); }
 
 TEST(EncoderRam, Vp9RoundTrip) { ModernSwRoundTrip("vp9", 10); }
 
@@ -276,7 +279,7 @@ TEST(EncoderRam, LowLatencyDeliversImmediately) {
      * and libvpx realtime with lag 0 all have this shape; SVT-AV1 keeps
      * its PPCS pipeline (preset 10 measured 2 frames of latency), so the
      * av1 row is covered by the round-trip tests instead. */
-    for (const char* codec : {"h264", "hevc", "vp9"}) {
+    for (const char* codec : {"h264", "hevc", "vp8", "vp9"}) {
         ucodec_encoder* e = make_enc(codec, 320, 240, 800000,
                                      /*low_latency=*/1);
         ASSERT_NE(nullptr, e) << codec;
@@ -386,6 +389,22 @@ static std::vector<ucodec_test::FrameSink::Frame> decode_sw_stream(
     ucodec_decoder_flush(d);
     ucodec_decoder_destroy(d);
     return fs.frames;
+}
+
+TEST(EncoderRam, Vp8RecordingFlushDrainsTail) {
+    /* Recording keeps libvpx's lookahead, so the tail only appears on
+     * flush; the multi-call EOS drain must still deliver every picture. */
+    ucodec_encoder* e = make_enc("vp8", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 12, &sink));
+    ucodec_encoder_destroy(e);
+    EXPECT_EQ(12u, decode_sw_stream("vp8", sink.packets).size());
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
 }
 
 /* P1-1 scenario: `warmup` frames (GOP is 60 at 30 fps, so no periodic
@@ -566,16 +585,23 @@ static void keyframe_request_recording(const char* codec) {
 
 TEST(EncoderRam, KeyframeRequestH264) { keyframe_request_sw("h264"); }
 TEST(EncoderRam, KeyframeRequestHevc) { keyframe_request_sw("hevc"); }
+TEST(EncoderRam, KeyframeRequestVp8) { keyframe_request_sw("vp8"); }
 TEST(EncoderRam, KeyframeRequestVp9) { keyframe_request_sw("vp9"); }
 TEST(EncoderRam, KeyframeRequestAv1) { keyframe_request_sw("av1"); }
 TEST(EncoderRam, KeyframeRequestQueuedH264) {
     keyframe_request_sw_two("h264");
+}
+TEST(EncoderRam, KeyframeRequestQueuedVp8) {
+    keyframe_request_sw_two("vp8");
 }
 TEST(EncoderRam, KeyframeRequestQueuedVp9) {
     keyframe_request_sw_two("vp9");
 }
 TEST(EncoderRam, KeyframeRequestQueuedAv1) {
     keyframe_request_sw_two("av1");
+}
+TEST(EncoderRam, KeyframeRequestRecordingVp8) {
+    keyframe_request_recording("vp8");
 }
 TEST(EncoderRam, KeyframeRequestRecordingH264) {
     keyframe_request_recording("h264");
@@ -715,6 +741,44 @@ static void bitrate_reconfigure_sw(const char* codec) {
         EXPECT_EQ(static_cast<int64_t>(i), frames[i].pts) << codec;
 }
 
+/* VP8's libvpx rate control has a much narrower operating range than
+ * VP9: on the 320x240 hard-content gate a direct libvpx VP8 encode at an
+ * 800 kbps target measured ~1.66 Mbps, and at 4 Mbps it saturated near
+ * 1.3-1.8 Mbps (reproduced with a standalone vpx_codec_vp8_cx harness,
+ * so this is upstream, not the adapter). The generic ±20% swing and 2x
+ * retarget gates therefore stay on h264/hevc/vp9/av1; VP8's retarget
+ * contract is covered here: the call succeeds in place, the session
+ * keeps its path, no frame is lost, dts stays monotonic and the stream
+ * still decodes. */
+TEST(EncoderRam, Vp8BitrateRetargetKeepsSession) {
+    ucodec_encoder* e = make_enc("vp8", 320, 240, 800000,
+                                 /*low_latency=*/1);
+    ASSERT_NE(nullptr, e);
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    for (int i = 0; i < 20; ++i) {
+        ucodec_test::fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_bitrate(e, 2000000));
+    EXPECT_EQ(UCODEC_PATH_SW, ucodec_encoder_get_path(e));
+    for (int i = 20; i < 40; ++i) {
+        ucodec_test::fill_textured(&yuv, i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(e, &yuv.frame,
+                                                       PacketSink::cb, &sink));
+    }
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_flush(e, PacketSink::cb, &sink));
+    ucodec_encoder_destroy(e);
+
+    ASSERT_EQ(40u, sink.packets.size());
+    for (size_t i = 1; i < sink.packets.size(); ++i)
+        EXPECT_LT(sink.packets[i - 1].dts, sink.packets[i].dts);
+    for (const auto& p : sink.packets) EXPECT_EQ(p.pts, p.dts);
+    EXPECT_EQ(40u, decode_sw_stream("vp8", sink.packets).size());
+}
+
 /* Recording sessions (B-frames/lookahead): the retarget must not lose a
  * frame, keep dts strictly monotonic across the session restart and keep
  * the presentation set intact. */
@@ -834,7 +898,7 @@ TEST(EncoderRam, BitrateReconfigureDownH264) {
  * reopens immediately (nothing to flush). The first delivered picture is
  * still a key picture of the new target. */
 TEST(EncoderRam, BitrateBeforeFirstFrame) {
-    for (const char* codec : {"h264", "hevc", "vp9", "av1"}) {
+    for (const char* codec : {"h264", "hevc", "vp8", "vp9", "av1"}) {
         ucodec_enc_config c{};
         c.codec = codec;
         c.width = 320;
@@ -1281,12 +1345,12 @@ TEST(EncoderRam, EightBitSessionRefusesTenBitFrames) {
     ucodec_encoder_destroy(e);
 }
 
-/* h264 10-bit is outside the contract (no engine serves it): create
- * answers UNSUPPORTED, not a path failure. vp9/hevc/av1 10-bit are
- * served (P1-5a/b/c and the hardware legs) and have their own
+/* h264/vp8 10-bit are outside the contract (no engine serves them):
+ * create answers UNSUPPORTED, not a path failure. vp9/hevc/av1 10-bit
+ * are served (P1-5a/b/c and the hardware legs) and have their own
  * round-trip gates. */
 TEST(EncoderRam, TenBitUnsupportedCodecsRefuseAtCreate) {
-    for (const char* codec : {"h264"}) {
+    for (const char* codec : {"h264", "vp8"}) {
         ucodec_enc_config c{};
         c.codec = codec;
         c.width = 320;
@@ -1889,6 +1953,54 @@ TEST(EncoderRam, Av1TuningRefusesLookaheadAndBframes) {
     ucodec_sw_tuning none{};
     none.fields = UCODEC_SW_TUNING_LOOKAHEAD | UCODEC_SW_TUNING_BFRAMES;
     EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(ll, &none));
+    ucodec_encoder_destroy(ll);
+}
+
+/* libvpx VP8: the same preset/journal vocabulary as VP9 (cpu-used 0..8),
+ * no B-frames, and a low-latency thread budget still delivers one
+ * packet per submitted picture. */
+TEST(EncoderRam, Vp8TuningRefusesBframesAndKeepsPerFrameDelivery) {
+    ucodec_encoder* e = make_enc("vp8", 320, 240, 800000,
+                                 /*low_latency=*/0);
+    ASSERT_NE(nullptr, e);
+    ucodec_sw_tuning t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_BFRAMES;
+    t.bframes = 2;
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, ucodec_encoder_set_sw_tuning(e, &t));
+    t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET;
+    t.preset = "9";
+    EXPECT_EQ(UCODEC_ERR_INVALID_ARG, ucodec_encoder_set_sw_tuning(e, &t));
+    t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_PRESET;
+    t.preset = "8";
+    EXPECT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(e, &t));
+    ucodec_test::YuvFrame yuv;
+    yuv.alloc(320, 240);
+    ucodec_test::PacketSink sink;
+    ASSERT_EQ(UCODEC_OK, encode_n(e, &yuv, 8, &sink));
+    EXPECT_EQ(8u, decode_sw_stream("vp8", sink.packets).size());
+    ucodec_encoder_destroy(e);
+
+    /* The low-latency profile keeps one packet per submitted picture even
+     * with a thread budget (VP8's encoder threads do not delay frames). */
+    ucodec_encoder* ll = make_enc("vp8", 320, 240, 800000,
+                                  /*low_latency=*/1);
+    ASSERT_NE(nullptr, ll);
+    t = default_tuning();
+    t.fields = UCODEC_SW_TUNING_THREADS;
+    t.threads = 2;
+    ASSERT_EQ(UCODEC_OK, ucodec_encoder_set_sw_tuning(ll, &t));
+    ucodec_test::PacketSink per_frame;
+    for (int i = 0; i < 8; ++i) {
+        per_frame.clear();
+        yuv.fill(i);
+        ASSERT_EQ(UCODEC_OK, ucodec_encoder_encode_ram(ll, &yuv.frame,
+                                                       PacketSink::cb,
+                                                       &per_frame));
+        EXPECT_GE(per_frame.packets.size(), 1u)
+            << "frame " << i << " must be delivered in its own call";
+    }
     ucodec_encoder_destroy(ll);
 }
 

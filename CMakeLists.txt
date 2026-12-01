@@ -126,6 +126,7 @@ set(UCODEC_SOURCES
     src/decode/decoder.cpp
     src/hw/nv/nv_stubs.cpp
     src/sw/vpx_vp9.cpp
+    src/sw/vpx_vp8.cpp
     src/sw/dav1d_decoder.cpp
     src/sw/hevc_shape_gate.cpp
 )

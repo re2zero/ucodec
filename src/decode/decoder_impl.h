@@ -75,6 +75,8 @@ std::unique_ptr<IDecoderImpl> create_nvdec_decoder(const DecConfig& cfg,
                                                    std::string* reason);
 std::unique_ptr<IDecoderImpl> create_vpxvp9_decoder(const DecConfig& cfg,
                                                     std::string* reason);
+std::unique_ptr<IDecoderImpl> create_vpxvp8_decoder(const DecConfig& cfg,
+                                                    std::string* reason);
 std::unique_ptr<IDecoderImpl> create_dav1d_decoder(const DecConfig& cfg,
                                                    std::string* reason);
 std::unique_ptr<IDecoderImpl> create_openh264_decoder(const DecConfig& cfg,

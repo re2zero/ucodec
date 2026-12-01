@@ -145,12 +145,12 @@ typedef enum {
 typedef enum { UCODEC_OUTPUT_RAM = 0, UCODEC_OUTPUT_DMABUF } ucodec_output;
 
 /* Packet framing accepted by ucodec_decoder_decode (0.1.4). Default 0
- * is the historic per-codec elementary form: h264/hevc Annex-B, vp9
+ * is the historic per-codec elementary form: h264/hevc Annex-B, vp8/vp9
  * raw frames, av1 low-overhead OBU. Mode 1 is the per-sample form a
  * demuxer hands out of MP4/Matroska (length-prefixed NALs, parameter
  * sets in extradata): the session converts through the codec's
  * bitstream filter in-library, so a player integrates with a single
- * create call and no bsf plumbing of its own. vp9/av1 accept both
+ * create call and no bsf plumbing of its own. vp8/vp9/av1 accept both
  * modes identically (their samples already are the elementary form). */
 enum {
     UCODEC_PKTS_ANNEXB = 0,
@@ -647,7 +647,7 @@ typedef struct {
     int packet_format;               /* UCODEC_PKTS_* (0.1.4); 0 default */
     /* avcC/hvcC blob, required with UCODEC_PKTS_LENGTH_PREFIXED for
      * h264/hevc (parameter sets must live somewhere); ignored in the
-     * default mode; optional for vp9/av1 (av1C may be passed, current
+     * default mode; optional for vp8/vp9/av1 (av1C may be passed, current
      * versions do not consume it - the stream carries what decoders
      * need). Copied at create: caller memory may die right after. */
     const uint8_t* extradata;

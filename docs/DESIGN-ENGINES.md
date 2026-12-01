@@ -40,6 +40,7 @@ src/parse/                  NAL/参数集/DPB/MP4->Annex-B 等共享码流服务
 | `x264` | Software | SW | H.264 8-bit（GPL 插件） | — |
 | `x265` | Software | SW | HEVC 8/10-bit（GPL 插件） | — |
 | `vpx-vp9` | Software | SW | VP9 Profile0/2 8/10-bit | VP9 8/10-bit |
+| `vpx-vp8` | Software | SW | VP8 8-bit | VP8 8-bit |
 | `dav1d` | Software | SW | — | AV1 8/10-bit |
 | `svt-av1` | Software | SW | AV1 8/10-bit | — |
 | `openh264` | Software | SW | — | H.264 8-bit |
@@ -74,6 +75,7 @@ libx264/libx265。
 h264: enc {"va","nvenc","x264"}        dec {"va","cuvid","openh264"}
 hevc: enc {"va","nvenc","x265"}        dec {"va","cuvid","de265"}
 vp9:  enc {"nvenc","vpx-vp9"}          dec {"va","cuvid","vpx-vp9"}
+vp8:  enc {"vpx-vp8"}                  dec {"vpx-vp8"}
 av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 ```
 
@@ -257,6 +259,7 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 | x264 | YUV420P/NV12 → Annex-B | 码率控制（P1-8）：低延迟 **CBR**（x264 公共 API 没有 `X264_RC_CBR`，CBR 形状 = ABR + VBV 且峰值率等于目标；1 s 缓冲），录屏 ABR（`vbv_ms` 可加 VBV 限摆幅）；bf=0/3 由会话决定 |
 | x265 | YUV420P / YUV420P10 / P010 → Annex-B | 8/10-bit（P1-5a）：10-bit 由 `x265_api_get(10)` 选 multilib API、`internalBitDepth=10`，输入为 planar 16-bit（10 bit 在低位）；P010（高位、UV 交织）在引擎内 `>>6` + 解交织；无 10-bit API 的库 → `UNSUPPORTED`。帧线程：低延迟 1，录屏 = x265 自动值再被帧池预算封顶（P1-7，见 5.5）；码率控制（P1-8）同 x264：低延迟 CBR（`rc.vbvMaxBitrate` = 目标、`rc.vbvBufferSize` = 1 s），录屏 ABR + 可选 VBV |
 | vpx-vp9 | YUV420P / YUV420P10 / P010 → 裸帧 | 8/10-bit 编码（P1-5c）：10-bit 走 Profile 2（`g_profile=2` 必须显式设置——libvpx 默认 profile 0 在 `enc_init` 直接拒绝高比特深，实测报 “Codec high bit-depth not supported in profile < 2”）、`g_bit_depth=VPX_BITS_10`、`VPX_CODEC_USE_HIGHBITDEPTH`、`VPX_IMG_FMT_I42016`；输入为 planar 16-bit 低位，P010 引擎内 `>>6` + 解交织；链接库无 `CONFIG_VP9_HIGHBITDEPTH` → `UNSUPPORTED`。码率控制（P1-8）：低延迟 `VPX_CBR`、录屏 `VPX_VBR`，`rc_buf_sz` 以毫秒表达（默认 1 s）；flush 的 EOS **分阶排空**（1.7 实测：300 帧录屏第一次 EOS 出 18 包、第二次 6 包、第三次 0，单次调用会丢重排尾帧）。解码 8/10-bit；先按超帧索引自行拆分再逐帧喂 libvpx（其解码器每次调用只有一个输出槽，超帧里除最后一帧的可见帧会被静默丢弃）；PTS 按包内显示序 `pts+k`；交付面 I420 8/10-bit，I422/I444 → `UNSUPPORTED`（粘性，TD-31） |
+| vpx-vp8 | YUV420P → 裸帧 | 8-bit 4:2:0 only（VP8 无 10-bit/profile 概念）；编码复用 vpx-vp9 的形状：`g_timebase=1/fps`、`kf_max_dist=GOP`、低延迟 `g_lag_in_frames=0` + `VPX_CBR`、录屏 `VPX_VBR`、`VP8E_SET_CPUUSED` 8/4、`VPX_EFLAG_FORCE_KF` 关键帧；无 B 帧（`bframes>0` → `UNSUPPORTED`）；无 in-band 色彩描述（任何 `set_color_info` → `UNSUPPORTED`）；flush 同样分阶 EOS 排空。解码单线程（libvpx VP8 的 frame-parallel 会跨调用移动输出图，破坏逐包 PTS 规则），PTS 按包内显示序 `pts+k`；交付面 I420 8-bit，其他形状 → 粘性 `UNSUPPORTED`（TD-31） |
 | dav1d | OBU → YUV420P/YUV420P10 | 8/10-bit I420；其他布局/位深 → `UNSUPPORTED` 终态（粘性，TD-31）；`EAGAIN` 按 dav1d.h 的 send→get→retry 循环处理（引用不丢、不泄漏）；一包多帧同时间戳时首帧包 PTS、后续 +1 |
 | OpenH264 | Annex-B → YUV420P/NV12 | 8-bit；SPS 形状门：High10/High422/High444/CAVLC444 及非 8-bit 4:2:0 的 high-family SPS 在首个 SPS 即 `UNSUPPORTED`（粘性，TD-31）；`DECODING_STATE` 可恢复位只记日志，硬失败仅 OOM/参数错误；PTS 用回传时间戳（解码序喂入时按显示序排列、不递增）；flush 先 EOS 再排空重排尾部；**IDR 排空按版本分路**：<2.4 在每个 IDR 处 EOS+FlushFrame 排空（2.3.1 重排队列按裸 POC lsb 排序且无序列边界重置，周期 IDR 的 lsb 复用会丢 GOP 尾帧/重复画面，TD-30）；2.4+ 交给解码器自身的序号感知重排、不强制排空——2.4 的 `pSetUnRef` 在输出图仍被持有时延迟解引用，强制排空会让 B-pyramid 流耗尽 `iNumRefFrames+2` 的 DPB（`PrefetchPic ERROR`，2026-11-30 实测） |
 | libde265 | Annex-B → YUV420P/YUV420P10 | 8/10-bit 4:2:0；其他形状拒绝；默认 `min(cpu, 4)` 个 worker 线程（P1-7，见 5.5） |
@@ -268,8 +271,8 @@ av1:  enc {"nvenc","svt-av1"}          dec {"cuvid","dav1d"}
 `UCODEC_ERR_UNSUPPORTED`，不是 `SW_FAILED`）。位深绑定会话：10-bit
 会话只接受 `UCODEC_FMT_YUV420P10`（直通）与 `UCODEC_FMT_P010`（引擎内
 转目标布局），8-bit 帧 `INVALID_ARG`；8-bit 会话反向亦然。10-bit 由
-x265 / SVT-AV1 / libvpx / VAAPI(HEVC) / NVENC(HEVC,AV1) 服务，x264 与
-H.264 10-bit 不在契约；`prefer_hw=1` 的 10-bit 会话按链落到第一个能
+x265 / SVT-AV1 / libvpx VP9 / VAAPI(HEVC) / NVENC(HEVC,AV1) 服务，x264、
+VP8 与 H.264 10-bit 不在契约；`prefer_hw=1` 的 10-bit 会话按链落到第一个能
 服务该位深的引擎，`path_reason` 保留逐跳拒绝原因。
 
 关键帧请求（P1-1）落点：x264 `X264_TYPE_IDR`、x265 `X265_TYPE_IDR`、
@@ -307,6 +310,7 @@ LL 仍 `dts==pts`。
 |---|---|---|---|
 | x264 | ✔ | ✘ `UNSUPPORTED` | SPS VUI `video_signal_type` / `colour_description`（build 160 无 MDCV/CLL 参数） |
 | x265 | ✔ | ✔ | SPS VUI + SEI 137/144；MDCV 字符串 `G(..)B(..)R(..)WP(..)L(..)`、`maxCLL`/`maxFALL` |
+| vpx-vp8 | ✘ `UNSUPPORTED` | ✘ `UNSUPPORTED` | VP8 没有 in-band 色彩语法；描述由容器（WebM/Matroska `Colour`）承载 |
 | vpx-vp9 | 严格枚举表 | ✘ `UNSUPPORTED` | 未压缩头 `color_space` + `color_range`；三元组不在表内即拒绝 |
 | SVT-AV1 | ✔ | ✔ | sequence header `color_config` + HDR_CLL / HDR_MDCV metadata OBU |
 | VAAPI h264 | ✔ | ✔ | 自写 SPS VUI + `VAEncPackedHeaderRawData` 的 SEI 137/144（随 IDR） |
@@ -359,9 +363,11 @@ preset / threads / lookahead / bframes 中哪些是本次请求；零初始化 =
 | x265 | `frameNumThreads` | 录屏：`0`（x265 自动值）在 open 后读回，超过帧池预算则按预算重开；低延迟：1 | `UCODEC_ENC_THREADS` |
 | SVT-AV1 | `logical_processors` | 录屏：`min(cpu, 4)`；低延迟：0（SVT 自定） | `UCODEC_ENC_THREADS` |
 | libvpx VP9 | `g_threads` | CPU 数 | `UCODEC_ENC_THREADS` |
+| libvpx VP8 | `g_threads` | CPU 数 | `UCODEC_ENC_THREADS` |
 | libde265 | `de265_start_worker_threads()` | `min(cpu, 4)` | `UCODEC_DEC_THREADS` |
 | dav1d | `Dav1dSettings.n_threads` | 0（每 CPU 一线程） | — |
 | libvpx VP9 解码 | `vpx_codec_dec_cfg_t.threads` | CPU 数 | `UCODEC_ENC_THREADS`（历史） |
+| libvpx VP8 解码 | 无（`supports_threads()==false`） | 1（frame-parallel 会跨调用移动输出图，破坏逐包 PTS） | — |
 | OpenH264 | 无（见下） | 调用线程内解码 | — |
 
 会话预算优先于过程变量，过程变量优先于默认。
@@ -426,6 +432,7 @@ preset / threads / lookahead / bframes 中哪些是本次请求；零初始化 =
 | x264 | `X264_RC_ABR` + `i_vbv_max_bitrate` = 目标 + `i_vbv_buffer_size`（1 s）；x264 公共 API 没有 `X264_RC_CBR`，这就是它的 CBR 形状（CLI 的 `--bitrate X --vbv-maxrate X --vbv-bufsize X`） | 纯 ABR | 有（峰值率 = 目标） |
 | x265 | 同上（`rc.vbvMaxBitrate`/`rc.vbvBufferSize`/`rc.vbvBufferInit`）；x265 3.5 的枚举同样只有 ABR/CQP/CRF | 纯 ABR | 有 |
 | libvpx VP9 | `VPX_CBR` + `rc_buf_sz`/`rc_buf_initial_sz`/`rc_buf_optimal_sz` | `VPX_VBR`（libvpx 默认缓冲模型） | 有 |
+| libvpx VP8 | 同 vpx-vp9（`VPX_CBR` + 毫秒缓冲） | 同 vpx-vp9（`VPX_VBR`） | 有 |
 | SVT-AV1 | `SVT_AV1_RC_MODE_CBR` | `SVT_AV1_RC_MODE_VBR` | ✘（1.7 移除 `vbv_bufsize`；请求整单 `UNSUPPORTED`） |
 
 **60 s 窗口实测（320x240@30、800 kbps、块状纹理、16 核桌面，
@@ -437,6 +444,13 @@ preset / threads / lookahead / bframes 中哪些是本次请求；零初始化 =
 | x265 | 802（+0.3%） | 843（1.05x） | 681（0.85x） |
 | libvpx VP9 | 800（±0%） | 949（1.19x） | 714（0.89x） |
 | SVT-AV1 | 801（+0.1%） | 939（1.17x） | 710（0.89x） |
+
+VP8 复用同一 libvpx 码率控制形状，但其跟踪范围明显窄于 VP9：320x240
+硬内容上 800 kbps 目标实测约 1.66 Mbps、4 Mbps 目标饱和在 1.3–1.8 Mbps；
+独立直调 `vpx_codec_vp8_cx` harness 同样复现，属上游行为。因此严格的
+±20% 摆幅与 2x retarget 门禁只覆盖 x264/x265/VP9/AV1；VP8 只钉
+`set_bitrate` 的会话语义（原地改参、不丢帧、路径不变、整段可解）与
+低延迟逐帧出包、录屏 flush 排空、回环。
 
 对照：同一内容、同一目标、无 VBV 的纯 VBR 在 libvpx 上跑 1221 kbps
 （1.53x）、SVT 1153（1.44x）——低延迟 CBR 的可观测差别就在这里，

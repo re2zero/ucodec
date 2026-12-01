@@ -12,10 +12,11 @@ namespace ucodec {
 namespace {
 
 /* Alias lists, nullptr-terminated. Standard container tags (avc1/hvc1/
- * hev1/vp09/av01) ride along so a player can pass what its demuxer
+ * hev1/vp08/vp09/av01) ride along so a player can pass what its demuxer
  * reports without a translation table of its own. */
 const char* const kH264Aliases[] = {"avc", "avc1", nullptr};
 const char* const kHevcAliases[] = {"h265", "hvc1", "hev1", nullptr};
+const char* const kVp8Aliases[] = {"vp08", nullptr};
 const char* const kVp9Aliases[] = {"vp09", nullptr};
 const char* const kAv1Aliases[] = {"av01", nullptr};
 
@@ -61,6 +62,10 @@ const char* const kHevcEncChain[] = {"va", "nvenc", "x265", nullptr};
 const char* const kHevcDecChain[] = {"va", "cuvid", "de265", nullptr};
 const char* const kVp9EncChain[] = {"nvenc", "vpx-vp9", nullptr};
 const char* const kVp9DecChain[] = {"va", "cuvid", "vpx-vp9", nullptr};
+/* VP8 has no direct hardware engine on this fleet; libvpx serves both
+ * legs (8-bit I420 only, no in-band colour description). */
+const char* const kVp8EncChain[] = {"vpx-vp8", nullptr};
+const char* const kVp8DecChain[] = {"vpx-vp8", nullptr};
 const char* const kAv1EncChain[] = {"nvenc", "svt-av1", nullptr};
 const char* const kAv1DecChain[] = {"cuvid", "dav1d", nullptr};
 
@@ -112,6 +117,21 @@ const CodecDesc kCodecs[] = {
         false, /* samples already are raw frames */
         kVp9EncChain,
         kVp9DecChain,
+    },
+    {
+        "vp8",
+        kVp8Aliases,
+        nullptr, /* no VAAPI trial: both chains are software-only */
+        0,
+        (1u << UCODEC_FMT_YUV420P), /* libvpx VP8: I420 8-bit only */
+        kVpxLl,
+        kVpxRec,
+        0,
+        0,
+        0,
+        false, /* samples already are raw frames */
+        kVp8EncChain,
+        kVp8DecChain,
     },
     {
         "av1",

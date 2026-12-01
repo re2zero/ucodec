@@ -34,6 +34,10 @@ extern const unsigned int av1_hw_trial_len;
  * the direct decode contract (dav1d delivers I420 only). TD-31 gate. */
 extern const unsigned char av1_444_trial[];
 extern const unsigned int av1_444_trial_len;
+/* VP8 keyframe, 16x16 (libvpx testsrc). VP8 has no hardware trial slot,
+ * so this is test-only: the decoder's known-stream gate. */
+extern const unsigned char vp8_keyframe[];
+extern const unsigned int vp8_keyframe_len;
 
 } // namespace testvec
 } // namespace ucodec

@@ -8,7 +8,7 @@
 
 ## 1. 定位
 
-Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP9/AV1 编解码公共库。
+Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP8/VP9/AV1 编解码公共库。
 纯 C++17 库体 + C11 公共 API；CMake 构建；debhelper 标准 Debian 出包。
 
 目标平台：deepin/UOS（X11 与 Wayland 采集/会话环境），当前验证 fleet
@@ -33,11 +33,14 @@ Linux 上的硬件优先、软件自动回退的 H.264/HEVC/VP9/AV1 编解码公
 | HEVC 解码 | VAAPI Main/Main10 8/10-bit 4:2:0、NVDEC 8/10-bit | libde265 8/10-bit |
 | VP9 编码 | —（NVENC 无 VP9 编码） | libvpx Profile0/2 8/10-bit |
 | VP9 解码 | VAAPI Profile0 8-bit / Profile2 10-bit 4:2:0、NVDEC 8/10-bit | libvpx 8/10-bit |
+| VP8 编码 | —（未声明直调硬件引擎） | libvpx 8-bit 4:2:0 |
+| VP8 解码 | —（未声明直调硬件引擎） | libvpx 8-bit 4:2:0 |
 | AV1 编码 | NVENC 8/10-bit | SVT-AV1 8/10-bit |
 | AV1 解码 | NVDEC 8/10-bit | dav1d 8/10-bit |
 
 不在当前能力面：H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、
 VP9 Profile1/3、AV1 Profile1/2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。
+VP8 仅 8-bit 4:2:0，且没有 in-band 色彩描述（色彩由容器承载）。
 其中硬件门槛项登记在 [TECH-DEBT.md](TECH-DEBT.md)；非硬件缺口见
 [API.md](API.md) 的“已知限制”。
 

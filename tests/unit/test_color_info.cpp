@@ -198,6 +198,20 @@ TEST(ColorInfo, H264RefusesHdr10) {
     EXPECT_EQ(0, got.content_light_level_present);
 }
 
+TEST(ColorInfo, Vp8RefusesAnyInBandDescription) {
+    /* VP8 has no in-band colour configuration; even the common BT.709
+     * triple is refused (the container carries it), the session stays
+     * usable, and the decoder answers UNSUPPORTED for the stream. */
+    const ucodec_color_info sdr709 = bt709();
+    const Stream s = encode_stream("vp8", &sdr709);
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED, s.set_status);
+    ASSERT_EQ(UCODEC_OK, s.encode_status);
+    ASSERT_FALSE(s.packets.empty());
+    ucodec_color_info got{};
+    EXPECT_EQ(UCODEC_ERR_UNSUPPORTED,
+              decode_stream("vp8", s.packets, &got));
+}
+
 TEST(ColorInfo, Vp9RefusesHdr10AndKeepsPreviousDescription) {
     /* SDR first, then an HDR call the engine cannot represent: the
      * previous description must stay in force (atomic failure). */

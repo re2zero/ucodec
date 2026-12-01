@@ -164,6 +164,25 @@ std::unique_ptr<IDecoderImpl> vpx_dec_create(const char* id,
     return create_vpxvp9_decoder(cfg, reason);
 }
 
+std::unique_ptr<IEncoderImpl> vpx_vp8_enc_create(const char* id,
+                                                 const EncConfig& cfg,
+                                                 const ProbeDetail&,
+                                                 std::string* reason,
+                                                 ucodec_status* status) {
+    (void)id;
+    return create_vpxvp8_encoder(cfg, reason, status);
+}
+
+std::unique_ptr<IDecoderImpl> vpx_vp8_dec_create(const char* id,
+                                                 const DecConfig& cfg,
+                                                 const ProbeDetail&,
+                                                 std::string* reason,
+                                                 ucodec_status* status) {
+    (void)id;
+    (void)status;
+    return create_vpxvp8_decoder(cfg, reason);
+}
+
 std::unique_ptr<IDecoderImpl> dav1d_dec_create(const char* id,
                                                const DecConfig& cfg,
                                                const ProbeDetail&,
@@ -222,6 +241,9 @@ const EngineDesc kEngines[] = {
      * from the optional GPL plugin at runtime; the rest are in-tree. */
     {"vpx-vp9", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, vpx_enc_create, vpx_dec_create, nullptr, nullptr},
+    {"vpx-vp8", EngineKind::Software, UCODEC_PATH_SW,
+     nullptr, nullptr, vpx_vp8_enc_create, vpx_vp8_dec_create, nullptr,
+     nullptr},
     {"dav1d", EngineKind::Software, UCODEC_PATH_SW,
      nullptr, nullptr, nullptr, dav1d_dec_create, nullptr, nullptr},
     {"svt-av1", EngineKind::Software, UCODEC_PATH_SW,

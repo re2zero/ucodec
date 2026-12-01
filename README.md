@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · English
 
-A hardware-first, software-fallback **H.264/HEVC/VP9/AV1 codec library for Linux**.
+A hardware-first, software-fallback **H.264/HEVC/VP8/VP9/AV1 codec library for Linux**.
 Pure C++17 with a C11 public API, CMake build, deb packaging.
 
 Release history: [debian/changelog](debian/changelog). Repository
@@ -61,10 +61,14 @@ an explicit unusable node is reported, never silently replaced).
 | H.264 | VAAPI 8-bit, NVENC 8-bit, x264 8-bit (GPL plugin) | VAAPI 8-bit progressive, NVDEC 8/10-bit, OpenH264 8-bit |
 | HEVC | VAAPI Main/Main10 8/10-bit, NVENC 8/10-bit, x265 8/10-bit (GPL plugin) | VAAPI Main/Main10 8/10-bit, NVDEC 8/10-bit, libde265 8/10-bit |
 | VP9 | libvpx Profile0/2 8/10-bit (no NVENC VP9 encode) | VAAPI P0 8-bit / P2 10-bit, NVDEC 8/10-bit, libvpx 8/10-bit |
+| VP8 | libvpx 8-bit | libvpx 8-bit |
 | AV1 | NVENC 8/10-bit, SVT-AV1 8/10-bit | NVDEC 8/10-bit, dav1d 8/10-bit |
 
 Not supported: H.264 10-bit, 12-bit, 4:2:2/4:4:4,
 interlaced, VP9 P1/P3, AV1 P1/P2, VA-API VP9/AV1 encode, VA-API AV1 decode.
+VP8 is software-only: no direct VA-API/NVDEC VP8 engine is claimed, so its
+capability bits stay 0; VP8 has no in-band colour description and only
+8-bit 4:2:0 exists by definition.
 10-bit encode is served by x265/SVT-AV1 (software), libvpx (VP9 Profile 2),
 VAAPI (HEVC Main 10) and NVENC (HEVC Main 10 / AV1 where the driver has a
 10-bit encoder); a driver without one answers UNSUPPORTED and the chain
@@ -85,7 +89,7 @@ Open capability gaps (hardware / upstream / distro) are tracked in
   - NVENC / NVDEC through the driver SDK, dlopened at runtime
     (optional build, `src/hw/nv/`);
   - upstream software engines: SVT-AV1 encode, OpenH264 / libde265
-    decode, libvpx VP9 encode+decode, dav1d AV1 decode (`src/sw/`);
+    decode, libvpx VP8/VP9 encode+decode, dav1d AV1 decode (`src/sw/`);
     x264 / x265 encode in the separate GPL plugin (`src/plugin/`),
     loaded at runtime when `ucodec-26x` is installed.
   The core library links those non-GPL codec libraries directly; only
@@ -223,13 +227,14 @@ SDK 12.1.
   internal session restart per engine) are available; framerate/RC-mode
   reconfiguration is not. Colour metadata
   (`ucodec_encoder_set_color_info` / `ucodec_decoder_get_color_info`)
-  covers the SDR triple/range on every encoder and HDR10 static metadata
+  covers the SDR triple/range on every encoder except VP8 (whose colour
+  lives in the container) and HDR10 static metadata
   (mastering display + content light level) on x265, SVT-AV1 and VAAPI
-  H.264/HEVC; x264, libvpx VP9 and NVENC under SDK 12.1 answer
-  `UNSUPPORTED` for HDR10 (see API.md).
+  H.264/HEVC; x264, libvpx VP8/VP9 and NVENC under SDK 12.1 answer
+  `UNSUPPORTED` for descriptions they cannot carry (see API.md).
 - Per-session thread budgets and rate control are available:
   `ucodec_encoder_set_sw_tuning` (preset / threads / lookahead / bframes /
-  vbv_ms on x264, x265 and libvpx VP9; preset / threads on SVT-AV1) and
+  vbv_ms on x264, x265 and libvpx VP8/VP9; preset / threads on SVT-AV1) and
   `ucodec_decoder_set_threads` (libde265, dav1d, libvpx), both before the
   first picture/packet. A budget is an upper bound and never changes the
   decoded pictures. Low-latency software sessions are constant bitrate

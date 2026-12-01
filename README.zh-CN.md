@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-Linux 硬件优先、软件自动回退的 **H.264/HEVC/VP9/AV1 编解码公共库**。
+Linux 硬件优先、软件自动回退的 **H.264/HEVC/VP8/VP9/AV1 编解码公共库**。
 纯 C++17 库体 + C11 公共 API，CMake 构建，deb 出包。
 
 版本发布历史见 [debian/changelog](debian/changelog)。仓库状态：`main` 跟踪 `origin/main`。
@@ -55,10 +55,13 @@ codec 自动选最佳；显式节点不可用会如实记录并拒绝，不静�
 | H.264 | VAAPI 8-bit、NVENC 8-bit、x264 8-bit（GPL 插件） | VAAPI 8-bit 渐进、NVDEC 8/10-bit、OpenH264 8-bit |
 | HEVC | VAAPI Main/Main10 8/10-bit、NVENC 8/10-bit、x265 8/10-bit（GPL 插件） | VAAPI Main/Main10 8/10-bit、NVDEC 8/10-bit、libde265 8/10-bit |
 | VP9 | libvpx Profile0/2 8/10-bit（NVENC 无 VP9 编码） | VAAPI P0 8-bit / P2 10-bit、NVDEC 8/10-bit、libvpx 8/10-bit |
+| VP8 | libvpx 8-bit | libvpx 8-bit |
 | AV1 | NVENC 8/10-bit、SVT-AV1 8/10-bit | NVDEC 8/10-bit、dav1d 8/10-bit |
 
 当前不支持：H.264 10-bit、12-bit、4:2:2/4:4:4、场编码、
-VP9 P1/P3、AV1 P1/P2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。10-bit 编码由
+VP9 P1/P3、AV1 P1/P2、VAAPI VP9/AV1 编码、VAAPI AV1 解码。
+VP8 为纯软件路径：未声明 VA-API/NVDEC 直调引擎，能力位保持 0；VP8
+本身只有 8-bit 4:2:0，且没有 in-band 色彩描述（色彩在容器里）。10-bit 编码由
 x265/SVT-AV1（软件）、libvpx（VP9 Profile 2）、VAAPI（HEVC Main 10）与
 NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编码器时
 诚实 `UNSUPPORTED` 并继续沿链。未完成项（硬件 / 上游 / 发行版）见
@@ -76,7 +79,7 @@ NVENC（HEVC Main 10 / AV1，按驱动能力位）提供；驱动无 10-bit 编�
     （`src/hw/va/`）；
   - NVENC / NVDEC 经驱动 SDK，运行时 dlopen（可选构建，
     `src/hw/nv/`）；
-  - 上游软件引擎：SVT-AV1 编码、OpenH264 / libde265 解码、libvpx VP9
+  - 上游软件引擎：SVT-AV1 编码、OpenH264 / libde265 解码、libvpx VP8/VP9
     编解、dav1d AV1 解码（`src/sw/`）；x264 / x265 编码在独立的 GPL
     插件里（`src/plugin/`），安装 `ucodec-26x` 后运行时加载。
   核心库直接链接上述非 GPL 编解码库；仅 libva / libdrm / EGL / GLESv2
@@ -194,11 +197,13 @@ NVENC 在 SDK 12.1 下没有 VP9 编码器。
   （`ucodec_encoder_set_bitrate`，按引擎原地改参或内部会话重启）已提供；
   无 framerate/RC-mode 重配。色彩元数据
   （`ucodec_encoder_set_color_info` / `ucodec_decoder_get_color_info`）
-  已提供：SDR 三要素/range 全引擎；HDR10 静态元数据（mastering display +
+  已提供：SDR 三要素/range 覆盖除 VP8 外的各引擎（VP8 的色彩在容器里，
+  任何请求都 `UNSUPPORTED`）；HDR10 静态元数据（mastering display +
   content light level）由 x265、SVT-AV1、VAAPI h264/hevc 承载，
-  x264/libvpx/NVENC（SDK 12.1）对 HDR10 返回 `UNSUPPORTED`（见 API.md）。
+  x264/libvpx VP8/VP9/NVENC（SDK 12.1）对无法承载的描述返回
+  `UNSUPPORTED`（见 API.md）。
 - 每会话线程预算与码率控制已提供：`ucodec_encoder_set_sw_tuning`
-  （x264/x265/libvpx VP9 的 preset/threads/lookahead/bframes/vbv_ms，
+  （x264/x265/libvpx VP8/VP9 的 preset/threads/lookahead/bframes/vbv_ms，
   SVT-AV1 的 preset/threads）与 `ucodec_decoder_set_threads`
   （libde265/dav1d/libvpx），均在首帧/首包前调用。预算是上限，且不改变
   解码画面。低延迟软件会话是 CBR（1 秒 VBV：libvpx/SVT-AV1 原生 CBR，

@@ -292,6 +292,14 @@ extern "C" ucodec_status ucodec_encoder_create(const ucodec_enc_config* config,
         delete enc;
         return UCODEC_ERR_INTERNAL;
     }
+    if (!desc->enc_engines[0]) {
+        /* A row with no encoder engine is decode-only: a permanent
+         * capability answer, not a broken path. */
+        reason = "codec " + cfg.codec + " is decode-only";
+        ULOG_WARN("encoder: %s", reason.c_str());
+        delete enc;
+        return UCODEC_ERR_UNSUPPORTED;
+    }
     /* The GPL plugin (x264/x265) receives these through the plugin config;
      * the core wrappers no longer consult the codec table themselves. */
     cfg.sw_ll_opts = desc->sw_ll_opts;

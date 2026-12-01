@@ -168,6 +168,9 @@ std::unique_ptr<IEncoderImpl> create_x265_encoder(const EncConfig& cfg,
 std::unique_ptr<IEncoderImpl> create_vpxvp9_encoder(const EncConfig& cfg,
                                                     std::string* reason,
                                                     ucodec_status* status);
+std::unique_ptr<IEncoderImpl> create_vpxvp8_encoder(const EncConfig& cfg,
+                                                    std::string* reason,
+                                                    ucodec_status* status);
 std::unique_ptr<IEncoderImpl> create_svtav1_encoder(const EncConfig& cfg,
                                                     std::string* reason,
                                                     ucodec_status* status);
