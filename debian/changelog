@@ -1,3 +1,18 @@
+ucodec (0.4.1) unstable; urgency=medium
+
+  * VP8 codec: new "vpx-vp8" software engine backed by the linked
+    libvpx. vpx_codec_vp8_cx/dx serve encode and decode, 8-bit I420
+    only. The codec table row accepts vp8/vp08 and passes raw frames in
+    both packet-format modes; 10-bit sessions and in-band colour
+    descriptions answer UNSUPPORTED. The encoder follows the VP9
+    adapter's CBR/VBR and tuning shapes and has no B frames; the
+    single-threaded decoder keeps the per-call display PTS rule and the
+    sticky I420 shape gate.
+  * ucodec-probe reports the vp8 row; the VAAPI/NVDEC bits stay 0
+    because no direct hardware VP8 engine is claimed.
+
+ -- ucodec maintainers <ucodec@localhost>  Tue, 01 Dec 2026 10:00:00 +0800
+
 ucodec (0.4.0) unstable; urgency=medium
 
   * 10-bit encode: x265/SVT-AV1 10-bit, VP9 Profile 2, VAAPI HEVC
